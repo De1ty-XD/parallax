@@ -205,16 +205,33 @@ sequenceDiagram
 ### 1. 基础依赖
 
 - **Python**：3.11+（推荐在项目根目录创建 `.venv/` 或使用 `hfenv/`；`./parallax` 入口会自动探测并切换至虚拟环境解释器）
-- **Python 包**：`requests`、`numpy`、`rich`（可选但推荐，缺省自动降级为纯文本/ANSI 输出）；动态 SPA 测绘需 `playwright` 并安装 Chromium：
+- **Python 包**：通过 `requirements.txt` 安装核心依赖；如需 Playwright 动态 SPA 测绘与浏览器 XSS 证明，再额外安装 Chromium：
 
 ```bash
-pip install requests numpy rich playwright
-playwright install chromium
+pip install -r requirements.txt
+
+# 可选：启用 Playwright 动态 SPA 测绘与浏览器 XSS 验证
+pip install playwright && playwright install chromium
 ```
 
-- **本地服务**：
-  - 主推理服务：OpenAI 兼容端点，默认监听 `http://127.0.0.1:11434`（如 `llama-server`）
-  - 向量嵌入服务：默认监听 `http://127.0.0.1:11435`（`bge-m3`，纯 embedding 模式）
+- **推理与向量服务（支持 llama-server、Ollama 或任意 OpenAI 兼容 API）**：
+  - 主推理服务：任意兼容 `/v1/chat/completions` 的端点，通过 `FX_BASE`（默认 `http://127.0.0.1:11434`）、`FX_ALIAS`（模型名）及可选的 `FX_API_KEY` / `FX_API_KEY_FILE` 指定：
+
+```bash
+# 方式 A：接入 Ollama（默认在 :11434 原生提供 /v1/chat/completions）
+export FX_BASE=http://127.0.0.1:11434
+export FX_ALIAS=qwen2.5:32b
+
+# 方式 B：接入任意 OpenAI 兼容 API（vLLM / LM Studio / llama-server / 远端接口）
+export FX_BASE=https://api.example.com
+export FX_ALIAS=your-model-name
+export FX_API_KEY=sk-...
+
+# 方式 C：使用内置脚本拉起本机 llama-server
+MODEL_PATH=/path/to/your-model.gguf ./parallax serve model
+```
+
+  - 向量嵌入服务（可选，用于混合向量检索）：任意兼容 `/v1/embeddings` 的端点，通过 `EMBED_BASE` 指定（默认 `http://127.0.0.1:11435`，如 `MODEL_PATH=/path/to/bge-m3.gguf ./parallax serve embed`）。
 - **离线知识库与外部工具（可选）**：
   - 离线库放在 `./kb/`（`kb.sqlite`、`cve.sqlite`、`vectors.npy`、`vector_index.json`）或通过 `PARALLAX_KB_DIR` 指定；当本地 `./kb/` 缺失时，会自动回退探测 `../kb/`。
   - 外部安全工具（如 `ffuf`、`sqlmap`、`jsluice` 等）放在 `./tools/` 或通过 `PARALLAX_TOOLS_DIR` 指定；当本地 `./tools/bin` 缺失时，会自动回退探测 `../tools/`。
@@ -222,8 +239,9 @@ playwright install chromium
 ### 2. 启动服务与自检
 
 ```bash
-# 启动本地模型 + embedding 服务（--all 额外启动问答后端 :8095 与 Web UI :8096）
-./parallax serve
+# 若使用本机 llama-server 脚本（如已通过 FX_BASE 对接 Ollama 或远端 API 可跳过）
+MODEL_PATH=/path/to/model.gguf ./parallax serve model
+MODEL_PATH=/path/to/bge-m3.gguf ./parallax serve embed
 ./parallax serve status
 ./parallax serve stop
 
@@ -243,12 +261,18 @@ playwright install chromium
 
 | 变量 | 说明 |
 | --- | --- |
+| `FX_BASE` | OpenAI 兼容推理服务基础地址（默认 `http://127.0.0.1:11434`，自动请求 `${FX_BASE}/v1/chat/completions`） |
+| `FX_ALIAS` | 请求推理服务时携带的模型名/别名 |
+| `FX_API_KEY` | 外部或带鉴权 OpenAI 兼容 API 的 Bearer 密钥（留空则不带鉴权） |
+| `FX_API_KEY_FILE` | 存放 API 密钥的文件路径（仅在 `FX_API_KEY` 未设置且显式指定时读取） |
+| `EMBED_BASE` | OpenAI 兼容向量嵌入服务基础地址（默认 `http://127.0.0.1:11435`） |
+| `LLAMA_BIN` / `MODEL_PATH` | 内置 `serve/*.sh` 启动 `llama-server` 时使用的可执行文件与 GGUF 模型路径 |
 | `PARALLAX_PYTHON` | 显式指定 `./parallax` 自动切换的 Python 解释器路径 |
 | `PARALLAX_NO_REEXEC=1` | 禁用虚拟环境自动重执行 |
 | `PARALLAX_KB_DIR` | 指定 `kb.sqlite`、`cve.sqlite`、`vectors.npy` 所在目录 |
 | `PARALLAX_TOOLS_DIR` | 指定外部安全工具根目录（下含 `bin/`、`sqlmap/`、`pylib/` 等） |
 | `PARALLAX_LAST_RUN_FILE` | 覆盖默认记录最近一次 `rundir` 的指针文件路径（默认 `./.parallax-last-run`） |
-| `FX_PROXY` | 显式为公网查询/更新工具指定代理（默认对本机目标禁用代理） |
+| `FX_PROXY` | 显式为公网查询/更新工具指定代理（默认为空，且对本机目标禁用代理） |
 | `FX_ALLOW_EXEC` | 控制 `run_python` 验证沙箱开关（扫描命令默认开启，显式设 `0` 时尊重调用方） |
 | `NO_COLOR=1` | 禁用终端 ANSI 颜色与富文本边框 |
 
@@ -278,7 +302,7 @@ playwright install chromium
 
 ### 2. 多角色认证配置（`--auth`）
 
-认证文件顶层 `origin` **必须与 `--target` 同源**；口令在表单/JSON 登录配方中以 `"<ref>"` 占位，实际值仅在内存中引用并由 `l0_auth_seed.json`（`0600`）隔离保存。
+认证文件顶层 `origin` **必须与 `--target` 同源**，可直接复制 [examples/accounts.example.json](examples/accounts.example.json) 作为模板修改；口令在表单/JSON 登录配方中以 `"<ref>"` 占位，实际值仅在内存中引用并由 `l0_auth_seed.json`（`0600`）隔离保存。
 
 ```json
 {

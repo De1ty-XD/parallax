@@ -318,10 +318,13 @@ def serve(port=8095, scope_hosts=None):
                 _os.environ["FX_FAST_TOOLS"] = "1"
             else:
                 _os.environ.pop("FX_FAST_TOOLS", None)
-            # 代理开关：关闭时清除环境变量（sec_tools 动态读取）。
+            # 代理开关：显式传 URL 时启用，为 True 时沿用已有 FX_PROXY，关闭时清除环境变量。
             _proxy = (req or {}).get("proxy")
-            if _proxy is True:
-                _os.environ["FX_PROXY"] = _os.environ.get("FX_PROXY") or "http://127.0.0.1:10808"
+            if isinstance(_proxy, str) and _proxy.strip():
+                _os.environ["FX_PROXY"] = _proxy.strip()
+            elif _proxy is True:
+                if _os.environ.get("FX_PROXY"):
+                    _os.environ["FX_PROXY"] = _os.environ["FX_PROXY"].strip()
             elif _proxy is False:
                 _os.environ.pop("FX_PROXY", None)
             print("  → 问：%s  [scope=%s policy=%s fast=%s]"

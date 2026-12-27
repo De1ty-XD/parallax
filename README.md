@@ -205,16 +205,33 @@ All state files are atomically read and written through `state.update()` in `pip
 ### 1. Prerequisites
 
 - **Python**: 3.11+ (creating `.venv/` or `hfenv/` at the repo root is recommended; `./parallax` automatically detects and re-executes using the virtual environment interpreter).
-- **Python packages**: `requests`, `numpy`, `rich` (optional but recommended; falls back cleanly to plain text/ANSI output). Dynamic SPA mapping requires `playwright` and Chromium:
+- **Python packages**: Install core dependencies via `requirements.txt`. Dynamic SPA mapping additionally requires `playwright` and Chromium:
 
 ```bash
-pip install requests numpy rich playwright
-playwright install chromium
+pip install -r requirements.txt
+
+# Optional: enable Playwright dynamic SPA recon & browser XSS proof
+pip install playwright && playwright install chromium
 ```
 
-- **Local Model Services**:
-  - Primary inference server: OpenAI-compatible endpoint listening on `http://127.0.0.1:11434` by default (e.g., `llama-server`).
-  - Embedding server: Listening on `http://127.0.0.1:11435` by default (`bge-m3`, pure embedding mode).
+- **LLM & Embedding Backends (llama-server, Ollama, or any OpenAI-compatible API)**:
+  - Primary inference server: Any OpenAI-compatible `/v1/chat/completions` endpoint configured via `FX_BASE` (default `http://127.0.0.1:11434`), `FX_ALIAS` (model name), and optional `FX_API_KEY` / `FX_API_KEY_FILE`:
+
+```bash
+# Option A: Ollama (already exposes /v1/chat/completions on :11434)
+export FX_BASE=http://127.0.0.1:11434
+export FX_ALIAS=qwen2.5:32b
+
+# Option B: Any OpenAI-compatible API (vLLM, LM Studio, llama-server, or remote endpoint)
+export FX_BASE=https://api.example.com
+export FX_ALIAS=your-model-name
+export FX_API_KEY=sk-...
+
+# Option C: Launch local llama-server via bundled scripts
+MODEL_PATH=/path/to/your-model.gguf ./parallax serve model
+```
+
+  - Embedding server (optional, for vector KB retrieval): Any OpenAI-compatible `/v1/embeddings` endpoint configured via `EMBED_BASE` (default `http://127.0.0.1:11435`, e.g., `MODEL_PATH=/path/to/bge-m3.gguf ./parallax serve embed`).
 - **Offline Knowledge Base & Optional Security Tools**:
   - Place offline databases under `./kb/` (`kb.sqlite`, `cve.sqlite`, `vectors.npy`, `vector_index.json`) or set `PARALLAX_KB_DIR`. If `./kb/` is missing, Parallax automatically falls back to `../kb/`.
   - Place optional external security tools (e.g., `ffuf`, `sqlmap`, `jsluice`) under `./tools/` or set `PARALLAX_TOOLS_DIR`. If `./tools/bin` is missing, Parallax automatically falls back to `../tools/`.
@@ -222,8 +239,9 @@ playwright install chromium
 ### 2. Start Services & Health Check
 
 ```bash
-# Start local LLM + embedding servers (--all also starts the Q&A backend :8095 & Web UI :8096)
-./parallax serve
+# If using local llama-server scripts (skip if pointing FX_BASE at Ollama or a remote API)
+MODEL_PATH=/path/to/model.gguf ./parallax serve model
+MODEL_PATH=/path/to/bge-m3.gguf ./parallax serve embed
 ./parallax serve status
 ./parallax serve stop
 
@@ -243,12 +261,18 @@ To build or incrementally update offline CVE / Exploit-DB / CISA KEV datasets:
 
 | Variable | Description |
 | --- | --- |
+| `FX_BASE` | Base URL of the OpenAI-compatible inference server (default `http://127.0.0.1:11434`; Parallax posts to `${FX_BASE}/v1/chat/completions`) |
+| `FX_ALIAS` | Model name/alias sent in chat completion requests |
+| `FX_API_KEY` | Optional Bearer API key for external/authenticated OpenAI-compatible endpoints |
+| `FX_API_KEY_FILE` | Optional path to a file containing the API key (used when `FX_API_KEY` is unset) |
+| `EMBED_BASE` | Base URL of the OpenAI-compatible embedding server (default `http://127.0.0.1:11435`) |
+| `LLAMA_BIN` / `MODEL_PATH` | Optional binary & GGUF model path for the bundled `serve/*.sh` `llama-server` launchers |
 | `PARALLAX_PYTHON` | Explicitly specify the Python interpreter `./parallax` switches to |
 | `PARALLAX_NO_REEXEC=1` | Disable automatic virtual environment re-execution |
 | `PARALLAX_KB_DIR` | Directory containing `kb.sqlite`, `cve.sqlite`, and `vectors.npy` |
 | `PARALLAX_TOOLS_DIR` | Root directory for external security tools (`bin/`, `sqlmap/`, `pylib/`, etc.) |
 | `PARALLAX_LAST_RUN_FILE` | Override the pointer file tracking the most recent `rundir` (default `./.parallax-last-run`) |
-| `FX_PROXY` | Optional proxy for public lookup/update tools (proxies are disabled by default for localhost targets) |
+| `FX_PROXY` | Optional proxy for public lookup/update tools (empty by default; proxies are disabled for localhost targets) |
 | `FX_ALLOW_EXEC` | Toggle the `run_python` verification sandbox (enabled by default during scans; respected if explicitly set to `0`) |
 | `NO_COLOR=1` | Disable ANSI terminal colors and rich borders |
 
@@ -278,7 +302,7 @@ To build or incrementally update offline CVE / Exploit-DB / CISA KEV datasets:
 
 ### 2. Multi-Role Authentication (`--auth`)
 
-The top-level `origin` **must match `--target`'s origin**. Passwords in Form/JSON login recipes use the `"<ref>"` placeholder; actual values are referenced only in memory and isolated inside `l0_auth_seed.json` (`0600`).
+The top-level `origin` **must match `--target`'s origin**. Copy [examples/accounts.example.json](examples/accounts.example.json) as a starting template. Passwords in Form/JSON login recipes use the `"<ref>"` placeholder; actual values are referenced only in memory and isolated inside `l0_auth_seed.json` (`0600`).
 
 ```json
 {

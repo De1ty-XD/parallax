@@ -1,39 +1,60 @@
 #!/usr/bin/env bash
 # ============================================================================
-# embedding server（llama-server，默认仅监听 127.0.0.1:11435）
+# Local embedding server launcher (llama-server, defaults to 127.0.0.1:11435)
 #
-#   用法:
-#     bash serve/run-embed.sh            # 启动（已在运行则直接返回 0）
-#     bash serve/run-embed.sh stop       # 停止
-#     bash serve/run-embed.sh status     # 查看状态
-#     bash serve/run-embed.sh restart
+#   Usage:
+#     MODEL_PATH=/path/to/bge-m3.gguf bash serve/run-embed.sh         # start
+#     bash serve/run-embed.sh stop                                    # stop
+#     bash serve/run-embed.sh status                                  # status
+#     MODEL_PATH=/path/to/bge-m3.gguf bash serve/run-embed.sh restart # restart
 #
-#   可选环境变量:
-#     PORT=11435 EMBED_DIR=~/models/embed  LLAMA_DIR=~/llama-mtp
-#     CTX=8192   API_KEY=sk-xxx            FORCE=1   # 强制清理占用端口的进程
+#   Optional environment variables:
+#     LLAMA_BIN=/path/to/llama-server  (or LLAMA_DIR=/path/to/llama.cpp; defaults to PATH)
+#     MODEL_PATH=/path/to/embed.gguf   (required for start; alias: MODEL)
+#     EMBED_DIR=/path/to/embed-dir     (optional directory fallback if MODEL_PATH unset)
+#     HOST=127.0.0.1  PORT=11435  CTX=8192  GPU_LAYERS=999  ALIAS=bge-m3
+#     API_KEY=sk-xxx                   (optional; leave empty for localhost-only)
+#     FORCE=1                          (force-kill any process holding PORT)
 # ============================================================================
 set -euo pipefail
 
-LLAMA_DIR="${LLAMA_DIR:-$HOME/llama-mtp}"        # llama.cpp 构建目录
-EMBED_DIR="${EMBED_DIR:-$HOME/models/embed}"
+resolve_llama_bin() {
+  if [ -n "${LLAMA_BIN:-}" ]; then
+    echo "$LLAMA_BIN"
+    return 0
+  fi
+  if [ -n "${LLAMA_DIR:-}" ]; then
+    for cand in "$LLAMA_DIR/build/bin/llama-server" "$LLAMA_DIR/bin/llama-server" "$LLAMA_DIR/llama-server"; do
+      if [ -x "$cand" ]; then
+        echo "$cand"
+        return 0
+      fi
+    done
+  fi
+  command -v llama-server 2>/dev/null || true
+}
+
 PORT="${PORT:-11435}"
 HOST="${HOST:-127.0.0.1}"
-CTX="${CTX:-8192}"                               # 模型原生上下文上限
-API_KEY="${API_KEY:-}"                           # 留空则不鉴权（仅本机监听）
+CTX="${CTX:-8192}"
+GPU_LAYERS="${GPU_LAYERS:-999}"
+API_KEY="${API_KEY:-}"
 FORCE="${FORCE:-0}"
 ALIAS="${ALIAS:-bge-m3}"
-MODEL="${MODEL:-$EMBED_DIR/bge-m3-fp16.gguf}"
+MODEL_PATH="${MODEL_PATH:-${MODEL:-}}"
+if [ -z "$MODEL_PATH" ] && [ -n "${EMBED_DIR:-}" ]; then
+  MODEL_PATH="$EMBED_DIR/bge-m3-fp16.gguf"
+fi
 
 SERVE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PIDFILE="$SERVE_DIR/run-embed.pid"
 LOGFILE="$SERVE_DIR/run-embed.log"
 BASE="http://$HOST:$PORT"
-BIN="$LLAMA_DIR/build/bin/llama-server"
+BIN="$(resolve_llama_bin)"
 
 die() { echo "✗ $*" >&2; exit 1; }
 info() { echo "  $*"; }
 
-# 状态查询
 health() { curl -s -m 3 "$BASE/health" 2>/dev/null || true; }
 
 port_busy() { lsof -nP -iTCP:"$PORT" -sTCP:LISTEN >/dev/null 2>&1; }
@@ -46,53 +67,50 @@ pid_running() {
 
 is_healthy() { [ "$(health)" = '{"status":"ok"}' ]; }
 
-# 停止
 do_stop() {
   if pid_running; then
     local p; p="$(cat "$PIDFILE")"
-    info "停止 pid $p ..."
+    info "Stopping pid $p ..."
     kill "$p" 2>/dev/null || true
     for _ in $(seq 1 40); do kill -0 "$p" 2>/dev/null || break; sleep 0.25; done
     if kill -0 "$p" 2>/dev/null; then kill -9 "$p" 2>/dev/null || true; sleep 0.5; fi
-    info "已停止"
+    info "Stopped"
   else
-    info "pid 文件无对应进程"
+    info "No running process recorded in pidfile"
   fi
   rm -f "$PIDFILE"
 }
 
 do_status() {
-  echo "── embedding server 状态 ──────────────────────────────"
-  info "端口    : $PORT"
-  info "健康    : $(health)"
-  info "启动    : $([ -f "$LOGFILE" ] && echo "$LOGFILE" || echo '未启动过')"
-  if pid_running; then info "pid     : $(cat "$PIDFILE")"; else info "pid     : 无"; fi
+  echo "── embedding server status ────────────────────────────"
+  info "Port    : $PORT"
+  info "Health  : $(health)"
+  info "Log     : $([ -f "$LOGFILE" ] && echo "$LOGFILE" || echo 'not started')"
+  if pid_running; then info "PID     : $(cat "$PIDFILE")"; else info "PID     : none"; fi
   if port_busy; then
-    info "监听方  :"
+    info "Listener:"
     lsof -nP -iTCP:"$PORT" -sTCP:LISTEN 2>/dev/null | tail -n +2 | sed 's/^/            /'
   else
-    info "监听方  : 无"
+    info "Listener: none"
   fi
-  info "模型    : $MODEL"
+  info "Model   : ${MODEL_PATH:-<unset>}"
   echo "───────────────────────────────────────────────────────"
 }
 
-# 启动
 do_start() {
-  command -v lsof >/dev/null 2>&1 || die "缺少 lsof，无法做端口检查"
-  [ -x "$BIN" ] || die "找不到 llama-server: $BIN"
-  [ -f "$MODEL" ] || die "找不到模型文件: $MODEL（先下载 BGE-M3 GGUF）"
+  command -v lsof >/dev/null 2>&1 || die "lsof is required for port checks"
+  [ -n "$BIN" ] && [ -x "$BIN" ] || die "llama-server not found. Set LLAMA_BIN=/path/to/llama-server (or add llama-server to PATH)."
+  [ -n "$MODEL_PATH" ] && [ -f "$MODEL_PATH" ] || die "Embedding model not found: ${MODEL_PATH:-<unset>}. Set MODEL_PATH=/path/to/bge-m3.gguf."
 
   if is_healthy; then
-    echo "✓ embedding server 已在 :$PORT 运行，无需重启"
+    echo "✓ embedding server is already running on :$PORT"
     do_status
     return 0
   fi
 
-  # 端口已被其他进程占用时默认报错退出，除非 FORCE=1
   if port_busy; then
     if [ "$FORCE" = "1" ]; then
-      echo "⚠ FORCE=1：清理占用 :$PORT 的进程"
+      echo "⚠ FORCE=1: terminating process on :$PORT"
       do_stop
       local victims
       victims="$(lsof -nP -tiTCP:"$PORT" -sTCP:LISTEN 2>/dev/null || true)"
@@ -100,35 +118,25 @@ do_start() {
       sleep 1
     else
       {
-        echo "✗ 端口 :$PORT 已被占用，且不是本脚本的 embedding server。"
-        echo "  占用方："
+        echo "✗ Port :$PORT is already in use by another process."
+        echo "  Listener:"
         lsof -nP -iTCP:"$PORT" -sTCP:LISTEN 2>/dev/null | tail -n +2 | sed 's/^/    /'
-        echo "  处理办法：先腾空该端口，或显式 FORCE=1 抢占（会杀掉上面的进程）。"
+        echo "  Free the port first, or re-run with FORCE=1 to take it over."
       } >&2
       exit 1
     fi
   fi
 
   local ARGS=(
-    -m "$MODEL"
-
-    # 纯 embedding 模式（pooling 沿用 GGUF 元数据）
+    -m "$MODEL_PATH"
     --embeddings
-    --embd-normalize 2    # L2 归一化，使点积等价于余弦相似度
-
-    # 上下文与批处理
+    --embd-normalize 2
     -c "$CTX" -b "$CTX" -ub "$CTX" --parallel 1
-
-    # 计算与内存策略
-    -ngl 999              # 全部层交给 Metal
-    -lm mmap              # 由操作系统管理页缓存
-
-    # 服务接口与超时
-    --alias "$ALIAS"      # OpenAI API model 字段名
-    --metrics             # Prometheus /metrics
+    -ngl "$GPU_LAYERS"
+    --alias "$ALIAS"
+    --metrics
     --timeout 3600
     --no-webui
-
     --host "$HOST" --port "$PORT"
   )
 
@@ -136,31 +144,30 @@ do_start() {
     ARGS+=(--api-key "$API_KEY")
   fi
 
-  echo "→ 启动 embedding server :$PORT"
-  info "模型 : $MODEL"
-  info "日志 : $LOGFILE"
+  echo "→ Starting embedding server on :$PORT"
+  info "Model: $MODEL_PATH"
+  info "Log  : $LOGFILE"
   nohup "$BIN" "${ARGS[@]}" >"$LOGFILE" 2>&1 &
   local pid=$!
   echo "$pid" >"$PIDFILE"
 
-  # 等待健康检查就绪（上限 300s）
   local i
   for i in $(seq 1 600); do
     if is_healthy; then
-      echo "✓ embedding server 就绪（pid $pid, :$PORT, $(($i / 2))s）"
+      echo "✓ embedding server ready (pid $pid, :$PORT, $(($i / 2))s)"
       do_status
       return 0
     fi
     if ! kill -0 "$pid" 2>/dev/null; then
       rm -f "$PIDFILE"
-      echo "✗ 进程已退出，日志尾部：" >&2
+      echo "✗ Process exited early; tail of log:" >&2
       tail -n 30 "$LOGFILE" >&2
       exit 1
     fi
     sleep 0.5
   done
 
-  echo "✗ 健康检查超时（300s），日志尾部：" >&2
+  echo "✗ Health check timed out (300s); tail of log:" >&2
   tail -n 30 "$LOGFILE" >&2
   exit 1
 }
@@ -170,5 +177,5 @@ case "${1:-start}" in
   stop)    do_stop ;;
   restart) do_stop; do_start ;;
   status)  do_status ;;
-  *)       die "用法: $0 {start|stop|restart|status}" ;;
+  *)       die "Usage: $0 {start|stop|restart|status}" ;;
 esac

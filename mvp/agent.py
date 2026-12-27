@@ -66,14 +66,13 @@ ALIAS = os.environ.get("FX_ALIAS", "qwen38-fx")
 _FX_TEMPERATURE = float(os.environ.get("FX_TEMPERATURE", "0"))
 _FX_API_KEY = os.environ.get("FX_API_KEY", "").strip()
 if not _FX_API_KEY:
-    _kf = os.environ.get("FX_API_KEY_FILE") or os.path.join(
-        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-        "secrets", "deepseek.key")
-    try:
-        if os.path.isfile(_kf):
-            _FX_API_KEY = open(_kf, encoding="utf-8").read().strip()
-    except Exception:                                            # noqa: BLE001
-        _FX_API_KEY = ""
+    _kf = os.environ.get("FX_API_KEY_FILE", "").strip()
+    if _kf:
+        try:
+            if os.path.isfile(_kf):
+                _FX_API_KEY = open(_kf, encoding="utf-8").read().strip()
+        except Exception:                                        # noqa: BLE001
+            _FX_API_KEY = ""
 _EXTERNAL_API = bool(_FX_API_KEY)
 
 MAX_ROUNDS = int(os.environ.get("FX_MAX_ROUNDS", "12"))

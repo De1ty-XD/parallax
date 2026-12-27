@@ -1,48 +1,91 @@
 #!/usr/bin/env bash
 # ============================================================================
-# Qwen3.8-Flash-Next-Uncensored (Q6_K) — 生产服务配置
+# Local OpenAI-compatible inference server launcher (llama-server)
 #
-#   用法:  ./run-fx-prod.sh
-#   可选:  PORT=11434 API_KEY=sk-xxx LLAMA_DIR=~/llama-mtp ./run-fx-prod.sh
+#   Usage:
+#     MODEL_PATH=/path/to/model.gguf bash serve/run-fx-prod.sh
+#
+#   Optional environment variables:
+#     LLAMA_BIN=/path/to/llama-server   (or LLAMA_DIR=/path/to/llama.cpp; defaults to PATH)
+#     MODEL_PATH=/path/to/model.gguf    (required)
+#     MMPROJ_PATH=/path/to/mmproj.gguf  (optional multimodal projector)
+#     DRAFT_MODEL_PATH=/path/to/mtp.gguf (optional MTP draft model)
+#     DRAFT_N_MAX=2                     (speculative draft token limit)
+#     MODEL_ALIAS=qwen38-fx             (OpenAI API model alias; matches FX_ALIAS)
+#     HOST=127.0.0.1  PORT=11434
+#     CTX_SIZE=65536  PARALLEL=2  GPU_LAYERS=999
+#     BATCH_SIZE=4096 UBATCH_SIZE=1024  KV_TYPE=f16
+#     API_KEY=sk-xxx                    (optional; leave empty for localhost-only)
 # ============================================================================
 set -euo pipefail
 
-LLAMA_DIR="${LLAMA_DIR:-$HOME/llama-mtp}"     # 含 MTP 支持的 llama.cpp 构建
-MODEL_DIR="${MODEL_DIR:-$HOME/models/qwen38-fx-q6k}"
+resolve_llama_bin() {
+  if [ -n "${LLAMA_BIN:-}" ]; then
+    echo "$LLAMA_BIN"
+    return 0
+  fi
+  if [ -n "${LLAMA_DIR:-}" ]; then
+    for cand in "$LLAMA_DIR/build/bin/llama-server" "$LLAMA_DIR/bin/llama-server" "$LLAMA_DIR/llama-server"; do
+      if [ -x "$cand" ]; then
+        echo "$cand"
+        return 0
+      fi
+    done
+  fi
+  command -v llama-server 2>/dev/null || true
+}
+
+BIN="$(resolve_llama_bin)"
+MODEL_PATH="${MODEL_PATH:-}"
+MMPROJ_PATH="${MMPROJ_PATH:-}"
+DRAFT_MODEL_PATH="${DRAFT_MODEL_PATH:-}"
+DRAFT_N_MAX="${DRAFT_N_MAX:-2}"
+MODEL_ALIAS="${MODEL_ALIAS:-${FX_ALIAS:-qwen38-fx}}"
+HOST="${HOST:-127.0.0.1}"
 PORT="${PORT:-11434}"
-API_KEY="${API_KEY:-}"                        # 留空则不鉴权（仅限本机监听）
+CTX_SIZE="${CTX_SIZE:-65536}"
+PARALLEL="${PARALLEL:-2}"
+GPU_LAYERS="${GPU_LAYERS:-999}"
+BATCH_SIZE="${BATCH_SIZE:-4096}"
+UBATCH_SIZE="${UBATCH_SIZE:-1024}"
+KV_TYPE="${KV_TYPE:-f16}"
+API_KEY="${API_KEY:-}"
+
+if [ -z "$BIN" ] || [ ! -x "$BIN" ]; then
+  echo "✗ llama-server binary not found." >&2
+  echo "  Install llama.cpp or set LLAMA_BIN=/path/to/llama-server (or LLAMA_DIR=/path/to/llama.cpp)." >&2
+  echo "  Alternatively, point Parallax at Ollama or any OpenAI-compatible API via FX_BASE and FX_ALIAS." >&2
+  exit 1
+fi
+
+if [ -z "$MODEL_PATH" ] || [ ! -f "$MODEL_PATH" ]; then
+  echo "✗ MODEL_PATH is not set or does not exist: ${MODEL_PATH:-<empty>}" >&2
+  echo "  Example: MODEL_PATH=/path/to/your-model.gguf bash serve/run-fx-prod.sh" >&2
+  exit 1
+fi
 
 ARGS=(
-  # 模型权重与多模态投影
-  -m       "$MODEL_DIR/Qwen3.8-Flash-Next-Uncensored-Q6_K-00001-of-00005.gguf"
-  --mmproj "$MODEL_DIR/mmproj-Qwen3.8-Flash-Next-Uncensored-F16.gguf"
-
-  # MTP 投机解码（draft-n-max=2；更大值会增加 MoE 验证开销）
-  -md "$MODEL_DIR/Qwen3.8-Flash-Next-Uncensored-MTP-draft.gguf"
-  --spec-type draft-mtp --spec-draft-n-max 2
-
-  # 上下文总池（按 --parallel 均分；单请求用满 256k 可改为 --parallel 1）
-  -c 262144 --parallel 2
-
-  # Metal 全层卸载与批处理参数
-  -ngl 999            # 全部层交给 Metal
-  -b 4096 -ub 1024    # logical / physical batch 大小
-
-  # KV cache 满精度 f16（内存吃紧可改为 q8_0）
-  -ctk f16 -ctv f16
-
-  # 系统页缓存、chat 模板/tool_calls 与监控
-  -lm mmap            # 由操作系统管理页缓存
-  --jinja             # 启用 Qwen chat 模板与工具调用
-  --metrics           # 暴露 Prometheus /metrics
+  -m "$MODEL_PATH"
+  -c "$CTX_SIZE" --parallel "$PARALLEL"
+  -ngl "$GPU_LAYERS"
+  -b "$BATCH_SIZE" -ub "$UBATCH_SIZE"
+  -ctk "$KV_TYPE" -ctv "$KV_TYPE"
+  --jinja
+  --metrics
   --timeout 3600
-
-  --host 127.0.0.1 --port "$PORT" --alias qwen38-fx
+  --host "$HOST" --port "$PORT" --alias "$MODEL_ALIAS"
 )
 
-# 启用 API key 鉴权（客户端需携带 Authorization: Bearer <key>）
+if [ -n "$MMPROJ_PATH" ]; then
+  ARGS+=(--mmproj "$MMPROJ_PATH")
+fi
+
+if [ -n "$DRAFT_MODEL_PATH" ]; then
+  ARGS+=(-md "$DRAFT_MODEL_PATH" --spec-type draft-mtp --spec-draft-n-max "$DRAFT_N_MAX")
+fi
+
 if [ -n "$API_KEY" ]; then
   ARGS+=(--api-key "$API_KEY")
 fi
 
-exec "$LLAMA_DIR/build/bin/llama-server" "${ARGS[@]}"
+exec "$BIN" "${ARGS[@]}"

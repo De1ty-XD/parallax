@@ -88,11 +88,11 @@ def _first_existing(cands) -> str | None:
 
 def resolve_tokenizer() -> tuple[str, str]:
     """返回 (llama-tokenize 可执行文件, 词表 gguf)。"""
+    import shutil
     tok = _first_existing([
         os.environ.get("LLAMA_TOKENIZE"),
-        "~/llama-mtp/build/bin/llama-tokenize",
+        shutil.which("llama-tokenize"),
         "~/llama.cpp/build/bin/llama-tokenize",
-        os.path.join(ROOT, "llama-mtp", "build", "bin", "llama-tokenize"),
     ])
     if not tok:
         raise SystemExit("✗ 找不到 llama-tokenize（设 LLAMA_TOKENIZE 环境变量指定路径）")
@@ -100,14 +100,12 @@ def resolve_tokenizer() -> tuple[str, str]:
     vocab = None
     for c in [os.environ.get("FX_VOCAB"),
               os.environ.get("FX_MODEL"),
-              "~/models/qwen38-fx-q6k/Qwen3.8-Flash-Next-Uncensored-MTP-draft.gguf",
-              os.path.join(ROOT, "qwen38-fx-q6k",
-                           "Qwen3.8-Flash-Next-Uncensored-MTP-draft.gguf")]:
+              os.environ.get("MODEL_PATH")]:
         if c and os.path.isfile(os.path.expanduser(c)):
             vocab = os.path.expanduser(c)
             break
     if not vocab:
-        raise SystemExit("✗ 找不到词表 gguf（设 FX_VOCAB 环境变量指定路径）")
+        raise SystemExit("✗ 找不到词表 gguf（设 FX_VOCAB 或 MODEL_PATH 环境变量指定路径）")
     return tok, vocab
 
 

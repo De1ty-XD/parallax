@@ -624,10 +624,6 @@ _EXTRA = [
     ("ui",  8096, "/", 15,
      [PY, "-u", "ui/server.py", "--port", "8096"], "."),
 ]
-_DEV_TARGETS = [
-    ("target-hard", 8093, "/", 15, [PY, "site.py", "8093"], "eval/targets/hard"),
-    ("target-easy", 8090, "/", 15, [PY, "site.py", "8090"], "eval/targets/easy"),
-]
 
 
 def _health(port, path, timeout=2.0):
@@ -733,10 +729,10 @@ def cmd_serve(args):
             action = a
         elif a in ("--all", "-a"):
             show_all = True
-        elif a in ("model", "embed", "targets", "backend"):
+        elif a in ("model", "embed", "backend"):
             only = a
 
-    extra = list(_EXTRA) + (list(_DEV_TARGETS) if _is_dev_mode() else [])
+    extra = list(_EXTRA)
     pids = _load_pids()
 
     if action == "status":
@@ -792,11 +788,6 @@ def cmd_serve(args):
         todo = [x for x in _SERVICES if x[0] == "model"]
     elif only == "embed":
         todo = [x for x in _SERVICES if x[0] == "embed"]
-    elif only == "targets":
-        if not _is_dev_mode():
-            print("  ✗ 当前为纯净发布目录，不包含开发靶场服务", file=sys.stderr)
-            return 2
-        todo = list(_DEV_TARGETS)
     elif only == "backend":
         todo = list(_EXTRA)
     else:

@@ -19,6 +19,7 @@ mvp/.config/
 # Large optional offline assets
 kb/*.sqlite*
 kb/*.npy
+kb/vector_index.json
 tools/
 embed/
 hfenv/

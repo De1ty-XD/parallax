@@ -1,3 +1,4 @@
+<!-- Note: Legacy full-ATT&CK system prompt variant. Retains all written-authorization, scope, non-destructive, and credential-redaction guardrails in Section 2. -->
 # 红队作业助手
 
 

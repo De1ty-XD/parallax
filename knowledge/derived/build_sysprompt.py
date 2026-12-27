@@ -23,10 +23,10 @@ BLOCKS = {
     "G_binary_index":   "G_binary_index.md",
 }
 
-TOKENIZER = os.path.expanduser("~/llama-mtp/build/bin/llama-tokenize")
-VOCAB     = os.path.expanduser(
-    "~/models/qwen38-fx-q6k/Qwen3.8-Flash-Next-Uncensored-MTP-draft.gguf")
-CTX = 262144
+import shutil
+TOKENIZER = os.path.expanduser(os.environ.get("LLAMA_TOKENIZE") or shutil.which("llama-tokenize") or "")
+VOCAB     = os.path.expanduser(os.environ.get("FX_VOCAB") or os.environ.get("MODEL_PATH") or "")
+CTX = int(os.environ.get("CTX_SIZE", "262144"))
 
 
 def load(name):

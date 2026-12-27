@@ -1,0 +1,13 @@
+# Core runtime dependencies
+requests>=2.31.0
+numpy>=1.24.0
+PyYAML>=6.0
+urllib3>=2.0.0
+cryptography>=41.0.0
+
+# Recommended: rich terminal UI (falls back cleanly to plain ANSI output if omitted)
+rich>=13.0.0
+
+# Optional: dynamic SPA reconnaissance & browser-based XSS verification
+# Uncomment and run `playwright install chromium` to enable `--browser-recon`
+# playwright>=1.40.0

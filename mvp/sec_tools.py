@@ -46,12 +46,12 @@ DEFAULT_TIMEOUT = 180
 MAX_OUTPUT = 1800
 
 
-_PROXY_DEFAULT = "http://127.0.0.1:10808"
+_PROXY_DEFAULT = ""
 
 
 def proxy_url():
-    """每次调用动态读取代理 URL，支持运行时切换。"""
-    return os.environ.get("FX_PROXY") or _PROXY_DEFAULT
+    """每次调用动态读取代理 URL，支持运行时切换（未设置 FX_PROXY 时为空）。"""
+    return (os.environ.get("FX_PROXY") or _PROXY_DEFAULT).strip()
 
 
 def _run(argv, timeout=DEFAULT_TIMEOUT, env_extra=None, cwd=None, proxy=False,
@@ -66,7 +66,9 @@ def _run(argv, timeout=DEFAULT_TIMEOUT, env_extra=None, cwd=None, proxy=False,
     env.pop("ALL_PROXY", None)
     env["NO_PROXY"] = "*"
     if proxy:
-        env["HTTP_PROXY"] = env["HTTPS_PROXY"] = proxy_url()
+        _px = proxy_url()
+        if _px:
+            env["HTTP_PROXY"] = env["HTTPS_PROXY"] = _px
         env.pop("NO_PROXY", None)
     if env_extra:
         env.update(env_extra)
@@ -906,7 +908,9 @@ def run_isolated(argv, *, timeout=120, task_id=None, log_path=None,
     env.pop("ALL_PROXY", None)
     env["NO_PROXY"] = "*"
     if proxy:
-        env["HTTP_PROXY"] = env["HTTPS_PROXY"] = proxy_url()
+        _px = proxy_url()
+        if _px:
+            env["HTTP_PROXY"] = env["HTTPS_PROXY"] = _px
         env.pop("NO_PROXY", None)
     if env_extra:
         try:

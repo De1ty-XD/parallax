@@ -1,0 +1,51 @@
+{
+  "origin": "http://127.0.0.1:8080",
+  "accounts": [
+    {
+      "identity_id": "alice",
+      "role": "member",
+      "team": "team-a",
+      "password": "CHANGE_ME_ALICE_PASSWORD",
+      "login": {
+        "url": "/api/auth/login",
+        "method": "POST",
+        "encoding": "json",
+        "fields": {
+          "email": "alice@example.com",
+          "password": "<ref>"
+        },
+        "password_key": "password"
+      }
+    },
+    {
+      "identity_id": "bob",
+      "role": "member",
+      "team": "team-b",
+      "password": "CHANGE_ME_BOB_PASSWORD",
+      "login": {
+        "url": "/login",
+        "method": "POST",
+        "fields": {
+          "username": "bob",
+          "password": "<ref>"
+        },
+        "password_key": "password"
+      }
+    },
+    {
+      "identity_id": "admin",
+      "role": "admin",
+      "bearer": "CHANGE_ME_BEARER_TOKEN"
+    },
+    {
+      "identity_id": "auditor",
+      "role": "auditor",
+      "cookies": [
+        {
+          "name": "sid",
+          "value": "CHANGE_ME_SESSION_COOKIE"
+        }
+      ]
+    }
+  ]
+}
