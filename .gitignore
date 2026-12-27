@@ -1,0 +1,32 @@
+# Runtime & generated artifacts
+runs/
+.parallax-last-run
+serve/.parallax-pids.json
+serve/*.log
+serve/*.pid
+mvp/logs/*.jsonl
+mvp/logs/*.report.md
+mvp/logs/*.log
+mvp/logs/*.state.json
+mvp/logs/findings/
+mvp/logs/tasks/
+mvp/engagement/*.db*
+mvp/experience/*.db*
+mvp/findings/*.jsonl
+mvp/runs/
+mvp/.config/
+
+# Large optional offline assets
+kb/*.sqlite*
+kb/*.npy
+tools/
+embed/
+hfenv/
+.venv/
+
+# Python / OS cache
+__pycache__/
+*.py[cod]
+.DS_Store
+*.tmp
+*.bak

@@ -1,0 +1,1081 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Parallax unified CLI entrypoint."""
+import argparse
+import glob
+import json
+import os
+import re
+import socket
+import subprocess
+import sys
+import time
+import urllib.parse
+from datetime import datetime, timedelta
+
+ROOT = os.path.dirname(os.path.abspath(__file__))
+PY = sys.executable
+VERSION = "v1.1"
+
+_PIPELINE_DIR = os.path.join(ROOT, "pipeline")
+if _PIPELINE_DIR not in sys.path:
+    sys.path.insert(0, _PIPELINE_DIR)
+try:
+    import cli_ui as _ui
+except ImportError:
+    _ui = None
+
+
+def _is_dev_mode() -> bool:
+    return os.path.isdir(os.path.join(ROOT, "verify"))
+
+
+def _kb_file(name: str) -> str:
+    env_dir = os.environ.get("PARALLAX_KB_DIR")
+    if env_dir:
+        return os.path.join(os.path.abspath(env_dir), name)
+    local = os.path.join(ROOT, "kb", name)
+    parent = os.path.join(os.path.dirname(ROOT), "kb", name)
+    if not os.path.exists(local) and os.path.exists(parent):
+        return parent
+    return local
+
+
+def _maybe_reexec_venv() -> None:
+    """Switch to the project virtualenv interpreter when executed directly."""
+    if os.environ.get("PARALLAX_NO_REEXEC") == "1":
+        return
+    candidates = []
+    env_py = os.environ.get("PARALLAX_PYTHON")
+    if env_py:
+        candidates.append(env_py)
+    candidates.extend([
+        os.path.join(ROOT, ".venv", "bin", "python"),
+        os.path.join(ROOT, "hfenv", "bin", "python"),
+        os.path.join(os.path.dirname(ROOT), "hfenv", "bin", "python"),
+    ])
+    cur_prefix = os.path.realpath(sys.prefix)
+    for cand in candidates:
+        if not cand or not os.path.isfile(cand) or not os.access(cand, os.X_OK):
+            continue
+        cand_prefix = os.path.realpath(os.path.dirname(os.path.dirname(cand)))
+        if cand_prefix != cur_prefix:
+            env = dict(os.environ)
+            env["PARALLAX_NO_REEXEC"] = "1"
+            os.execve(cand, [cand] + sys.argv, env)
+        break
+
+
+def _port_open(port: int, timeout: float = 0.6) -> bool:
+    s = socket.socket()
+    s.settimeout(timeout)
+    try:
+        return s.connect_ex(("127.0.0.1", port)) == 0
+    finally:
+        s.close()
+
+
+def _stats() -> dict:
+    """Collect live CLI banner statistics; missing items are omitted."""
+    out = {}
+    try:
+        env = os.environ.get("FX_ALLOW_EXEC")
+        os.environ.setdefault("FX_ALLOW_EXEC", "1")
+        mvp_dir = os.path.join(ROOT, "mvp")
+        if mvp_dir not in sys.path:
+            sys.path.insert(0, mvp_dir)
+        import tools as _t
+        out["tools"] = len(_t.TOOL_SPECS)
+        if env is None:
+            os.environ.pop("FX_ALLOW_EXEC", None)
+    except Exception:                                            # noqa: BLE001
+        pass
+    try:
+        import sqlite3
+        cve_path = _kb_file("cve.sqlite")
+        if os.path.isfile(cve_path):
+            c = sqlite3.connect("file:%s?mode=ro" % cve_path, uri=True, timeout=2)
+            out["cve"] = c.execute("SELECT COUNT(*) FROM cve").fetchone()[0]
+            out["exploit"] = c.execute("SELECT COUNT(*) FROM exploit_db").fetchone()[0]
+            out["kev"] = c.execute("SELECT COUNT(*) FROM cve WHERE kev=1").fetchone()[0]
+            c.close()
+    except Exception:                                            # noqa: BLE001
+        pass
+    if _is_dev_mode():
+        out["checks"] = len(glob.glob(os.path.join(ROOT, "verify", "wp*.py")))
+    out["model_up"] = _port_open(11434, timeout=0.25)
+    out["embed_up"] = _port_open(11435, timeout=0.25)
+    return out
+
+
+def banner(animate: bool = False) -> None:
+    """Render startup banner; skips animation on non-TTY output."""
+    if animate and _ui is not None and _ui.use_color():
+        frames = "-\\|/"
+        msg = "[*] Starting Parallax"
+        for i in range(10):
+            sys.stdout.write("\r\033[1;36m%s %s\033[0m   " % (msg, frames[i % 4]))
+            sys.stdout.flush()
+            time.sleep(0.04)
+        sys.stdout.write("\r" + " " * (len(msg) + 10) + "\r")
+        sys.stdout.flush()
+    st = _stats()
+    if _ui is not None:
+        _ui.render_banner(VERSION, st, dev_mode=_is_dev_mode())
+        return
+    print("PARALLAX %s · Web Security Assessment Workbench" % VERSION)
+
+
+BANNER = ""
+
+
+def _run(script, *args, env=None):
+    p = os.path.join(ROOT, script)
+    if not os.path.isfile(p):
+        print("  ✗ 找不到 %s" % script, file=sys.stderr)
+        return 2
+    e = dict(os.environ)
+    if env:
+        e.update(env)
+    return subprocess.call([PY, p] + list(args), cwd=ROOT, env=e)
+
+
+def _last_run_file() -> str:
+    explicit = os.environ.get("PARALLAX_LAST_RUN_FILE")
+    if explicit:
+        return os.path.abspath(explicit)
+    return os.path.join(ROOT, ".parallax-last-run")
+
+
+def _record_last_run(rundir: str) -> None:
+    if not rundir:
+        return
+    ptr = _last_run_file()
+    try:
+        parent = os.path.dirname(ptr)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        tmp = ptr + ".%d.tmp" % os.getpid()
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(os.path.abspath(rundir) + "\n")
+        os.replace(tmp, ptr)
+    except OSError:
+        pass
+
+
+def _resolve_rundir(explicit: str | None = None, *, root: str | None = None) -> str | None:
+    """Resolve an explicit rundir or locate the latest run directory."""
+    if explicit:
+        return os.path.abspath(explicit)
+    ptr = _last_run_file()
+    if os.path.isfile(ptr):
+        try:
+            with open(ptr, encoding="utf-8") as fh:
+                cand = fh.read().strip()
+            if cand and os.path.isdir(cand):
+                return os.path.abspath(cand)
+        except OSError:
+            pass
+    base = root or ROOT
+    found = []
+    for sub in ("runs", "reports"):
+        parent = os.path.join(base, sub)
+        if not os.path.isdir(parent):
+            continue
+        for entry in os.listdir(parent):
+            full = os.path.join(parent, entry)
+            meta = os.path.join(full, "meta.json")
+            if os.path.isdir(full) and os.path.isfile(meta):
+                try:
+                    found.append((os.path.getmtime(meta), full))
+                except OSError:
+                    continue
+    if not found:
+        return None
+    found.sort(reverse=True)
+    return os.path.abspath(found[0][1])
+
+
+def _extract_optional_rundir(args: list[str]) -> tuple[str | None, list[str]]:
+    """Extract optional --rundir or leading positional rundir path."""
+    rest = list(args)
+    explicit = None
+    i = 0
+    while i < len(rest):
+        tok = rest[i]
+        if tok == "--rundir" and i + 1 < len(rest):
+            explicit = rest[i + 1]
+            del rest[i:i + 2]
+            break
+        if tok.startswith("--rundir="):
+            explicit = tok.split("=", 1)[1]
+            del rest[i]
+            break
+        i += 1
+    if explicit is None and rest and not rest[0].startswith("-"):
+        explicit = rest.pop(0)
+    return explicit, rest
+
+
+def _safe_slug(host: str) -> str:
+    s = re.sub(r"[^a-zA-Z0-9._-]+", "-", str(host or "target")).strip("-._")
+    return s[:48] or "target"
+
+
+def _make_default_rundir(host: str) -> str:
+    runs_dir = os.path.join(ROOT, "runs")
+    os.makedirs(runs_dir, exist_ok=True)
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    base = os.path.join(runs_dir, "%s-%s" % (_safe_slug(host), stamp))
+    cand = base
+    n = 1
+    while os.path.exists(cand):
+        cand = "%s-%d" % (base, n)
+        n += 1
+    return cand
+
+
+def cmd_ask(args):
+    return _run("mvp/ask.py", *args)
+
+
+_PIPELINE_SUBCOMMANDS = frozenset({
+    "new", "l0", "l1", "l2", "l25", "l4", "l5", "all", "resume",
+    "inject-auth", "inject-hint", "export-fp", "status",
+})
+
+
+def _looks_like_url(token: str) -> bool:
+    low = str(token or "").strip().lower()
+    return low.startswith("http://") or low.startswith("https://")
+
+
+def _run_quick_scan(args: list[str], env: dict, *, prog: str = "parallax scan") -> int:
+    """Handle `scan <URL>` / `run <URL>` / `run --target <URL>` quick pipeline execution."""
+    norm_args = list(args)
+    if norm_args and not norm_args[0].startswith("-") and "--target" not in norm_args and not any(a.startswith("--target=") for a in norm_args):
+        if _looks_like_url(norm_args[0]):
+            norm_args = ["--target", norm_args[0]] + norm_args[1:]
+        else:
+            print("  ✗ 无效的目标 URL：%s（需以 http:// 或 https:// 开头）" % norm_args[0], file=sys.stderr)
+            return 2
+
+    ap = argparse.ArgumentParser(
+        prog=prog,
+        description="快捷运行五层流水线（等价于 new + all）；单层控制请使用 run <new|l0|l1|l2|l25|l4|l5|all|status>。",
+    )
+    ap.add_argument("--target", required=True)
+    ap.add_argument("--scope", default=None)
+    ap.add_argument("--scope-ports", default=None)
+    ap.add_argument("--scope-wildcard", action="store_true")
+    ap.add_argument("--auth", default=None)
+    ap.add_argument("--rundir", default=None)
+    ap.add_argument("--rounds", type=int, default=None)
+    ap.add_argument("--auto", action="store_true")
+    ap.add_argument("--blackbox", action="store_true", help="纯黑盒 Web 渗透模式（默认）")
+    ap.add_argument("--ctf", action="store_true", help="CTF 夺旗模式")
+    ap.add_argument("--profile", choices=["blackbox", "ctf"], default=None)
+    ap.add_argument("--flag-regex", default=None)
+    ap.add_argument("--time-budget", default=None)
+    ap.add_argument("--time-budget-minutes", default=None)
+    ap.add_argument("--import-burp", action="store_true")
+    ap.add_argument("--burp-url", default=None)
+    ap.add_argument("--burp-file", default=None)
+    ap.add_argument("--browser-recon", action="store_true")
+    ap.add_argument("--no-browser-recon", action="store_true")
+    ap.add_argument("--interactive-hint", action="store_true")
+    ap.add_argument("--hint-file", default=None)
+    ap.add_argument("--escalate-model", default=None)
+    ap.add_argument("--escalate-model-name", default=None)
+    ap.add_argument("--include-info", action="store_true")
+    ap.add_argument("--allow-state-probe", action="store_true")
+    ap.add_argument("--proxy-pool", default=None)
+    ap.add_argument("--oast-provider", default=None)
+    ns = ap.parse_args(norm_args)
+
+    if ns.blackbox and ns.ctf:
+        print("  ✗ 运行模式开关冲突：--blackbox 与 --ctf 不能同时传入", file=sys.stderr)
+        return 2
+    if ns.blackbox and ns.profile == "ctf":
+        print("  ✗ 运行模式开关冲突：--blackbox 与 --profile ctf 冲突", file=sys.stderr)
+        return 2
+    if ns.ctf and ns.profile == "blackbox":
+        print("  ✗ 运行模式开关冲突：--ctf 与 --profile blackbox 冲突", file=sys.stderr)
+        return 2
+    eff_profile = "ctf" if ns.ctf else ("blackbox" if ns.blackbox else ns.profile)
+
+    target_raw = str(ns.target or "").strip()
+    if not target_raw or "\\" in target_raw or any(ord(c) < 32 or ord(c) == 127 for c in target_raw):
+        print("  ✗ 非法的 --target URL（含反斜杠或控制字符）", file=sys.stderr)
+        return 2
+    try:
+        sp = urllib.parse.urlsplit(target_raw)
+        port = sp.port
+    except ValueError:
+        print("  ✗ 非法的 --target URL（端口或语法无效）", file=sys.stderr)
+        return 2
+    scheme = sp.scheme.lower()
+    host = (sp.hostname or "").strip().lower()
+    if scheme not in ("http", "https") or not host or "@" in (sp.netloc or ""):
+        print("  ✗ --target 必须为合法 http(s) URL 且不得包含 userinfo", file=sys.stderr)
+        return 2
+    if port is not None and not (1 <= port <= 65535):
+        print("  ✗ --target 端口超出合法范围 1..65535", file=sys.stderr)
+        return 2
+
+    scope_str = ns.scope or host
+    scope_list = [h.strip() for h in scope_str.split(",") if h.strip()]
+    if not scope_list:
+        print("  ✗ 无法从 --target 解析主机名，请显式传入 --scope", file=sys.stderr)
+        return 2
+    eff_port = port if port is not None else (443 if scheme == "https" else 80)
+    scope_ports_str = ns.scope_ports
+    if scope_ports_str is None and not ns.scope:
+        scope_ports_str = str(eff_port)
+
+    if ns.rundir:
+        rundir = ns.rundir
+        meta_path = os.path.join(rundir, "meta.json")
+        if os.path.exists(meta_path):
+            try:
+                with open(meta_path, encoding="utf-8") as mf:
+                    existing_meta = json.load(mf)
+            except Exception as exc:                          # noqa: BLE001
+                print("  ✗ 复用 --rundir 失败，已有 meta.json 损坏：%s" % exc, file=sys.stderr)
+                return 2
+            ex_target = str(existing_meta.get("target") or "").strip().rstrip("/")
+            ex_scope = sorted(str(x).strip().lower() for x in (existing_meta.get("scope") or []) if str(x).strip())
+            req_scope = sorted(x.lower() for x in scope_list)
+            if ex_target != target_raw.rstrip("/") or ex_scope != req_scope:
+                print(
+                    "  ✗ --rundir 已有不匹配的 meta.json（已有 target=%s scope=%s，与本次 %s / %s 冲突）；"
+                    "请指定新的 --rundir" % (ex_target, ex_scope, target_raw, req_scope),
+                    file=sys.stderr,
+                )
+                return 2
+            need_new = bool(ns.auth)
+        else:
+            need_new = True
+    else:
+        rundir = _make_default_rundir(host)
+        need_new = True
+
+    if ns.rounds is not None:
+        env["FX_L0_ROUNDS"] = str(max(1, ns.rounds))
+    if need_new:
+        new_args = ["new", "--target", target_raw, "--scope", ",".join(scope_list), "--rundir", rundir]
+        if scope_ports_str:
+            new_args.extend(["--scope-ports", str(scope_ports_str)])
+        if ns.scope_wildcard:
+            new_args.append("--scope-wildcard")
+        if ns.auth:
+            new_args.extend(["--auth", ns.auth])
+        if eff_profile:
+            new_args.extend(["--profile", eff_profile])
+        if ns.flag_regex:
+            new_args.extend(["--flag-regex", ns.flag_regex])
+        if ns.import_burp:
+            new_args.append("--import-burp")
+        if ns.burp_url:
+            new_args.extend(["--burp-url", ns.burp_url])
+        if ns.burp_file:
+            new_args.extend(["--burp-file", ns.burp_file])
+        if ns.browser_recon:
+            new_args.append("--browser-recon")
+        if ns.no_browser_recon:
+            new_args.append("--no-browser-recon")
+        if ns.interactive_hint:
+            new_args.append("--interactive-hint")
+        if ns.escalate_model:
+            new_args.extend(["--escalate-model", ns.escalate_model])
+        if ns.escalate_model_name:
+            new_args.extend(["--escalate-model-name", ns.escalate_model_name])
+        if ns.include_info:
+            new_args.append("--include-info")
+        if ns.allow_state_probe:
+            new_args.append("--allow-state-probe")
+        if ns.proxy_pool:
+            new_args.extend(["--proxy-pool", ns.proxy_pool])
+        if ns.oast_provider:
+            new_args.extend(["--oast-provider", ns.oast_provider])
+        rc = _run("pipeline/run.py", *new_args, env=env)
+        if rc != 0:
+            return rc
+    _record_last_run(rundir)
+    all_args = ["all", "--rundir", rundir]
+    if ns.auto:
+        all_args.append("--auto")
+    if eff_profile:
+        all_args.extend(["--profile", eff_profile])
+    if ns.flag_regex:
+        all_args.extend(["--flag-regex", ns.flag_regex])
+    if ns.import_burp:
+        all_args.append("--import-burp")
+    if ns.burp_url:
+        all_args.extend(["--burp-url", ns.burp_url])
+    if ns.burp_file:
+        all_args.extend(["--burp-file", ns.burp_file])
+    if ns.browser_recon:
+        all_args.append("--browser-recon")
+    if ns.no_browser_recon:
+        all_args.append("--no-browser-recon")
+    if ns.interactive_hint:
+        all_args.append("--interactive-hint")
+    if ns.hint_file:
+        all_args.extend(["--hint-file", ns.hint_file])
+    if ns.escalate_model:
+        all_args.extend(["--escalate-model", ns.escalate_model])
+    if ns.escalate_model_name:
+        all_args.extend(["--escalate-model-name", ns.escalate_model_name])
+    if ns.include_info:
+        all_args.append("--include-info")
+    if ns.allow_state_probe:
+        all_args.append("--allow-state-probe")
+    if ns.proxy_pool:
+        all_args.extend(["--proxy-pool", ns.proxy_pool])
+    if ns.oast_provider:
+        all_args.extend(["--oast-provider", ns.oast_provider])
+    if ns.time_budget is not None:
+        all_args.extend(["--time-budget", str(ns.time_budget)])
+    if ns.time_budget_minutes is not None:
+        all_args.extend(["--time-budget-minutes", str(ns.time_budget_minutes)])
+    return _run("pipeline/run.py", *all_args, env=env)
+
+
+def cmd_scan(args):
+    env = {}
+    if "FX_ALLOW_EXEC" not in os.environ:
+        env["FX_ALLOW_EXEC"] = "1"
+    if not args or args[0] in ("-h", "--help"):
+        return _run_quick_scan(["--help"], env, prog="parallax scan")
+    return _run_quick_scan(args, env, prog="parallax scan")
+
+
+def cmd_run(args):
+    env = {}
+    if "FX_ALLOW_EXEC" not in os.environ:
+        env["FX_ALLOW_EXEC"] = "1"
+    if not args or args[0] in _PIPELINE_SUBCOMMANDS or args[0] in ("-h", "--help"):
+        return _run("pipeline/run.py", *args, env=env)
+    if "--target" in args or any(a.startswith("--target=") for a in args) or _looks_like_url(args[0]):
+        return _run_quick_scan(args, env, prog="parallax run")
+    return _run("pipeline/run.py", *args, env=env)
+
+
+def _require_rundir(explicit: str | None) -> str | None:
+    rd = _resolve_rundir(explicit)
+    if not rd:
+        print("  ✗ 未找到可用 run 目录；请先执行 `parallax scan <URL>` 或显式传入 --rundir", file=sys.stderr)
+        return None
+    if not os.path.isdir(rd):
+        print("  ✗ run 目录不存在：%s" % rd, file=sys.stderr)
+        return None
+    return rd
+
+
+def cmd_status(args):
+    if any(a in ("-h", "--help") for a in args):
+        print("  用法: parallax status [RUNDIR] [--rundir RUNDIR]")
+        return 0
+    explicit, rest = _extract_optional_rundir(args)
+    rd = _require_rundir(explicit)
+    if not rd:
+        return 2
+    return _run("pipeline/run.py", "status", "--rundir", rd, *rest)
+
+
+def cmd_review(args):
+    """Inspect pending authorization review cards or record a decision and refresh L5."""
+    explicit, rest = _extract_optional_rundir(args)
+    ap = argparse.ArgumentParser(
+        prog="parallax review",
+        description="查看越权复核卡队列；带 --decide 时完成 L4 裁决并自动刷新 L5 报告。",
+    )
+    ap.add_argument("--decide", nargs=2, metavar=("CARD_ID", "VERDICT"), default=None)
+    ap.add_argument("--note", default="")
+    ap.add_argument("--severity", default=None)
+    ap.add_argument("--export-fp", nargs="?", const="", default=None, metavar="OUT_PATH")
+    ap.add_argument("--include-info", action="store_true")
+    ns = ap.parse_args(rest)
+
+    rd = _require_rundir(explicit)
+    if not rd:
+        return 2
+
+    if ns.decide is not None:
+        cid, verdict = ns.decide
+        if verdict not in ("confirm", "human_confirmed", "legitimate", "reject", "insufficient"):
+            print(
+                "  ✗ 非法裁决值：%s（仅支持 confirm / legitimate / insufficient）" % verdict,
+                file=sys.stderr,
+            )
+            return 2
+        l4_args = ["l4", "--rundir", rd, "--decide", cid, verdict]
+        if ns.note:
+            l4_args.extend(["--note", ns.note])
+        if ns.severity:
+            l4_args.extend(["--severity", ns.severity])
+        rc = _run("pipeline/run.py", *l4_args)
+        if rc != 0:
+            return rc
+        l5_args = ["l5", "--rundir", rd]
+        if ns.include_info:
+            l5_args.append("--include-info")
+        return _run("pipeline/run.py", *l5_args)
+
+    if ns.export_fp is not None:
+        l4_args = ["l4", "--rundir", rd, "--export-fp"]
+        if ns.export_fp:
+            l4_args.append(ns.export_fp)
+        return _run("pipeline/run.py", *l4_args)
+
+    q_path = os.path.join(rd, "authz_review_queue.json")
+    l4_path = os.path.join(rd, "l4_decisions.json")
+    cards = []
+    if os.path.isfile(q_path):
+        try:
+            raw_q = json.load(open(q_path, encoding="utf-8"))
+            if isinstance(raw_q, list):
+                cards = raw_q
+        except Exception as exc:                                  # noqa: BLE001
+            print("  ✗ 读取 authz_review_queue.json 失败：%s" % exc, file=sys.stderr)
+            return 1
+    decisions = {}
+    if os.path.isfile(l4_path):
+        try:
+            raw_d = json.load(open(l4_path, encoding="utf-8"))
+            if isinstance(raw_d, list):
+                for item in raw_d:
+                    if isinstance(item, dict) and item.get("card_id"):
+                        decisions[str(item["card_id"])] = item
+            elif isinstance(raw_d, dict):
+                decisions = raw_d
+        except Exception:                                         # noqa: BLE001
+            decisions = {}
+    if _ui is not None:
+        _ui.render_review_queue(rd, cards, decisions)
+    else:
+        print("待审越权卡片：%d 张（%s）" % (len(cards), rd))
+    return 0
+
+
+def _forward_with_rundir(subcmd: str, args: list[str]) -> int:
+    if any(a in ("-h", "--help") for a in args):
+        return _run("pipeline/run.py", subcmd, "--help")
+    explicit, rest = _extract_optional_rundir(args)
+    rd = _require_rundir(explicit)
+    if not rd:
+        return 2
+    env = {}
+    if subcmd == "resume" and "FX_ALLOW_EXEC" not in os.environ:
+        env["FX_ALLOW_EXEC"] = "1"
+    return _run("pipeline/run.py", subcmd, "--rundir", rd, *rest, env=env)
+
+
+def cmd_resume(args):
+    return _forward_with_rundir("resume", args)
+
+
+def cmd_auth(args):
+    return _forward_with_rundir("inject-auth", args)
+
+
+def cmd_hint(args):
+    return _forward_with_rundir("inject-hint", args)
+
+
+def cmd_ui(args):
+    port = "8096"
+    for i, a in enumerate(args):
+        if a == "--port" and i + 1 < len(args):
+            port = args[i + 1]
+    banner()
+    print("  界面: http://127.0.0.1:%s/" % port)
+    print("  后端: 需要先起 mvp/ask.py --serve --port 8095")
+    print()
+    return _run("ui/server.py", *args)
+
+
+def cmd_report(args):
+    if not args:
+        print("  用法: parallax report <审计日志.jsonl> [--out 报告.md]", file=sys.stderr)
+        return 2
+    log = args[0]
+    if not os.path.isabs(log) and not os.path.exists(os.path.join(ROOT, log)):
+        cand = os.path.join("mvp", "logs", log)
+        if os.path.exists(os.path.join(ROOT, cand)):
+            log = cand
+        else:
+            print("  ✗ 找不到日志 %s" % args[0], file=sys.stderr)
+            return 2
+    return _run("mvp/report.py", log, *args[1:])
+
+
+PID_FILE = os.path.join(ROOT, "serve", ".parallax-pids.json")
+
+_SERVICES = [
+    ("model",  11434, "/health", 300, ["bash", "serve/run-fx-prod.sh"], "."),
+    ("embed",  11435, "/health", 150, ["bash", "serve/run-embed.sh"],   "."),
+]
+_EXTRA = [
+    ("ask", 8095, "/config", 20,
+     [PY, "-u", "mvp/ask.py", "--serve", "--port", "8095"], "."),
+    ("ui",  8096, "/", 15,
+     [PY, "-u", "ui/server.py", "--port", "8096"], "."),
+]
+_DEV_TARGETS = [
+    ("target-hard", 8093, "/", 15, [PY, "site.py", "8093"], "eval/targets/hard"),
+    ("target-easy", 8090, "/", 15, [PY, "site.py", "8090"], "eval/targets/easy"),
+]
+
+
+def _health(port, path, timeout=2.0):
+    import urllib.error
+    import urllib.request
+    try:
+        with urllib.request.urlopen("http://127.0.0.1:%d%s" % (port, path), timeout=timeout) as r:
+            return r.status < 500
+    except urllib.error.HTTPError as e:
+        return e.code < 500
+    except Exception:                                            # noqa: BLE001
+        return False
+
+
+def _pid_on_port(port):
+    try:
+        out = subprocess.run(["lsof", "-nP", "-iTCP:%d" % port, "-sTCP:LISTEN", "-t"],
+                             capture_output=True, text=True, timeout=5).stdout.strip()
+        return int(out.splitlines()[0]) if out else None
+    except Exception:                                            # noqa: BLE001
+        return None
+
+
+def _load_pids():
+    try:
+        return json.load(open(PID_FILE, encoding="utf-8"))
+    except Exception:                                            # noqa: BLE001
+        return {}
+
+
+def _save_pids(d):
+    os.makedirs(os.path.dirname(PID_FILE), exist_ok=True)
+    json.dump(d, open(PID_FILE, "w", encoding="utf-8"), indent=1)
+
+
+def _alive(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def _start_one(name, port, health, wait_s, cmd, cwd, pids, quiet=False):
+    if _port_open(port):
+        if _health(port, health):
+            if not quiet:
+                print("  [skip] %-12s :%d 已在运行" % (name, port))
+            return True
+        print("  [✗]   %-12s :%d 被其他进程占用" % (name, port))
+        return False
+
+    logdir = os.path.join(ROOT, "serve")
+    os.makedirs(logdir, exist_ok=True)
+    log = open(os.path.join(logdir, "parallax-%s.log" % name), "wb")
+    env = dict(os.environ)
+    if name == "ask":
+        env.setdefault("FX_ALLOW_EXEC", "1")
+    try:
+        proc = subprocess.Popen(
+            cmd, cwd=os.path.join(ROOT, cwd), env=env,
+            stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+            start_new_session=True)
+    except Exception as e:                                       # noqa: BLE001
+        print("  [✗]   %-12s 启动失败: %s" % (name, e))
+        return False
+
+    pids[name] = {"pid": proc.pid, "port": port, "log": os.path.relpath(log.name, ROOT)}
+    _save_pids(pids)
+
+    t0 = time.time()
+    last = 0
+    while time.time() - t0 < wait_s:
+        if _health(port, health):
+            # Resolve actual listening child PID behind shell wrappers for clean stop.
+            real = _pid_on_port(port)
+            if real:
+                pids[name]["pid"] = real
+                _save_pids(pids)
+            print("  [✓]   %-12s :%d  启动完成（%.0fs，pid %s）"
+                  % (name, port, time.time() - t0, pids[name]["pid"]))
+            return True
+        if not _alive(proc.pid):
+            print("  [✗]   %-12s 进程退出 —— 查看 serve/parallax-%s.log" % (name, name))
+            pids.pop(name, None)
+            _save_pids(pids)
+            return False
+        if not quiet and time.time() - last > 10:
+            print("  [..]  %-12s :%d 等待中…（%ds）" % (name, port, int(time.time() - t0)))
+            last = time.time()
+        time.sleep(1)
+    print("  [✗]   %-12s :%d 超时（%ds）—— 查看 serve/parallax-%s.log" % (name, port, wait_s, name))
+    return False
+
+
+def cmd_serve(args):
+    """Manage local model, embedding, backend, and UI services."""
+    action = "start"
+    show_all = False
+    only = None
+    for a in args:
+        if a in ("start", "stop", "status", "restart"):
+            action = a
+        elif a in ("--all", "-a"):
+            show_all = True
+        elif a in ("model", "embed", "targets", "backend"):
+            only = a
+
+    extra = list(_EXTRA) + (list(_DEV_TARGETS) if _is_dev_mode() else [])
+    pids = _load_pids()
+
+    if action == "status":
+        banner()
+        print("  %-13s %-7s %-9s %s" % ("服务", "端口", "状态", "记录的 PID"))
+        print("  " + "-" * 54)
+        for name, port, health, _, _, _ in _SERVICES + extra:
+            rec = pids.get(name)
+            up = "✅ 在线" if _port_open(port) else "❌ 未起"
+            who = ("%d%s" % (rec["pid"], "" if _alive(rec["pid"]) else "（已退出）")) if rec else "—"
+            print("  %-13s %-7d %-9s %s" % (name, port, up, who))
+        print()
+        return 0
+
+    if action == "stop":
+        banner()
+        killed = 0
+        for name, rec in list(pids.items()):
+            pid = rec.get("pid")
+            port = rec.get("port")
+            if (not pid or not _alive(pid)) and port and _port_open(port):
+                pid = _pid_on_port(port)
+            if not pid or not _alive(pid):
+                continue
+            print("  停止 %-12s (pid %d)…" % (name, pid))
+            try:
+                os.killpg(os.getpgid(pid), 15)
+            except OSError:
+                try:
+                    os.kill(pid, 15)
+                except OSError:
+                    pass
+            for _ in range(40):
+                if not _alive(pid):
+                    break
+                time.sleep(0.25)
+            if _alive(pid):
+                try:
+                    os.killpg(os.getpgid(pid), 9)
+                except OSError:
+                    pass
+            killed += 1
+        _save_pids({})
+        print("  已停止 %d 个服务" % killed)
+        return 0
+
+    banner(animate=True)
+    if action == "restart":
+        cmd_serve(["stop"])
+        print()
+
+    if only == "model":
+        todo = [x for x in _SERVICES if x[0] == "model"]
+    elif only == "embed":
+        todo = [x for x in _SERVICES if x[0] == "embed"]
+    elif only == "targets":
+        if not _is_dev_mode():
+            print("  ✗ 当前为纯净发布目录，不包含开发靶场服务", file=sys.stderr)
+            return 2
+        todo = list(_DEV_TARGETS)
+    elif only == "backend":
+        todo = list(_EXTRA)
+    else:
+        todo = list(_SERVICES) + (extra if show_all else [])
+    print("  启动 %d 个服务%s\n" % (len(todo), "（含后端与界面）" if show_all else ""))
+    bad = []
+    for name, port, health, wait_s, cmd, cwd in todo:
+        if not _start_one(name, port, health, wait_s, cmd, cwd, pids):
+            bad.append(name)
+    print()
+    if bad:
+        print("  ⚠️ %d 个失败: %s" % (len(bad), ", ".join(bad)))
+        print("  日志: serve/parallax-<名称>.log")
+        return 1
+    print("  ✅ 全部就绪")
+    print()
+    print('  示例: ./parallax ask "T1059 是什么"')
+    return 0
+
+
+def cmd_update(args):
+    """Update offline CVE, exploit-db, and KEV databases."""
+    return _run("kb/update_all.py", *args)
+
+
+def cmd_audit(args):
+    """Run target audit checks (dev mode)."""
+    if not _is_dev_mode():
+        print("  ✗ 未知命令: audit（试试 parallax help）", file=sys.stderr)
+        return 2
+    return _run("verify/target_audit.py", *args)
+
+
+VERIFY_SKIP = ()
+VERIFY_SLOW = ()
+
+
+def _verify_results(directory=None):
+    path = os.path.join(directory or os.path.join(ROOT, "verify"), ".last-results.json")
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return {}
+
+
+def _verify_update_results(mutator, *, directory=None):
+    import fcntl
+    import tempfile
+    directory = directory or os.path.join(ROOT, "verify")
+    fd = os.open(directory, os.O_RDONLY)
+    temporary = None
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        results = _verify_results(directory)
+        if not mutator(results):
+            return
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=directory,
+                                         prefix=".last-results-", suffix=".tmp",
+                                         delete=False) as f:
+            temporary = f.name
+            json.dump(results, f, ensure_ascii=False, indent=2)
+            f.write("\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(temporary, os.path.join(directory, ".last-results.json"))
+    finally:
+        if temporary and os.path.exists(temporary):
+            os.unlink(temporary)
+        os.close(fd)
+
+
+def _verify_record(name, passed, seconds, full, *, directory=None):
+    def record(results):
+        previous = results.get(name, {})
+        at = datetime.now().astimezone().isoformat()
+        last_passed = previous.get("last_passed")
+        if previous.get("passed") and not last_passed:
+            last_passed = previous.get("at")
+        results[name] = {
+            "passed": passed, "at": at, "seconds": seconds,
+            "mode": "full" if full else "fast",
+            "last_passed": at if passed else last_passed,
+        }
+        return True
+    _verify_update_results(record, directory=directory)
+
+
+def _verify_prune(valid_names, *, directory=None) -> list[str]:
+    if not valid_names:
+        return []
+    removed = []
+
+    def prune(results):
+        removed.extend(sorted(results.keys() - valid_names))
+        for name in removed:
+            del results[name]
+        return bool(removed)
+
+    _verify_update_results(prune, directory=directory)
+    return removed
+
+
+def _verify_status(scripts, report=False, *, valid_names=None):
+    import shlex
+    results = _verify_results()
+    now = datetime.now().astimezone()
+    groups = {"up to date": [], "stale": [], "never": []}
+    hidden = []
+    for script in scripts:
+        name = os.path.basename(script)[:-3]
+        record = results.get(name, {})
+        passed_at = record.get("last_passed")
+        if not passed_at and record.get("passed"):
+            passed_at = record.get("at")
+        try:
+            age = now - datetime.fromisoformat(passed_at).astimezone()
+        except (TypeError, ValueError):
+            age = None
+        group = "never" if age is None else ("stale" if age > timedelta(days=7) else "up to date")
+        elapsed = "never" if age is None else "%d 天" % max(0, age.days)
+        detail = "%s（%s）" % (name, elapsed)
+        if group != "up to date" and any(k in script for k in VERIFY_SKIP + VERIFY_SLOW):
+            hidden.append(detail)
+        command = ("%s %s" % (shlex.quote(PY), shlex.quote(script))
+                   if any(k in script for k in VERIFY_SKIP) else "parallax verify --full")
+        failure = ""
+        if record.get("passed") is False:
+            failure = "；last passed %s, failed %s" % (passed_at or "never", record.get("at"))
+        groups[group].append("  %s%s — %s" % (detail, failure, command))
+    if report:
+        for group, entries in groups.items():
+            print(group)
+            print("\n".join(entries) if entries else "  （无）")
+        if valid_names is None:
+            valid_names = {os.path.basename(s)[:-3] for s in scripts}
+        stale = sorted(results.keys() - valid_names)
+        if stale:
+            print("stale cache keys (removed from verify/): " + ", ".join(stale))
+    return hidden
+
+
+def cmd_verify(args):
+    """Run verification suite (dev mode)."""
+    if not _is_dev_mode():
+        print("  ✗ 未知命令: verify（试试 parallax help）", file=sys.stderr)
+        return 2
+    if any(a in ("-h", "--help") for a in args):
+        print("  用法: parallax verify [--full|--status]")
+        print("    默认       --fast，跳过耗时端到端脚本")
+        print("    --full     运行全部验收脚本")
+        print("    --status   查看通过时间与 7 天陈旧状态，不运行脚本")
+        return 0
+    full = "--full" in args
+    skip = VERIFY_SKIP if full else (VERIFY_SKIP + VERIFY_SLOW)
+    scripts = sorted(glob.glob(os.path.join(ROOT, "verify", "wp*.py")))
+    extra = [
+        os.path.join(ROOT, "verify", "target_audit.py"),
+        os.path.join(ROOT, "verify", "_evidence_assert_selftest.py"),
+        os.path.join(ROOT, "verify", "_validation_review_selftest.py"),
+        os.path.join(ROOT, "verify", "_decision_state_selftest.py"),
+        os.path.join(ROOT, "verify", "_verdict_consistency_selftest.py"),
+        os.path.join(ROOT, "verify", "_model_retry_selftest.py"),
+    ]
+    scripts += [x for x in extra if os.path.isfile(x)]
+    all_scripts = sorted(scripts)
+    valid_names = {os.path.basename(s)[:-3] for s in all_scripts}
+    if "--status" in args:
+        return int(bool(_verify_status(all_scripts, report=True, valid_names=valid_names)))
+    _verify_prune(valid_names)
+    scripts = [s for s in all_scripts if not any(k in s for k in skip)]
+    banner()
+    print("  模式: %s   共 %d 个脚本\n" % ("--full（全量）" if full else "--fast", len(scripts)))
+    bad = []
+    verify_env = dict(os.environ)
+    verify_env.setdefault("FX_L1_NO_LLM", "1")
+    for s in scripts:
+        name = os.path.basename(s)[:-3]
+        started = time.monotonic()
+        rc = subprocess.call([PY, s], cwd=ROOT, env=verify_env,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        _verify_record(name, rc == 0, round(time.monotonic() - started, 3), full)
+        print("  %-28s %s" % (name, "✅" if rc == 0 else "❌ rc=%d" % rc))
+        if rc:
+            bad.append(name)
+    print()
+    if bad:
+        print("  ❌ 失败 %d 个: %s" % (len(bad), ", ".join(bad)))
+        return 1
+    print("  ✅ 全部通过")
+    if not full:
+        hidden = _verify_status(all_scripts)
+        if hidden:
+            print("⚠️  %d 个被跳过的脚本已超过 7 天没通过：%s%s" %
+                  (len(hidden), "、".join(hidden[:3]), "、..." if len(hidden) > 3 else ""))
+    return 0
+
+
+def cmd_doctor(args):
+    """Run environment readiness checks."""
+    banner()
+    ok = True
+
+    def line(label, good, detail=""):
+        nonlocal ok
+        if not good:
+            ok = False
+        print("  [%s] %-22s %s" % ("✓" if good else "✗", label, detail))
+
+    for port, label in ((11434, "模型服务"), (11435, "embedding 服务")):
+        live = _port_open(port, timeout=1.0)
+        line(label, live, "127.0.0.1:%d" % port if live else "未启动")
+
+    kb = _kb_file("kb.sqlite")
+    cve = _kb_file("cve.sqlite")
+    line("知识库", os.path.isfile(kb),
+         "%d MB (%s)" % (os.path.getsize(kb) // 1048576, kb) if os.path.isfile(kb) else "缺失")
+    line("CVE 库", os.path.isfile(cve),
+         "%d MB (%s)" % (os.path.getsize(cve) // 1048576, cve) if os.path.isfile(cve) else "缺失")
+
+    try:
+        mvp_dir = os.path.join(ROOT, "mvp")
+        if mvp_dir not in sys.path:
+            sys.path.insert(0, mvp_dir)
+        os.environ.setdefault("FX_ALLOW_EXEC", "1")
+        import tools as T
+        line("工具注册", len(T.TOOL_SPECS) >= 20, "%d 个" % len(T.TOOL_SPECS))
+    except Exception as e:                                       # noqa: BLE001
+        line("工具注册", False, str(e)[:40])
+
+    sp = os.path.join(ROOT, "mvp", "prompts", "system.md")
+    if os.path.isfile(sp):
+        n = len(open(sp, encoding="utf-8").read())
+        line("系统提示词", n > 1000, "%d 字符" % n)
+    else:
+        line("系统提示词", False, "未装配")
+
+    print()
+    print("  %s" % ("✅ 环境就绪" if ok else "⚠️ 有项目未就绪，见上"))
+    return 0 if ok else 1
+
+
+def main():
+    dev_mode = _is_dev_mode()
+    if len(sys.argv) < 2 or sys.argv[1] in ("-h", "--help", "help"):
+        banner()
+        if _ui is not None:
+            _ui.render_help(dev_mode=dev_mode)
+        else:
+            print("  用法: parallax <scan|run|status|review|resume|auth|hint|serve|doctor|ui|ask|report|update>")
+        return 0
+
+    cmd = sys.argv[1]
+    rest = sys.argv[2:]
+    table = {
+        "scan": cmd_scan,
+        "run": cmd_run,
+        "status": cmd_status,
+        "review": cmd_review,
+        "resume": cmd_resume,
+        "auth": cmd_auth,
+        "hint": cmd_hint,
+        "ask": cmd_ask,
+        "ui": cmd_ui,
+        "report": cmd_report,
+        "update": cmd_update,
+        "serve": cmd_serve,
+        "doctor": cmd_doctor,
+    }
+    if dev_mode:
+        table["audit"] = cmd_audit
+        table["verify"] = cmd_verify
+    fn = table.get(cmd)
+    if fn is None:
+        print("  ✗ 未知命令: %s（试试 parallax help）" % cmd, file=sys.stderr)
+        return 2
+    return fn(rest)
+
+
+if __name__ == "__main__":
+    _maybe_reexec_venv()
+    sys.exit(main())

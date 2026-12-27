@@ -1,0 +1,229 @@
+# ATT&CK Enterprise 技术（含描述）
+
+- **T1001 Data Obfuscation** [command-and-control] — Adversaries may obfuscate command and control traffic to make it more difficult to detect.(Citation: Bitdefender FunnyDream Campaign November 2020) Co
+- **T1003 OS Credential Dumping** [credential-access] — Adversaries may attempt to dump credentials to obtain account login and credential material, normally in the form of a hash or a clear text password.
+- **T1005 Data from Local System** [collection] — Adversaries may search local system sources, such as file systems, configuration files, local databases, virtual machine files, or process memory, to 
+- **T1006 Direct Volume Access** [stealth] — Adversaries may directly access a volume to bypass file access controls and file system monitoring.
+- **T1007 System Service Discovery** [discovery] — Adversaries may try to gather information about registered local system services.
+- **T1008 Fallback Channels** [command-and-control] — Adversaries may use fallback or alternate communication channels if the primary channel is compromised or inaccessible in order to maintain reliable c
+- **T1010 Application Window Discovery** [discovery] — Adversaries may attempt to get a listing of open application windows.
+- **T1011 Exfiltration Over Other Network Medium** [exfiltration] — Adversaries may attempt to exfiltrate data over a different network medium than the command and control channel.
+- **T1012 Query Registry** [discovery] — Adversaries may interact with the Windows Registry to gather information about the system, configuration, and installed software.
+- **T1014 Rootkit** [stealth] — Adversaries may use rootkits to hide the presence of programs, files, network connections, services, drivers, and other system components.
+- **T1016 System Network Configuration Discovery** [discovery] — Adversaries may look for details about the network configuration and settings, such as IP and/or MAC addresses, of systems they access or through info
+- **T1018 Remote System Discovery** [discovery] — Adversaries may attempt to get a listing of other systems by IP address, hostname, or other logical identifier on a network that may be used for Later
+- **T1020 Automated Exfiltration** [exfiltration] — Adversaries may exfiltrate data, such as sensitive documents, through the use of automated processing after being gathered during Collection.(Citation
+- **T1021 Remote Services** [lateral-movement] — Adversaries may use [Valid Accounts](https://attack.mitre.org/techniques/T1078) to log into a service that accepts remote connections, such as telnet,
+- **T1025 Data from Removable Media** [collection] — Adversaries may search connected removable media on computers they have compromised to find files of interest.
+- **T1027 Obfuscated Files or Information** [stealth] — Adversaries may attempt to make an executable or file difficult to discover or analyze by encrypting, encoding, or otherwise obfuscating its contents 
+- **T1029 Scheduled Transfer** [exfiltration] — Adversaries may schedule data exfiltration to be performed only at certain times of day or at certain intervals.
+- **T1030 Data Transfer Size Limits** [exfiltration] — An adversary may exfiltrate data in fixed size chunks instead of whole files or limit packet sizes below certain thresholds.
+- **T1033 System Owner/User Discovery** [discovery] — Adversaries may attempt to identify the primary user, currently logged in user, set of users that commonly uses a system, or whether a user is activel
+- **T1036 Masquerading** [stealth] — Adversaries may attempt to manipulate features of their artifacts to make them appear legitimate or benign to users and/or security tools.
+- **T1037 Boot or Logon Initialization Scripts** [persistence/privilege-escalation] — Adversaries may use scripts automatically executed at boot or logon initialization to establish persistence.(Citation: Mandiant APT29 Eye Spy Email No
+- **T1039 Data from Network Shared Drive** [collection] — Adversaries may search network shares on computers they have compromised to find files of interest.
+- **T1040 Network Sniffing** [credential-access/discovery] — Adversaries may passively sniff network traffic to capture information about an environment, including authentication material passed over the network
+- **T1041 Exfiltration Over C2 Channel** [exfiltration] — Adversaries may steal data by exfiltrating it over an existing command and control channel.
+- **T1046 Network Service Discovery** [discovery] — Adversaries may attempt to get a listing of services running on remote hosts and local network infrastructure devices, including those that may be vul
+- **T1047 Windows Management Instrumentation** [execution] — Adversaries may abuse Windows Management Instrumentation (WMI) to execute malicious commands and payloads.
+- **T1048 Exfiltration Over Alternative Protocol** [exfiltration] — Adversaries may steal data by exfiltrating it over a different protocol than that of the existing command and control channel.
+- **T1049 System Network Connections Discovery** [discovery] — Adversaries may attempt to get a listing of network connections to or from the compromised system they are currently accessing or from remote systems 
+- **T1052 Exfiltration Over Physical Medium** [exfiltration] — Adversaries may attempt to exfiltrate data via a physical medium, such as a removable drive.
+- **T1053 Scheduled Task/Job** [execution/persistence/privilege-escalation] — Adversaries may abuse task scheduling functionality to facilitate initial or recurring execution of malicious code.
+- **T1055 Process Injection** [stealth/privilege-escalation] — Adversaries may inject code into processes in order to evade process-based defenses as well as possibly elevate privileges.
+- **T1056 Input Capture** [collection/credential-access] — Adversaries may use methods of capturing user input to obtain credentials or collect information.
+- **T1057 Process Discovery** [discovery] — Adversaries may attempt to get information about running processes on a system.
+- **T1059 Command and Scripting Interpreter** [execution] — Adversaries may abuse command and script interpreters to execute commands, scripts, or binaries.
+- **T1068 Exploitation for Privilege Escalation** [privilege-escalation] — Adversaries may exploit software vulnerabilities in an attempt to elevate privileges.
+- **T1069 Permission Groups Discovery** [discovery] — Adversaries may attempt to discover group and permission settings.
+- **T1070 Indicator Removal** [stealth] — Adversaries may selectively delete or modify artifacts generated to reduce indications of their presence and blend in with legitimate activity.
+- **T1071 Application Layer Protocol** [command-and-control] — Adversaries may communicate using OSI application layer protocols to avoid detection/network filtering by blending in with existing traffic.
+- **T1072 Software Deployment Tools** [execution/lateral-movement] — Adversaries may gain access to and use centralized software suites installed within an enterprise to execute commands and move laterally through the n
+- **T1074 Data Staged** [collection] — Adversaries may stage collected data in a central location or directory prior to Exfiltration.
+- **T1078 Valid Accounts** [stealth/persistence/privilege-escalation/initial-access] — Adversaries may obtain and abuse credentials of existing accounts as a means of gaining Initial Access, Persistence, Privilege Escalation, or Defense 
+- **T1080 Taint Shared Content** [lateral-movement] — Adversaries may deliver payloads to remote systems by adding content to shared storage locations, such as network drives or internal code repositories
+- **T1082 System Information Discovery** [discovery] — An adversary may attempt to get detailed information about the operating system and hardware, including version, patches, hotfixes, service packs, and
+- **T1083 File and Directory Discovery** [discovery] — Adversaries may enumerate files and directories or may search in specific locations of a host or network share for certain information within a file s
+- **T1087 Account Discovery** [discovery] — Adversaries may attempt to get a listing of valid accounts, usernames, or email addresses on a system or within a compromised environment.
+- **T1090 Proxy** [command-and-control] — Adversaries may use a connection proxy to direct network traffic between systems or act as an intermediary for network communications to a command and
+- **T1091 Replication Through Removable Media** [lateral-movement/initial-access] — Adversaries may move onto systems, possibly those on disconnected or air-gapped networks, by copying malware to removable media and taking advantage o
+- **T1092 Communication Through Removable Media** [command-and-control] — Adversaries can perform command and control between compromised hosts on potentially disconnected networks using removable media to transfer commands 
+- **T1095 Non-Application Layer Protocol** [command-and-control] — Adversaries may use an OSI non-application layer protocol for communication between host and C2 server or among infected hosts within a network.
+- **T1098 Account Manipulation** [persistence/privilege-escalation] — Adversaries may manipulate accounts to maintain and/or elevate access to victim systems.
+- **T1102 Web Service** [command-and-control] — Adversaries may use an existing, legitimate external Web service as a means for relaying data to/from a compromised system.
+- **T1104 Multi-Stage Channels** [command-and-control] — Adversaries may create multiple stages for command and control that are employed under different conditions or for certain functions.
+- **T1105 Ingress Tool Transfer** [command-and-control] — Adversaries may transfer tools or other files from an external system into a compromised environment.
+- **T1106 Native API** [execution] — Adversaries may interact with the native OS application programming interface (API) to execute behaviors.
+- **T1110 Brute Force** [credential-access] — Adversaries may use brute force techniques to gain access to accounts when passwords are unknown or when password hashes are obtained.(Citation: Trend
+- **T1111 Multi-Factor Authentication Interception** [credential-access] — Adversaries may target multi-factor authentication (MFA) mechanisms, (i.e., smart cards, token generators, etc.) to gain access to credentials that ca
+- **T1112 Modify Registry** [defense-impairment/persistence] — Adversaries may interact with the Windows Registry as part of a variety of other techniques to aid in defense evasion, persistence, and execution.
+- **T1113 Screen Capture** [collection] — Adversaries may attempt to take screen captures of the desktop to gather information over the course of an operation.
+- **T1114 Email Collection** [collection] — Adversaries may target user email to collect sensitive information.
+- **T1115 Clipboard Data** [collection] — Adversaries may collect data stored in the clipboard from users copying information within or between applications.
+- **T1119 Automated Collection** [collection] — Once established within a system or network, an adversary may use automated techniques for collecting internal data.
+- **T1120 Peripheral Device Discovery** [discovery] — Adversaries may attempt to gather information about attached peripheral devices and components connected to a computer system.(Citation: Peripheral Di
+- **T1123 Audio Capture** [collection] — An adversary can leverage a computer's peripheral devices (e.g., microphones and webcams) or applications (e.g., voice and video call services) to cap
+- **T1124 System Time Discovery** [discovery] — An adversary may gather the system time and/or time zone settings from a local or remote system.
+- **T1125 Video Capture** [collection] — An adversary can leverage a computer's peripheral devices (e.g., integrated cameras or webcams) or applications (e.g., video call services) to capture
+- **T1127 Trusted Developer Utilities Proxy Execution** [stealth/execution] — Adversaries may take advantage of trusted developer utilities to proxy execution of malicious payloads.
+- **T1129 Shared Modules** [execution] — Adversaries may execute malicious payloads via loading shared modules.
+- **T1132 Data Encoding** [command-and-control] — Adversaries may encode data to make the content of command and control traffic more difficult to detect.
+- **T1133 External Remote Services** [persistence/initial-access] — Adversaries may leverage external-facing remote services to initially access and/or persist within a network.
+- **T1134 Access Token Manipulation** [stealth/privilege-escalation] — Adversaries may modify access tokens to operate under a different user or system security context to perform actions and bypass access controls.
+- **T1135 Network Share Discovery** [discovery] — Adversaries may look for folders and drives shared on remote systems as a means of identifying sources of information to gather as a precursor for Col
+- **T1136 Create Account** [persistence] — Adversaries may create an account to maintain access to victim systems.(Citation: Symantec WastedLocker June 2020) With a sufficient level of access, 
+- **T1137 Office Application Startup** [persistence] — Adversaries may leverage Microsoft Office-based applications for persistence between startups.
+- **T1140 Deobfuscate/Decode Files or Information** [stealth] — Adversaries may use [Obfuscated Files or Information](https://attack.mitre.org/techniques/T1027) to hide artifacts of an intrusion from analysis.
+- **T1176 Software Extensions** [persistence] — Adversaries may abuse software extensions to establish persistent access to victim systems.
+- **T1185 Browser Session Hijacking** [collection] — Adversaries may take advantage of security vulnerabilities and inherent functionality in browser software to change content, modify user-behaviors, an
+- **T1187 Forced Authentication** [credential-access] — Adversaries may gather credential material by invoking or forcing a user to automatically provide authentication information through a mechanism in wh
+- **T1189 Drive-by Compromise** [initial-access] — Adversaries may gain access to a system through a user visiting a website over the normal course of browsing.
+- **T1190 Exploit Public-Facing Application** [initial-access] — Adversaries may attempt to exploit a weakness in an Internet-facing host or system to initially access a network.
+- **T1195 Supply Chain Compromise** [initial-access] — Adversaries may manipulate products or product delivery mechanisms prior to receipt by a final consumer for the purpose of data or system compromise.
+- **T1197 BITS Jobs** [stealth/persistence/execution] — Adversaries may abuse BITS jobs to persistently execute code and perform various background tasks.
+- **T1199 Trusted Relationship** [initial-access] — Adversaries may breach or otherwise leverage organizations who have access to intended victims.
+- **T1200 Hardware Additions** [initial-access] — Adversaries may physically introduce computer accessories, networking hardware, or other computing devices into a system or network that can be used a
+- **T1201 Password Policy Discovery** [discovery] — Adversaries may attempt to access detailed information about the password policy used within an enterprise network or cloud environment.
+- **T1202 Indirect Command Execution** [stealth] — Adversaries may abuse utilities that allow for command execution to bypass security restrictions that limit the use of command-line interpreters.
+- **T1203 Exploitation for Client Execution** [execution] — Adversaries may exploit software vulnerabilities in client applications to execute code.
+- **T1204 User Execution** [execution] — An adversary may rely upon specific actions by a user in order to gain execution.
+- **T1205 Traffic Signaling** [stealth/persistence/command-and-control] — Adversaries may use traffic signaling to hide open ports or other malicious functionality used for persistence or command and control.
+- **T1207 Rogue Domain Controller** [defense-impairment] — Adversaries may register a rogue Domain Controller to enable manipulation of Active Directory data.
+- **T1210 Exploitation of Remote Services** [lateral-movement] — Adversaries may exploit remote services to gain unauthorized access to internal systems once inside of a network.
+- **T1211 Exploitation for Stealth** [stealth] — Adversaries may exploit vulnerabilities to evade detection by hiding activity, suppressing logging, or operating within trusted or unmonitored compone
+- **T1212 Exploitation for Credential Access** [credential-access] — Adversaries may exploit software vulnerabilities in an attempt to collect credentials.
+- **T1213 Data from Information Repositories** [collection] — Adversaries may leverage information repositories to mine valuable information.
+- **T1216 System Script Proxy Execution** [stealth] — Adversaries may use trusted scripts, often signed with certificates, to proxy the execution of malicious files.
+- **T1217 Browser Information Discovery** [discovery] — Adversaries may enumerate information about browsers to learn more about compromised environments.
+- **T1218 System Binary Proxy Execution** [stealth] — Adversaries may bypass process and/or signature-based defenses by proxying execution of malicious content with signed, or otherwise trusted, binaries.
+- **T1219 Remote Access Tools** [command-and-control] — An adversary may use legitimate remote access tools to establish an interactive command and control channel within a network.
+- **T1220 XSL Script Processing** [stealth] — Adversaries may bypass application control and obscure execution of code by embedding scripts inside XSL files.
+- **T1221 Template Injection** [stealth] — Adversaries may create or modify references in user document templates to conceal malicious code or force authentication attempts.
+- **T1222 File and Directory Permissions Modification** [defense-impairment] — Adversaries may modify file or directory permissions/attributes to evade access control lists (ACLs) and access protected files.(Citation: Hybrid Anal
+- **T1480 Execution Guardrails** [stealth] — Adversaries may use execution guardrails to constrain execution or actions based on adversary supplied and environment specific conditions that are ex
+- **T1482 Domain Trust Discovery** [discovery] — Adversaries may attempt to gather information on domain trust relationships that may be used to identify lateral movement opportunities in Windows mul
+- **T1484 Domain or Tenant Policy Modification** [defense-impairment/privilege-escalation] — Adversaries may modify the configuration settings of a domain or identity tenant to evade defenses and/or escalate privileges in centrally managed env
+- **T1485 Data Destruction** [impact] — Adversaries may destroy data and files on specific systems or in large numbers on a network to interrupt availability to systems, services, and networ
+- **T1486 Data Encrypted for Impact** [impact] — Adversaries may encrypt data on target systems or on large numbers of systems in a network to interrupt availability to system and network resources.
+- **T1489 Service Stop** [impact] — Adversaries may stop or disable services on a system to render those services unavailable to legitimate users.
+- **T1490 Inhibit System Recovery** [impact] — Adversaries may delete or remove built-in data and turn off services designed to aid in the recovery of a corrupted system to prevent recovery.(Citati
+- **T1491 Defacement** [impact] — Adversaries may modify visual content available internally or externally to an enterprise network, thus affecting the integrity of the original conten
+- **T1495 Firmware Corruption** [impact] — Adversaries may overwrite or corrupt the flash memory contents of system BIOS or other firmware in devices attached to a system in order to render the
+- **T1496 Resource Hijacking** [impact] — Adversaries may leverage the resources of co-opted systems to complete resource-intensive tasks, which may impact system and/or hosted service availab
+- **T1497 Virtualization/Sandbox Evasion** [stealth/discovery] — Adversaries may employ various means to detect and avoid virtualization and analysis environments.
+- **T1498 Network Denial of Service** [impact] — Adversaries may perform Network Denial of Service (DoS) attacks to degrade or block the availability of targeted resources to users.
+- **T1499 Endpoint Denial of Service** [impact] — Adversaries may perform Endpoint Denial of Service (DoS) attacks to degrade or block the availability of services to users.
+- **T1505 Server Software Component** [persistence] — Adversaries may abuse legitimate extensible development features of servers to establish persistent access to systems.
+- **T1518 Software Discovery** [discovery] — Adversaries may attempt to get a listing of software and software versions that are installed on a system or in a cloud environment.
+- **T1525 Implant Internal Image** [persistence] — Adversaries may implant cloud or container images with malicious code to establish persistence after gaining access to an environment.
+- **T1526 Cloud Service Discovery** [discovery] — An adversary may attempt to enumerate the cloud services running on a system after gaining access.
+- **T1528 Steal Application Access Token** [credential-access] — Adversaries can steal application access tokens as a means of acquiring credentials to access remote systems and resources.
+- **T1529 System Shutdown/Reboot** [impact] — Adversaries may shutdown/reboot systems to interrupt access to, or aid in the destruction of, those systems.
+- **T1530 Data from Cloud Storage** [collection] — Adversaries may access data from cloud storage.
+- **T1531 Account Access Removal** [impact] — Adversaries may interrupt availability of system and network resources by inhibiting access to accounts utilized by legitimate users.
+- **T1534 Internal Spearphishing** [lateral-movement] — After they already have access to accounts or systems within the environment, adversaries may use internal spearphishing to gain access to additional 
+- **T1535 Unused/Unsupported Cloud Regions** [stealth] — Adversaries may create cloud instances in unused geographic service regions in order to evade detection.
+- **T1537 Transfer Data to Cloud Account** [exfiltration] — Adversaries may exfiltrate data by transferring the data, including through sharing/syncing and creating backups of cloud environments, to another clo
+- **T1538 Cloud Service Dashboard** [discovery] — An adversary may use a cloud service dashboard GUI with stolen credentials to gain useful information from an operational cloud environment, such as s
+- **T1539 Steal Web Session Cookie** [credential-access] — An adversary may steal web application or service session cookies and use them to gain access to web applications or Internet services as an authentic
+- **T1542 Pre-OS Boot** [stealth/persistence] — Adversaries may abuse Pre-OS Boot mechanisms as a way to establish persistence on a system.
+- **T1543 Create or Modify System Process** [persistence/privilege-escalation] — Adversaries may create or modify system-level processes to repeatedly execute malicious payloads as part of persistence.
+- **T1546 Event Triggered Execution** [privilege-escalation/persistence] — Adversaries may establish persistence and/or elevate privileges using system mechanisms that trigger execution based on specific events.
+- **T1547 Boot or Logon Autostart Execution** [persistence/privilege-escalation] — Adversaries may configure system settings to automatically execute a program during system boot or logon to maintain persistence or gain higher-level 
+- **T1548 Abuse Elevation Control Mechanism** [privilege-escalation] — Adversaries may circumvent mechanisms designed to control privilege elevation to gain higher-level permissions.
+- **T1550 Use Alternate Authentication Material** [lateral-movement] — Adversaries may use alternate authentication material, such as password hashes, Kerberos tickets, and application access tokens, in order to move late
+- **T1552 Unsecured Credentials** [credential-access] — Adversaries may search compromised systems to find and obtain insecurely stored credentials.
+- **T1553 Subvert Trust Controls** [defense-impairment] — Adversaries may undermine security controls that will either warn users of untrusted activity or prevent execution of untrusted programs.
+- **T1554 Compromise Host Software Binary** [persistence] — Adversaries may modify host software binaries to establish persistent access to systems.
+- **T1555 Credentials from Password Stores** [credential-access] — Adversaries may search for common password storage locations to obtain user credentials.(Citation: F-Secure The Dukes) Passwords are stored in several
+- **T1556 Modify Authentication Process** [defense-impairment/persistence/credential-access] — Adversaries may modify authentication mechanisms and processes to access user credentials or enable otherwise unwarranted access to accounts.
+- **T1557 Adversary-in-the-Middle** [credential-access/collection] — Adversaries may attempt to position themselves between two or more networked devices using an adversary-in-the-middle (AiTM) technique to support foll
+- **T1558 Steal or Forge Kerberos Tickets** [credential-access] — Adversaries may attempt to subvert Kerberos authentication by stealing or forging Kerberos tickets to enable [Pass the Ticket](https://attack.mitre.or
+- **T1559 Inter-Process Communication** [execution] — Adversaries may abuse inter-process communication (IPC) mechanisms for local code or command execution.
+- **T1560 Archive Collected Data** [collection] — An adversary may compress and/or encrypt data that is collected prior to exfiltration.
+- **T1561 Disk Wipe** [impact] — Adversaries may wipe or corrupt raw disk data on specific systems or in large numbers in a network to interrupt availability to system and network res
+- **T1563 Remote Service Session Hijacking** [lateral-movement] — Adversaries may take control of preexisting sessions with remote services to move laterally in an environment.
+- **T1564 Hide Artifacts** [stealth] — Adversaries may attempt to hide artifacts associated with their behaviors to evade detection.
+- **T1565 Data Manipulation** [impact] — Adversaries may insert, delete, or manipulate data in order to influence external outcomes or hide activity, thus threatening the integrity of the dat
+- **T1566 Phishing** [initial-access] — Adversaries may send phishing messages to gain access to victim systems.
+- **T1567 Exfiltration Over Web Service** [exfiltration] — Adversaries may use an existing, legitimate external Web service to exfiltrate data rather than their primary command and control channel.
+- **T1568 Dynamic Resolution** [command-and-control] — Adversaries may dynamically establish connections to command and control infrastructure to evade common detections and remediations.
+- **T1569 System Services** [execution] — Adversaries may abuse system services or daemons to execute commands or programs.
+- **T1570 Lateral Tool Transfer** [lateral-movement] — Adversaries may transfer tools or other files between systems in a compromised environment.
+- **T1571 Non-Standard Port** [command-and-control] — Adversaries may communicate using a protocol and port pairing that are typically not associated.
+- **T1572 Protocol Tunneling** [command-and-control] — Adversaries may tunnel network communications to and from a victim system within a separate protocol to avoid detection/network filtering and/or enabl
+- **T1573 Encrypted Channel** [command-and-control] — Adversaries may employ an encryption algorithm to conceal command and control traffic rather than relying on any inherent protections provided by a co
+- **T1574 Hijack Execution Flow** [stealth/execution] — Adversaries may execute their own malicious payloads by hijacking the way operating systems run programs.
+- **T1578 Modify Cloud Compute Infrastructure** [defense-impairment] — An adversary may attempt to modify a cloud account's compute service infrastructure to evade defenses.
+- **T1580 Cloud Infrastructure Discovery** [discovery] — An adversary may attempt to discover infrastructure and resources that are available within an infrastructure-as-a-service (IaaS) environment.
+- **T1583 Acquire Infrastructure** [resource-development] — Adversaries may buy, lease, rent, or obtain infrastructure that can be used during targeting.
+- **T1584 Compromise Infrastructure** [resource-development] — Adversaries may compromise third-party infrastructure that can be used during targeting.
+- **T1585 Establish Accounts** [resource-development] — Adversaries may create and cultivate accounts with services that can be used during targeting.
+- **T1586 Compromise Accounts** [resource-development] — Adversaries may compromise accounts with services that can be used during targeting.
+- **T1587 Develop Capabilities** [resource-development] — Adversaries may build capabilities that can be used during targeting.
+- **T1588 Obtain Capabilities** [resource-development] — Adversaries may buy and/or steal capabilities that can be used during targeting.
+- **T1589 Gather Victim Identity Information** [reconnaissance] — Adversaries may gather information about the victim's identity that can be used during targeting.
+- **T1590 Gather Victim Network Information** [reconnaissance] — Adversaries may gather information about the victim's networks that can be used during targeting.
+- **T1591 Gather Victim Org Information** [reconnaissance] — Adversaries may gather information about the victim's organization that can be used during targeting.
+- **T1592 Gather Victim Host Information** [reconnaissance] — Adversaries may gather information about the victim's hosts that can be used during targeting.
+- **T1593 Search Open Websites/Domains** [reconnaissance] — Adversaries may search freely available websites and/or domains for information about victims that can be used during targeting.
+- **T1594 Search Victim-Owned Websites** [reconnaissance] — Adversaries may search websites owned by the victim for information that can be used during targeting.
+- **T1595 Active Scanning** [reconnaissance] — Adversaries may execute active reconnaissance scans to gather information that can be used during targeting.
+- **T1596 Search Open Technical Databases** [reconnaissance] — Adversaries may search freely available technical databases for information about victims that can be used during targeting.
+- **T1597 Search Closed Sources** [reconnaissance] — Adversaries may search and gather information about victims from closed (e.g., paid, private, or otherwise not freely available) sources that can be u
+- **T1598 Phishing for Information** [reconnaissance] — Adversaries may send phishing messages to elicit sensitive information that can be used during targeting.
+- **T1599 Network Boundary Bridging** [defense-impairment] — Adversaries may bridge network boundaries by compromising perimeter network devices or internal devices responsible for network segmentation.
+- **T1600 Weaken Encryption** [defense-impairment] — Adversaries may compromise a network device’s encryption capability in order to bypass encryption that would otherwise protect data communications.(Ci
+- **T1601 Modify System Image** [defense-impairment] — Adversaries may make changes to the operating system of embedded network devices to weaken defenses and provide new capabilities for themselves.
+- **T1602 Data from Configuration Repository** [collection] — Adversaries may collect data related to managed devices from configuration repositories.
+- **T1606 Forge Web Credentials** [credential-access] — Adversaries may forge credential materials that can be used to gain access to web applications or Internet services.
+- **T1608 Stage Capabilities** [resource-development] — Adversaries may upload, install, or otherwise set up capabilities that can be used during targeting.
+- **T1609 Container Administration Command** [execution] — Adversaries may abuse a container administration service to execute commands within a container.
+- **T1610 Deploy Container** [execution] — Adversaries may deploy a container into an environment to facilitate execution or evade defenses.
+- **T1611 Escape to Host** [privilege-escalation] — Adversaries may break out of a container or virtualized environment to gain access to the underlying host.
+- **T1612 Build Image on Host** [stealth] — Adversaries may build a container image directly on a host to bypass defenses that monitor for the retrieval of malicious images from a public registr
+- **T1613 Container and Resource Discovery** [discovery] — Adversaries may attempt to discover containers and other resources that are available within a containers environment.
+- **T1614 System Location Discovery** [discovery] — Adversaries may gather information in an attempt to calculate the geographical location of a victim host.
+- **T1615 Group Policy Discovery** [discovery] — Adversaries may gather information on Group Policy settings to identify paths for privilege escalation, security measures applied within a domain, and
+- **T1619 Cloud Storage Object Discovery** [discovery] — Adversaries may enumerate objects in cloud storage infrastructure.
+- **T1620 Reflective Code Loading** [stealth] — Adversaries may reflectively load code into a process in order to conceal the execution of malicious payloads.
+- **T1621 Multi-Factor Authentication Request Generation** [credential-access] — Adversaries may attempt to bypass multi-factor authentication (MFA) mechanisms and gain access to accounts by generating MFA requests sent to users.
+- **T1622 Debugger Evasion** [stealth/discovery] — Adversaries may employ various means to detect and avoid debuggers.
+- **T1647 Plist File Modification** [defense-impairment] — Adversaries may modify property list files (plist files) to enable other malicious activity, while also potentially evading and bypassing system defen
+- **T1648 Serverless Execution** [execution] — Adversaries may abuse serverless computing, integration, and automation services to execute arbitrary code in cloud environments.
+- **T1649 Steal or Forge Authentication Certificates** [credential-access] — Adversaries may steal or forge certificates used for authentication to access remote systems or resources.
+- **T1650 Acquire Access** [resource-development] — Adversaries may purchase or otherwise acquire an existing access to a target system or network.
+- **T1651 Cloud Administration Command** [execution] — Adversaries may abuse cloud management services to execute commands within virtual machines.
+- **T1652 Device Driver Discovery** [discovery] — Adversaries may attempt to enumerate local device drivers on a victim host.
+- **T1653 Power Settings** [persistence] — Adversaries may impair a system's ability to hibernate, reboot, or shut down in order to extend access to infected machines.
+- **T1654 Log Enumeration** [discovery] — Adversaries may enumerate system and service logs to find useful data.
+- **T1657 Financial Theft** [impact] — Adversaries may steal monetary resources from targets through extortion, social engineering, technical theft, or other methods aimed at their own fina
+- **T1659 Content Injection** [initial-access/command-and-control] — Adversaries may gain access and continuously communicate with victims by injecting malicious content into systems through online network traffic.
+- **T1665 Hide Infrastructure** [command-and-control] — Adversaries may manipulate network traffic in order to hide and evade detection of their C2 infrastructure.
+- **T1666 Modify Cloud Resource Hierarchy** [defense-impairment] — Adversaries may attempt to modify hierarchical structures in infrastructure-as-a-service (IaaS) environments in order to evade defenses.
+- **T1667 Email Bombing** [impact] — Adversaries may flood targeted email addresses with an overwhelming volume of messages.
+- **T1668 Exclusive Control** [persistence] — Adversaries who successfully compromise a system may attempt to maintain persistence by “closing the door” behind them – in other words, by preventing
+- **T1669 Wi-Fi Networks** [initial-access] — Adversaries may gain initial access to target systems by connecting to wireless networks.
+- **T1671 Cloud Application Integration** [persistence] — Adversaries may achieve persistence by leveraging OAuth application integrations in a software-as-a-service environment.
+- **T1673 Virtual Machine Discovery** [discovery] — An adversary may attempt to enumerate running virtual machines (VMs) after gaining access to a host or hypervisor.
+- **T1674 Input Injection** [execution] — Adversaries may simulate keystrokes on a victim’s computer by various means to perform any type of action on behalf of the user, such as launching the
+- **T1675 ESXi Administration Command** [execution] — Adversaries may abuse ESXi administration services to execute commands on guest machines hosted within an ESXi virtual environment.
+- **T1677 Poisoned Pipeline Execution** [execution] — Adversaries may manipulate continuous integration / continuous development (CI/CD) processes by injecting malicious code into the build process.
+- **T1678 Delay Execution** [stealth] — Adversaries may employ various time-based methods to evade detection and analysis.
+- **T1679 Selective Exclusion** [stealth] — Adversaries may intentionally exclude certain files, folders, directories, file types, or system components from encryption or tampering during a rans
+- **T1680 Local Storage Discovery** [discovery] — Adversaries may enumerate local drives, disks, and/or volumes and their attributes like total or free space and volume serial number.
+- **T1681 Search Threat Vendor Data** [reconnaissance] — Threat actors may seek information/indicators from closed or open threat intelligence sources gathered about their own campaigns, as well as those con
+- **T1682 Query Public AI Services** [reconnaissance] — Adversaries may query publicly accessible artificial intelligence (AI) services, such as large language models (LLMs), to support targeting and operat
+- **T1683 Generate Content** [resource-development] — Adversaries may create or generate content to support targeting and operations.
+- **T1684 Social Engineering** [stealth] — Adversaries may use social engineering techniques to influence users to take actions that result in unauthorized access, approval of changes, disclosu
+- **T1685 Disable or Modify Tools** [defense-impairment] — Adversaries may disable, degrade, or tamper with security tools or applications (e.g., endpoint detection and response (EDR) tools, intrusion detectio
+- **T1686 Disable or Modify System Firewall** [defense-impairment] — Adversaries may disable or modify host-based or network firewalls to impair defensive mechanisms and enable further action.
+- **T1687 Exploitation for Defense Impairment** [defense-impairment] — Adversaries may exploit vulnerabilities in security software, infrastructure, or defensive components to degrade, disable, or otherwise continue to im
+- **T1688 Safe Mode Boot** [defense-impairment] — Adversaries may abuse Windows safe mode to disable endpoint defenses.
+- **T1689 Downgrade Attack** [defense-impairment] — Adversaries may downgrade or use a version of system features that may be outdated, vulnerable, and/or does not support updated security controls.
+- **T1690 Prevent Command History Logging** [defense-impairment] — Adversaries may impair command history logging to hide commands they run on a compromised system.
+- **T1696 Anti-Automation Evasion** [stealth] — Adversaries may employ various means to evade or complete automation checks.
+- **T1697 Steal Application Specific Passwords** [credential-access] — Adversaries may steal Application Specific Passwords (ASPs) to gain access to [Valid Accounts](https://attack.mitre.org/techniques/T1078), bypassing m
+- **T1698 Indirect Prompt Injection** [execution] — Adversaries may deliver malicious prompts to an LLM indirectly by embedding the prompts in content that the adversary expects may be processed by an L
+- **T1699 Direct Prompt Injection** [execution] — Adversaries may input malicious prompts directly into an LLM’s user interface.(Citation: NIST Direct Prompt Injection) The prompts can be designed to 
+- **T1700 AI-Enabled Exfiltration** [exfiltration] — Adversaries may utilize [Direct Prompt Injection](https://attack.mitre.org/techniques/T1699), [Indirect Prompt Injection](https://attack.mitre.org/tec

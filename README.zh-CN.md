@@ -1,0 +1,514 @@
+# Parallax
+
+**Web Security Assessment Workbench**
+
+[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+[![Python](https://img.shields.io/badge/Python-3.11+-3776AB.svg)](https://www.python.org/)
+
+[English](README.md) | **简体中文**
+
+Parallax 是一个面向**授权黑盒 Web 安全评估**与 **CTF 验证**的本地智能安全工作台。它采用「**本地模型负责上下文推理与假设生成，确定性代码（Harness）负责协议探测、载荷变异、多身份对照与证据断言**」的协同架构，覆盖从侦查、规划、验证、进阶分析、人工越权复核到结构化脱敏报告的完整闭环。
+
+> 仅限在已获得明确书面授权的目标上使用。默认纯本地离线运行，零外部数据回传。
+
+---
+
+## 核心特性
+
+| 能力维度 | 说明 |
+| --- | --- |
+| **混合侦查与 SPA 测绘** | 并发静态爬取、超大前端 JS Bundle 分析与路由提取、按需 Playwright 只读动态流量捕获、支持导入离线 Burp XML / W3C HAR / JSON 与 Burp MCP 历史。 |
+| **多角色认证与热补录** | 支持表单登录、JSON 登录、Cookie 与 Bearer Token 四类配方；支持评估中途 `parallax auth` 热补同源新账号会话并重开鉴权受阻任务。 |
+| **确定性验证原语** | 内置结构保真参数变异、SQLi 布尔/报错/UNION 差分、XSS 浏览器执行证明、XXE 无害内部实体差分、SSTI 算术回显、命令注入、文件上传与路径穿越等确定性探测。 |
+| **A/B 双轨证据分流** | 高置信技术漏洞（B 档）自动确认；缺乏公开业务规格的对象/功能级越权（A 档）强制沉淀为双身份对照复核卡，杜绝把正常业务共享误判为高危。 |
+| **断点续跑与方向接力** | 全状态以 `rundir` JSON 文件落盘并经 `fcntl.flock` 互斥；支持 `resume --add-time` 增量追加预算，以及 `parallax hint` 注入测试方向或同源原始 HTTP 抓包。 |
+| **生存护栏与脚本沙箱** | 跨层共享限流/WAF 自适应退避与熔断器；验证脚本经 AST 白名单校验、作用域与平滑速率限制在隔离沙箱内执行。 |
+| **离线知识与 CVE 检索** | 集成 BM25 + 向量混合检索（RRF 融合）与本地 CVE / Exploit-DB / CISA KEV 离线查询，支持父目录资产自动回退。 |
+| **纯黑盒与 CTF 双档位** | `--blackbox`（默认）全链路脱敏且严守只读/非破坏边界；`--ctf` 启用自定义旗标匹配与命旗早停。 |
+
+---
+
+## 系统架构
+
+### 1. 全局分层流水线与支撑底座
+
+各层职责严格解耦，所有跨层通信均经由 `rundir` 下的持久化 JSON 工件流转，不依赖易失的内存状态。
+
+```mermaid
+flowchart TD
+    subgraph Inputs["输入与外部上下文"]
+        T["目标 URL (--target / 位置参数)"]
+        A["多角色认证种子 (--auth accounts.json)"]
+        B["离线抓包与代理历史 (--burp-file / --import-burp)"]
+        H["热补凭据与方向提示 (auth / hint)"]
+    end
+
+    CLI["parallax CLI 与调度器 (pipeline/run.py + cli_ui.py)"]
+
+    subgraph Core["核心分层流水线 (rundir JSON 文件通信)"]
+        L0["L0 侦查层 (l0_recon.py + l0_dynamic.py)"]
+        L1["L1 规划层 (l1_plan.py + contracts.py)"]
+        L2["L2 执行层 (l2_execute.py + l2_primitives.py + deep_verify.py)"]
+        L25["L2.5 进阶层 (l25_escalate.py + tactical_skills.py)"]
+        L4["L4 复核层 (l4_review.py + authz_queue.py)"]
+        L5["L5 报告层 (l5_report.py)"]
+    end
+
+    subgraph Runtime["执行引擎与安全底座 (mvp/)"]
+        ENG["单作业 Agent 引擎 (agent.py + tools.py)"]
+        GRD["作用域与同源守卫 (guard.py + http_common.py)"]
+        RL["自适应限流与 WAF 熔断 (rate_breaker.py)"]
+        SBX["AST 受限脚本沙箱 (codeexec.py)"]
+        EA["证据断言与脱敏 (evidence_assert.py + parsers.py + confidentiality.py)"]
+    end
+
+    subgraph Local["本地模型与离线知识底座"]
+        LLM["本地推理服务 (127.0.0.1:11434)"]
+        EMB["向量嵌入服务 (127.0.0.1:11435)"]
+        KB["离线知识与 CVE 库 (kb.sqlite + cve.sqlite + vectors.npy)"]
+        EXT["可选外部安全工具 (tools/)"]
+    end
+
+    OUT["最终产物 (report.md / l5_meta.json / authz_review_cards.md)"]
+
+    T --> CLI
+    A --> CLI
+    B --> CLI
+    H --> CLI
+    CLI --> L0
+    L0 --> L1
+    L1 --> L2
+    L2 --> L25
+    L25 -- "派生升级任务与失败记忆" --> L2
+    L2 --> L4
+    L25 --> L4
+    L4 --> L5
+    L5 --> OUT
+
+    L0 --> GRD
+    L0 --> RL
+    L2 --> ENG
+    L2 --> SBX
+    L2 --> EA
+    ENG --> GRD
+    ENG --> RL
+    ENG --> LLM
+    L25 --> LLM
+    ENG --> KB
+    KB --> EMB
+    ENG --> EXT
+```
+
+### 2. 证据验证分级与 A/B 双轨分流
+
+Parallax 对技术型漏洞与业务逻辑/权限类问题采用不同的确认标准，避免缺乏业务规则时产生系统性误报。
+
+```mermaid
+flowchart LR
+    P["L2 探测尝试与确定性原语输出"] --> C{"证据分类与断言"}
+
+    C -- "B 档: 技术型漏洞" --> B1{"满足确定性证据 (T3 正负对照 / 回显 / 回调)"}
+    B1 -- "是" --> B_AUTO["自动确认发现 (主报告确认区)"]
+    B1 -- "否, 弱信号 (T2)" --> B_PEND["待进一步验证 (隔离展示)"]
+
+    C -- "低危配置响应头" --> CFG{"--include-info"}
+    CFG -- "默认关闭" --> CFG_ADV["低危配置提示 (不混入高危统计)"]
+    CFG -- "显式开启" --> B_AUTO
+
+    C -- "A 档: 对象/功能越权与状态变更" --> A1["三向对照 (Actor A vs Actor B vs Anonymous)"]
+    A1 --> A_Q["写入 authz_review_queue.json 与双身份复核卡"]
+    A_Q --> A_REV["人工裁决 (parallax review --decide)"]
+    A_REV -- "confirm" --> A_HC["人工确认业务权限问题 (自动刷新 L5)"]
+    A_REV -- "legitimate" --> A_FP["剔除主报告 (可 export-fp 导出反例样本)"]
+    A_REV -- "insufficient" --> A_INS["保留待补证队列"]
+```
+
+### 3. 断点续跑、热补凭据与卡点接力时序
+
+```mermaid
+sequenceDiagram
+    participant U as 操作者
+    participant CLI as parallax CLI
+    participant RD as rundir 状态总线
+    participant PL as pipeline/run.py
+
+    U->>CLI: parallax scan URL --auth accounts.json --auto
+    CLI->>PL: new + all (固化 scope / profile / 0600 凭据种子)
+    PL->>RD: 写入 l0_endpoints / l1_tasks / l2_findings / authz_review_queue / report.md
+    PL-->>U: 汇总面板 (已确认数 / 待复核卡 / 延后任务)
+
+    opt 中途获取新角色凭据
+        U->>CLI: parallax auth --identity member_b --bearer TOKEN --reopen-auth-blocked
+        CLI->>RD: 0600 合入 l0_auth.json 并重开鉴权受阻任务
+    end
+
+    opt 复杂卡点提供线索或抓包
+        U->>CLI: parallax hint --text "..." 或 --raw-http req.http
+        CLI->>RD: 校验同源、脱敏敏感头并写入 hot_hints.json (0600)
+    end
+
+    opt 预算耗尽或需消费新凭据/提示
+        U->>CLI: parallax resume --add-time 10m --auto
+        CLI->>PL: 按 elapsed_sec + 600s 续跑
+        PL->>RD: 跳过已完成 L0/L1 与已 proven 任务，仅执行新增或重开任务
+        PL-->>U: 更新 report.md 与汇总面板
+    end
+
+    opt 1 分钟越权卡片裁决
+        U->>CLI: parallax review
+        CLI-->>U: 展示待审卡片表格与对比身份
+        U->>CLI: parallax review --decide CARD_ID confirm --severity high
+        CLI->>PL: 执行 l4 裁决并自动联动执行 l5
+        PL->>RD: 刷新 l4_decisions.json / authz_review_queue.json / report.md
+    end
+```
+
+### 4. `rundir` 文件态通信契约与权限拓扑
+
+全部状态文件统一经由 `pipeline/state.py` 的 `state.update()`（带 `fcntl.flock` 文件锁）原子读写；含凭据或原始线索的文件强制以 `0600` 权限落盘：
+
+```text
+<rundir>/
+├── meta.json                  目标 URL、scope、scope_ports、运行档位与开关配置
+├── run_checkpoint.json        当前状态、累计 elapsed_sec、auth_revision、延后任务计数
+├── rate_guard_state.json      跨阶段持久化的限流与 WAF 退避状态
+│
+├── l0_endpoints.json          L0 静态/动态枚举端点清单（含来源与参数契约）
+├── l0_headers.json            L0 响应头基线审计
+├── l0_auth.json        [0600] 已建立的多角色会话上下文与脱敏 claims
+├── l0_auth_seed.json   [0600] 外部传入的原始账号/凭据种子
+├── derived_artifacts.json [0600] 同源派生制品（配置泄露、接口清单、签名线索等）
+├── site_blackboard.json [0600] 跨任务共享的同源探测记忆黑板
+├── hot_hints.json      [0600] 热注入测试方向与同源原始 HTTP 抓包契约
+│
+├── l1_tasks.json              L1 任务队列与状态 (pending / proven / exhausted / budget_deferred)
+├── l2_attempts.json           L2 全部探测尝试记录（脱敏请求/响应、失败分层归因）
+├── l2_findings.json           L2 断言通过或待确认的发现记录
+├── l25_decisions.json         L2.5 失败分析、跨类派生与升级重派决策
+├── l25_working_memory.json [0600] 任务级失败记忆与接力指引
+│
+├── authz_review_queue.json    A 档业务越权待人工复核结构化队列
+├── authz_review_cards.md      双身份对照 1 分钟人工复核卡片摘要
+├── l4_decisions.json          L4 自动路由与人工裁决记录
+├── fp_regression_samples.json [0600] 人工裁决 legitimate 后导出的反例样本
+│
+├── l5_meta.json               L5 报告统计计数与健康校验摘要
+├── report.md                  最终结构化评估报告（确认 / 人工确认 / 待验证 / 配置提示）
+├── logs/*.jsonl               每轮模型交互与工具调用完整审计日志
+└── errors/*.error.json        单层异常隔离快照与 traceback
+```
+
+---
+
+## 快速部署与环境准备
+
+### 1. 基础依赖
+
+- **Python**：3.11+（推荐在项目根目录创建 `.venv/` 或使用 `hfenv/`；`./parallax` 入口会自动探测并切换至虚拟环境解释器）
+- **Python 包**：`requests`、`numpy`、`rich`（可选但推荐，缺省自动降级为纯文本/ANSI 输出）；动态 SPA 测绘需 `playwright` 并安装 Chromium：
+
+```bash
+pip install requests numpy rich playwright
+playwright install chromium
+```
+
+- **本地服务**：
+  - 主推理服务：OpenAI 兼容端点，默认监听 `http://127.0.0.1:11434`（如 `llama-server`）
+  - 向量嵌入服务：默认监听 `http://127.0.0.1:11435`（`bge-m3`，纯 embedding 模式）
+- **离线知识库与外部工具（可选）**：
+  - 离线库放在 `./kb/`（`kb.sqlite`、`cve.sqlite`、`vectors.npy`、`vector_index.json`）或通过 `PARALLAX_KB_DIR` 指定；当本地 `./kb/` 缺失时，会自动回退探测 `../kb/`。
+  - 外部安全工具（如 `ffuf`、`sqlmap`、`jsluice` 等）放在 `./tools/` 或通过 `PARALLAX_TOOLS_DIR` 指定；当本地 `./tools/bin` 缺失时，会自动回退探测 `../tools/`。
+
+### 2. 启动服务与自检
+
+```bash
+# 启动本地模型 + embedding 服务（--all 额外启动问答后端 :8095 与 Web UI :8096）
+./parallax serve
+./parallax serve status
+./parallax serve stop
+
+# 检查模型服务、知识库、CVE 库、工具注册（39 项）与系统提示词是否就绪
+./parallax doctor
+```
+
+如需构建或增量更新离线 CVE / Exploit-DB / KEV 数据：
+
+```bash
+./parallax update --check
+./parallax update           # 增量更新
+./parallax update --full    # 全量重建
+```
+
+### 3. 常用环境变量
+
+| 变量 | 说明 |
+| --- | --- |
+| `PARALLAX_PYTHON` | 显式指定 `./parallax` 自动切换的 Python 解释器路径 |
+| `PARALLAX_NO_REEXEC=1` | 禁用虚拟环境自动重执行 |
+| `PARALLAX_KB_DIR` | 指定 `kb.sqlite`、`cve.sqlite`、`vectors.npy` 所在目录 |
+| `PARALLAX_TOOLS_DIR` | 指定外部安全工具根目录（下含 `bin/`、`sqlmap/`、`pylib/` 等） |
+| `PARALLAX_LAST_RUN_FILE` | 覆盖默认记录最近一次 `rundir` 的指针文件路径（默认 `./.parallax-last-run`） |
+| `FX_PROXY` | 显式为公网查询/更新工具指定代理（默认对本机目标禁用代理） |
+| `FX_ALLOW_EXEC` | 控制 `run_python` 验证沙箱开关（扫描命令默认开启，显式设 `0` 时尊重调用方） |
+| `NO_COLOR=1` | 禁用终端 ANSI 颜色与富文本边框 |
+
+---
+
+## 实战工作流
+
+### 1. 一键黑盒扫描
+
+```bash
+# 默认纯黑盒模式：自动推导 scope 与端口，输出目录为 runs/<host>-<YYYYmmdd-HHMMSS>
+./parallax scan http://127.0.0.1:8080 --auto
+
+# 显式指定作用域、多端口与总时间预算（秒或分钟）
+./parallax scan https://app.example.com \
+  --scope app.example.com,api.example.com \
+  --scope-ports 443 \
+  --time-budget 1800 \
+  --auto
+
+# 显式启用/关闭 Playwright 动态 SPA 测绘，或导入离线 Burp XML / W3C HAR / JSON
+./parallax scan http://127.0.0.1:8080 --browser-recon --burp-file traffic.har --auto
+./parallax scan http://127.0.0.1:8080 --no-browser-recon --auto
+```
+
+`parallax run <URL> ...` 与 `parallax scan <URL> ...` 等价，同时保留分层子命令能力。
+
+### 2. 多角色认证配置（`--auth`）
+
+认证文件顶层 `origin` **必须与 `--target` 同源**；口令在表单/JSON 登录配方中以 `"<ref>"` 占位，实际值仅在内存中引用并由 `l0_auth_seed.json`（`0600`）隔离保存。
+
+```json
+{
+  "origin": "http://127.0.0.1:8080",
+  "accounts": [
+    {
+      "identity_id": "alice",
+      "password": "alice-password",
+      "login": {
+        "url": "/api/auth/login",
+        "method": "POST",
+        "encoding": "json",
+        "fields": { "email": "alice@example.com", "password": "<ref>" },
+        "password_key": "password"
+      }
+    },
+    {
+      "identity_id": "bob",
+      "password": "bob-password",
+      "login": {
+        "url": "/login",
+        "method": "POST",
+        "fields": { "username": "bob", "password": "<ref>" },
+        "password_key": "password"
+      }
+    },
+    {
+      "identity_id": "admin",
+      "bearer": "eyJhbGciOi..."
+    },
+    {
+      "identity_id": "auditor",
+      "cookies": [{ "name": "sid", "value": "session-value" }]
+    }
+  ]
+}
+```
+
+带认证启动扫描：
+
+```bash
+chmod 600 accounts.json
+./parallax scan http://127.0.0.1:8080 --auth accounts.json --auto
+```
+
+### 3. 进度看板、热补凭据、线索接力与增量续跑
+
+未指定目录时，以下命令均自动定位最近一次运行的 `rundir`：
+
+```bash
+# 查看各层完成度、耗时、任务状态分布与产出摘要
+./parallax status
+
+# 中途热注入同源新账号会话，并重开因 401/403 受阻的任务
+./parallax auth --identity member_b --role member --bearer "<TOKEN>" --reopen-auth-blocked
+./parallax auth --auth new_accounts.json --reopen-auth-blocked
+
+# 中途注入一句方向提示或同源原始 HTTP 报文（自动校验同源并剥离敏感 Cookie）
+./parallax hint --text "优先验证导出接口的 JSON 过滤表达式"
+./parallax hint --task t-0012 --raw-http captured_request.http
+
+# 在已耗时间基础上增量追加 10 分钟并无损续跑（跳过已 proven/exhausted 任务）
+./parallax resume --add-time 10m --auto
+
+# 可选：续跑时对卡点任务启用双重脱敏外部假设分流（默认关闭，无工具执行权）
+./parallax resume --add-time 10m --escalate-model http://127.0.0.1:18080/v1 --auto
+```
+
+### 4. 一分钟人工越权复核与反例导出
+
+```bash
+# 查看待审卡片表格（方法、路径、对比身份与当前裁决状态）
+./parallax review
+
+# 记录裁决后自动联动刷新 L5 report.md（支持 confirm / legitimate / insufficient）
+./parallax review --decide az-001 confirm --severity high --note "跨租户读取私密账单"
+./parallax review --decide az-002 legitimate --note "公开公告接口预期可读"
+
+# 导出人工裁决为 legitimate 的反例样本
+./parallax review --export-fp fp_samples.json
+```
+
+### 5. CTF 夺旗模式
+
+```bash
+./parallax scan http://127.0.0.1:9001 --ctf --time-budget 600 --auto
+./parallax scan http://127.0.0.1:9001 --ctf --flag-regex 'CTF\{[0-9a-f]{32}\}' --auto
+```
+
+`--ctf` 与 `--blackbox` 互斥；默认 `--blackbox` 模式下严禁豁免形似 `flag{...}` 的敏感字段脱敏，且不会输出任何 CTF 旗标字段或触发命旗早停。
+
+### 6. 分层精细控制与辅助工具
+
+```bash
+# 逐层执行与重跑
+./parallax run new --target http://127.0.0.1:8080 --scope 127.0.0.1 --rundir runs/demo
+./parallax run l0  --rundir runs/demo --rounds 3
+./parallax run l1  --rundir runs/demo --top-n 60
+./parallax run l2  --rundir runs/demo --only t-0001,t-0002
+./parallax run l25 --rundir runs/demo --auto
+./parallax run l4  --rundir runs/demo --auto
+./parallax run l5  --rundir runs/demo --include-info
+
+# 安全知识与 CVE 问答
+./parallax ask "nginx 1.18.0 有哪些已知高危漏洞"
+
+# 启动本地 Web 界面（后端默认 http://127.0.0.1:8095/ask）
+./parallax ui --port 8096
+
+# 从单作业 JSONL 日志生成报告
+./parallax report mvp/logs/<session>.jsonl --out report.md
+```
+
+---
+
+## CLI 命令速查
+
+| 命令 | 用途 | 常用参数 |
+| --- | --- | --- |
+| `parallax scan <URL>` | 一键初始化并运行完整流水线 | `--auth`、`--scope`、`--scope-ports`、`--blackbox` / `--ctf`、`--flag-regex`、`--time-budget`、`--burp-file`、`--browser-recon` / `--no-browser-recon`、`--include-info`、`--allow-state-probe`、`--oast-provider`、`--proxy-pool`、`--auto` |
+| `parallax run <URL\|子命令>` | 快捷扫描或单层调用 | `new`、`l0`、`l1`、`l2`、`l25`、`l4`、`l5`、`all`、`resume`、`inject-auth`、`inject-hint`、`export-fp`、`status` |
+| `parallax status [RUNDIR]` | 运行进度看板 | 省略目录时自动定位最近一次 `rundir` |
+| `parallax review [RUNDIR]` | 查看/裁决越权复核卡并刷新报告 | `--decide <CARD_ID> <confirm\|legitimate\|insufficient>`、`--severity`、`--note`、`--export-fp [OUT]`、`--include-info` |
+| `parallax resume [RUNDIR]` | 断点无损续跑 | `--add-time <600\|300s\|10m\|1h>`、`--inject-auth`、`--reopen-auth-blocked`、`--hint-file`、`--escalate-model`、`--auto` |
+| `parallax auth [RUNDIR]` | 热注入同源账号/会话 | `--auth`、`--identity`、`--bearer`、`--cookie`、`--role`、`--team`、`--verify`、`--reopen-auth-blocked` |
+| `parallax hint [RUNDIR]` | 注入方向提示或同源 HTTP 抓包 | `--task`、`--text`、`--raw-http` |
+| `parallax serve [操作]` | 启停本地服务 | `start`、`stop`、`restart`、`status`、`--all`、`model`、`embed`、`backend` |
+| `parallax doctor` | 环境、知识库与工具就绪自检 | 无 |
+| `parallax ui` | 启动本地 Web 界面 | `--port`、`--mock` |
+| `parallax ask "问题"` | 本地安全知识与 CVE 问答 | `--json`、`--serve`、`--port` |
+| `parallax report <日志>` | 从单作业日志导出报告 | `--out` |
+| `parallax update` | 更新离线 CVE / Exploit-DB / KEV | `--check`、`--full` |
+
+---
+
+## 目录结构
+
+```text
+parallax/
+├── parallax                  统一 CLI 入口（支持虚拟环境自动切换与快捷命令）
+├── pipeline/                 分层流水线与公共原语
+│   ├── run.py                命令行子命令调度、预算策略、续跑编排
+│   ├── cli_ui.py             终端横幅、分组帮助、状态看板与复核卡渲染
+│   ├── state.py              rundir 文件契约与 fcntl.flock 并发原子读写
+│   ├── l0_recon.py           静态侦查、JS/OpenAPI 提取与认证配方发现
+│   ├── l0_dynamic.py         只读 Playwright SPA 动态流量捕获与表单自举
+│   ├── l1_plan.py            端点语义建模与任务队列规划
+│   ├── l2_execute.py         并发作业执行、跨任务黑板与浏览器验证联动
+│   ├── l2_primitives.py      确定性漏洞验证与多身份对照原语
+│   ├── l2_guards.py          写操作、只读任务与作用域执行守卫
+│   ├── deep_verify.py        深度差分验证与结构化载荷探测
+│   ├── l25_escalate.py       失败分层归因、跨类派生与升级重派
+│   ├── l4_review.py          极性护栏、A/B 轨道分流与人工裁决落盘
+│   ├── l5_report.py          确定性报告拼装、指纹归并与健康校验
+│   ├── auth.py               多角色会话管理、自动续期、热注入与脱敏
+│   ├── authz_queue.py        A 档越权复核卡队列与反例导出
+│   ├── artifact_ingest.py    派生制品与敏感配置线索入库
+│   ├── burp_mcp.py           Burp MCP / 离线抓包导入
+│   ├── contracts.py          结构化请求/响应契约与保真变异骨架
+│   ├── d0_fingerprint.py     无害载体反射与解析上下文指纹
+│   ├── budget.py             统一任务排序键与墙钟预算守卫
+│   ├── checks.py             通用 HTTP 请求与逐字/状态比对原语
+│   ├── dedup.py              跨任务与跨端点发现去重
+│   ├── oob_listener.py       本地带外回调监听（可选对接外部 OAST）
+│   ├── outputs.py            产出规范化与证据指针校验
+│   ├── path_utils.py         URL / 路径归一化纯标准库工具
+│   ├── payloads.py           通用分层探测载荷集
+│   └── tactical_skills.py    基于协议语义的战术状态提示卡
+├── mvp/                      单作业执行引擎、工具注册与断言核心
+│   ├── agent.py              工具调用循环、上下文预算与审计落盘
+│   ├── tools.py              39 项工具注册表与 HTTP 会话管理
+│   ├── codeexec.py           AST 受限的隔离 Python 验证脚本沙箱
+│   ├── guard.py              作用域校验、协议门禁与危险调用拦截
+│   ├── http_common.py        禁重定向逐跳同源检查共享实现
+│   ├── rate_breaker.py       限流/WAF 自适应退避与熔断器
+│   ├── evidence_assert.py    分类型确定性证据断言
+│   ├── slot_asserts.py       通用断言槽位与对照评估
+│   ├── confidentiality.py    秘密字段与敏感数据泄漏判定
+│   ├── ownership.py          多主体对象归属索引与隔离判定
+│   ├── entities.py           响应体对象实体提取
+│   ├── js_analysis.py        前端 JS 静态分析与路由/存储键提取
+│   ├── pathscan.py           并发路径探测
+│   ├── sec_tools.py          可选外部安全工具封装
+│   ├── client_sec.py         客户端安全检查工具
+│   ├── server_sec.py         服务端配置与响应头安全检查
+│   ├── kbtools.py            知识库与技术编号只读查询
+│   ├── parsers.py            工具输出解析、运行档位与敏感值脱敏
+│   ├── compute.py            哈希、HMAC 与编码确定性计算工具
+│   ├── validate.py           证据链引用校验
+│   ├── verdict.py            结论状态枚举与一致性校验
+│   ├── checklist.py          审计日志结构化覆盖清单重建
+│   ├── taskcard.py           人工任务卡与裁决记录管理
+│   ├── governance.py         发现治理与脱敏辅助
+│   ├── audit.py              JSONL 审计日志写入器
+│   ├── report.py             单作业 Markdown 报告生成
+│   ├── ask.py                安全知识问答 CLI 与轻量 HTTP 后端
+│   ├── goals.py / tactics.py 目标拆解与端点漏洞启发提示
+│   ├── run_state.py          单作业状态持久化
+│   ├── engagement/           跨作业资产与发现数据库模块
+│   ├── experience/           经验召回与校验模块
+│   ├── findings/             发现账本与检查点模块
+│   └── prompts/ / system.md  分层提示词模板
+├── kb/                       知识库、CVE 与向量混合检索及建库脚本
+├── knowledge/                通用枚举词表与提示词分块
+├── serve/                    本地推理与 embedding 服务启动脚本
+└── ui/                       零外部依赖本地 Web 界面与轻量转发服务
+```
+
+---
+
+## 安全与授权边界
+
+- **严格作用域闭环**：所有发包（含认证登录、动态测绘与验证脚本）均经 `--scope` 与 `--scope-ports` 校验；重定向逐跳复核同源，严禁跨源携带凭据。
+- **破坏性操作默认关闭**：状态变更写探针与破坏性动作默认拦截，仅在隔离环境中显式传入 `--allow-state-probe` 后开放。
+- **人工越权兜底**：缺乏公开业务规则的对象/功能级越权默认进入 `authz_review_queue.json`，不自动作为高危漏洞定案。
+- **最小权限与全链路脱敏**：`l0_auth.json`、`l0_auth_seed.json`、`derived_artifacts.json`、`site_blackboard.json`、`l25_working_memory.json`、`hot_hints.json` 与 `fp_regression_samples.json` 强制 `0600` 权限落盘，并在日志、卡片与报告中自动脱敏凭据。
+- **可选外部增强默认关闭**：外部 OAST（`--oast-provider`）、代理池（`--proxy-pool`）、Burp MCP（`--import-burp`）与强模型假设分流（`--escalate-model`）均默认关闭，未显式配置时不产生任何外部连接。
+
+---
+
+## 常见问题排查
+
+1. **`./parallax doctor` 提示模型或 embedding 服务未启动**：运行 `./parallax serve`，随后查看 `serve/parallax-model.log` 或 `serve/parallax-embed.log`。
+2. **`./parallax doctor` 提示知识库或 CVE 库缺失**：确认离线库位于 `./kb/` 或 `../kb/`，或显式设置 `export PARALLAX_KB_DIR=/path/to/kb`。
+3. **动态 SPA 测绘未捕获到前端接口**：确认当前 Python 虚拟环境已安装 `playwright` 及 Chromium，并在扫描时显式传入 `--browser-recon`。
+4. **某层运行报错中断**：执行 `./parallax status` 定位失败阶段，按 `errors/<layer>.error.json` → `logs/*.jsonl` → `l2_attempts.json` 顺序排查，修复后用 `./parallax resume --add-time 10m --auto` 无损续跑。
+5. **时间预算提前结束并存在 `budget_deferred` 任务**：使用 `./parallax resume --add-time 15m --auto` 直接在已耗时间上追加预算续跑，已 `proven` 任务不会重复执行。
+
+---
+
+## 开源协议
+
+本项目基于 [Apache License 2.0](LICENSE) 开源。
