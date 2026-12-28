@@ -1038,8 +1038,13 @@ def _valid_cred_pair_component(val: str, *, role: str) -> bool:
         return False
     if vs.startswith(("/", "./", "../", "http://", "https://")):
         return False
+    import state as _state
     if role == "user":
+        if _state._is_ip_literal(vs) or vs.lower() == "localhost":
+            return False
         return 1 <= len(vs) <= 80 and not any(ch.isspace() for ch in vs) and "<" not in vs
+    if _state.is_derived_placeholder_value(vs):
+        return False
     return 4 <= len(vs) <= 240
 
 

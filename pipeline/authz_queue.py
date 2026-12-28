@@ -25,13 +25,58 @@ for _p in (_HERE, _MVP):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
+import time             # noqa: E402
 import auth             # noqa: E402
 import contracts        # noqa: E402
 import dedup            # noqa: E402
 import evidence_assert  # noqa: E402
 import slot_asserts     # noqa: E402
 import state            # noqa: E402
-import taskcard         # noqa: E402
+
+DECISION_SCHEMA = 2
+DEFAULT_SCOPE_HOSTS = ("127.0.0.1",)
+
+
+def scope_hash(scope_hosts):
+    """生成作用域稳定指纹；授权范围变更即失效。"""
+    hs = sorted({str(h).strip().lower() for h in (scope_hosts or []) if str(h).strip()})
+    if not hs:
+        hs = sorted(DEFAULT_SCOPE_HOSTS)
+    return "sh-" + hashlib.sha1("|".join(hs).encode()).hexdigest()[:12]
+
+
+def normalize_target(target):
+    """归一化目标 URL：去尾部斜杠，仅小写 scheme 与 host（保留路径大小写）。"""
+    t = str(target or "").strip()
+    if not t:
+        return ""
+    if "://" in t:
+        p = urllib.parse.urlparse(t)
+        t = "%s://%s%s" % (p.scheme.lower(), p.netloc.lower(), p.path or "")
+        if p.query:
+            t += "?" + p.query
+    while t.endswith("/"):
+        t = t[:-1]
+    return t
+
+
+def _record_human_decision_jsonl(card_id, decision, *, note="", card=None, decisions_file):
+    """将人工裁决原子追加至当前 rundir 决策审计文件。"""
+    os.makedirs(os.path.dirname(os.path.abspath(decisions_file)), exist_ok=True)
+    rec = {
+        "schema": DECISION_SCHEMA,
+        "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        "card_id": card_id,
+        "decision": decision,
+        "note": note,
+    }
+    if isinstance(card, dict):
+        for k in ("target", "scope_hash", "kind", "subject_key", "fingerprint"):
+            if card.get(k):
+                rec[k] = card[k]
+    with open(decisions_file, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    return rec
 
 SCHEMA_VERSION = 1
 
@@ -1268,7 +1313,7 @@ def apply_human_decision(rundir, card_id, verdict, *, note="", severity=None,
         "decided_at": state.now(),
     }
 
-    # 1. 通过 mvp/taskcard.py::record_decision 落盘
+    # 1. 在当前 rundir 落盘人工裁决 JSONL（不污染跨轮全局目录）
     tc_card = {
         "id": cid,
         "kind": "authz_handoff",
@@ -1276,16 +1321,19 @@ def apply_human_decision(rundir, card_id, verdict, *, note="", severity=None,
         "fingerprint": hashlib.sha1(
             json.dumps(target_card.get("observed_facts") or {}, sort_keys=True, ensure_ascii=False).encode("utf-8", "replace")
         ).hexdigest()[:12],
-        "target": taskcard.normalize_target(target_url),
-        "scope_hash": taskcard.scope_hash(scope_hosts),
+        "target": normalize_target(target_url),
+        "scope_hash": scope_hash(scope_hosts),
     }
     rundir_dec_file = os.path.join(rundir, "human_decisions.jsonl")
-    taskcard.record_decision(
+    _record_human_decision_jsonl(
         cid, dec_obj["label"], note=dec_obj["note"], card=tc_card,
         decisions_file=rundir_dec_file,
     )
     if sync_global_taskcard:
-        taskcard.record_decision(cid, dec_obj["label"], note=dec_obj["note"], card=tc_card)
+        _record_human_decision_jsonl(
+            cid, dec_obj["label"], note=dec_obj["note"], card=tc_card,
+            decisions_file=os.path.join(rundir, "taskcard_decisions.jsonl"),
+        )
 
     # 2. 原子更新 authz_review_queue.json
     new_q_state = (
@@ -1411,8 +1459,8 @@ def export_false_positive_samples(rundir, out_path=None):
     payload = {
         "schema_version": SCHEMA_VERSION,
         "exported_at": state.now(),
-        "target": taskcard.normalize_target(target_url),
-        "scope_hash": taskcard.scope_hash(scope_hosts),
+        "target": normalize_target(target_url),
+        "scope_hash": scope_hash(scope_hosts),
         "count": len(samples),
         "samples": samples,
     }

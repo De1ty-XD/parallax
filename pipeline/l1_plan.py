@@ -1457,7 +1457,7 @@ def _structural_floor(dossier, auth_cap, *, has_cred=False, rundir=None):
                     f"L0 静态 JS 分析检出硬编码凭据信号（{kinds_s}），优先核验凭据有效性")
             else:
                 add(item, "credential_in_asset", 2, "静态脚本资源可能包含硬编码凭据")
-        if method == "GET" and js_sig.get("storage_keys") and os.environ.get("FX_L1_TOKEN_STORAGE", "1").strip() != "0":
+        if method == "GET" and js_sig.get("storage_keys"):
             sk_s = "/".join(js_sig.get("storage_keys") or ())[:60]
             add(item, "token_storage", 1,
                 f"L0 静态 JS 分析检出前端本地存储敏感键（{sk_s}），核验前端会话令牌存储风险")
@@ -2620,7 +2620,7 @@ def run(rundir, *, top_n=None, call_model_fn=None):
             best[k] = t
 
     # 4.2 --profile ctf 下同端点同方法并列排出的 lfi 与 path_traversal 合并去重（底层共用同一文件读取处理器与判据）
-    if eff_profile == "ctf" and os.environ.get("FX_L1_DEDUP_FILE_READ_CTF", "1").strip() != "0":
+    if eff_profile == "ctf":
         lfi_keys = [k for k in list(best.keys()) if k[2] == "lfi"]
         for ep_dk, m_dk, _ in lfi_keys:
             pt_k = (ep_dk, m_dk, "path_traversal")
@@ -2749,12 +2749,9 @@ def run(rundir, *, top_n=None, call_model_fn=None):
                 t["order_phase"] = max(int(t.get("order_phase") or 2), 3)
 
     # 5. 单端点分轨配额保护与同模板多对象 ID 限流（site_passive/headers 不占单端点主动槽位；预算富余时回填同模板次优实例）
-    MAX_PER_EP = 3
     MAX_AUTHZ_PER_EP = 2
     MAX_TECH_PER_EP = 3
     MAX_TOTAL_PER_EP = 4
-    split_ep_quota = os.environ.get("FX_L1_SPLIT_EP_QUOTA", "1").strip() != "0"
-    tpl_cap_enabled = os.environ.get("FX_L1_TEMPLATE_CAP", "1").strip() != "0"
 
     by_ep_authz: dict[tuple[str, str], int] = {}
     by_ep_tech: dict[tuple[str, str], int] = {}
@@ -2767,8 +2764,6 @@ def run(rundir, *, top_n=None, call_model_fn=None):
         if t_obj.get("source") in ("headers", "site_passive"):
             return True
         tot = by_ep_total.get(ep_k, 0)
-        if not split_ep_quota:
-            return tot < MAX_PER_EP
         if tot >= MAX_TOTAL_PER_EP:
             return False
         is_authz_phase = int(t_obj.get("order_phase") or 2) == 1
@@ -2788,7 +2783,7 @@ def run(rundir, *, top_n=None, call_model_fn=None):
     sorted_best = sorted(best.values(), key=budget.task_sort_key)
     # 预留有界 Tier>=2 技术与客户端安全配额（最高 20% top_n），防止大站点 Tier-1 满额时 100% 饿死 XSS/CSRF/Upload
     tier2_pool_size = sum(1 for t in sorted_best if int(t.get("tier") or 2) >= 2)
-    tier2_reserve = min(tier2_pool_size, max(12, top_n // 5)) if (tpl_cap_enabled and tier2_pool_size > 0) else 0
+    tier2_reserve = min(tier2_pool_size, max(12, top_n // 5)) if tier2_pool_size > 0 else 0
     tier1_primary_cap = max(1, top_n - tier2_reserve)
     tier1_selected = 0
     deferred_tier1: list[dict] = []
@@ -2801,19 +2796,18 @@ def run(rundir, *, top_n=None, call_model_fn=None):
         if is_t1 and tier1_selected >= tier1_primary_cap:
             deferred_tier1.append(t)
             continue
-        if tpl_cap_enabled:
-            tpl_key = _endpoint_template_cap_key(t)
-            if tpl_key is not None:
-                eff_tpl_cap = (
-                    max(MAX_PER_TEMPLATE_ATTACK, 3)
-                    if (len(auth_tenants) >= 2 and t.get("method") in _WRITE_METHODS and t.get("attack") == "xss")
-                    else MAX_PER_TEMPLATE_ATTACK
-                )
-                t_cnt = by_tpl.get(tpl_key, 0)
-                if t_cnt >= eff_tpl_cap:
-                    deferred_by_tpl.append(t)
-                    continue
-                by_tpl[tpl_key] = t_cnt + 1
+        tpl_key = _endpoint_template_cap_key(t)
+        if tpl_key is not None:
+            eff_tpl_cap = (
+                max(MAX_PER_TEMPLATE_ATTACK, 3)
+                if (len(auth_tenants) >= 2 and t.get("method") in _WRITE_METHODS and t.get("attack") == "xss")
+                else MAX_PER_TEMPLATE_ATTACK
+            )
+            t_cnt = by_tpl.get(tpl_key, 0)
+            if t_cnt >= eff_tpl_cap:
+                deferred_by_tpl.append(t)
+                continue
+            by_tpl[tpl_key] = t_cnt + 1
         _consume_ep_quota(t, ep_key)
         if is_t1:
             tier1_selected += 1

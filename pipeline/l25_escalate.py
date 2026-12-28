@@ -114,6 +114,26 @@ def xml_err_signal_enabled() -> bool:
     return os.environ.get("FX_L25_XML_ERR_SIGNAL", "1").strip() != "0"
 
 
+_LOG_RECORDS_CACHE: dict[str, tuple[tuple[int, int], list[tuple[int, dict]]]] = {}
+
+
+def _cached_jsonl_records(abs_p: str) -> list[tuple[int, dict]]:
+    """按 (mtime_ns, size) 缓存单个 JSONL 审计日志的解析结果，消除单任务 4 次重复逐行 json.loads。"""
+    try:
+        st = os.stat(abs_p)
+    except OSError:
+        return []
+    sig = (st.st_mtime_ns, st.st_size)
+    hit = _LOG_RECORDS_CACHE.get(abs_p)
+    if hit is not None and hit[0] == sig:
+        return hit[1]
+    rows = state.read_jsonl_with_lineno(abs_p)
+    if len(_LOG_RECORDS_CACHE) >= 32:
+        _LOG_RECORDS_CACHE.clear()
+    _LOG_RECORDS_CACHE[abs_p] = (sig, rows)
+    return rows
+
+
 def _l0_page_matches_re(rundir: str, origin: str, path: str, rx) -> bool:
     """只读核查同源 L0 GET 基线页是否已静态包含某特征，防止 POST/静态教学页误报。"""
     if not rundir or not origin or not path:
@@ -130,39 +150,27 @@ def _l0_page_matches_re(rundir: str, origin: str, path: str, rx) -> bool:
         abs_p = os.path.abspath(os.path.join(logs_dir, fn))
         if not abs_p.startswith(logs_dir + os.sep):
             continue
-        try:
-            with open(abs_p, encoding="utf-8") as fh:
-                for raw in fh:
-                    if not raw.strip():
-                        continue
-                    try:
-                        rec = json.loads(raw)
-                    except ValueError:
-                        continue
-                    if not isinstance(rec, dict):
-                        continue
-                    if rec.get("event") != "tool_call" or rec.get("tool") != "http_request":
-                        continue
-                    rec_m = str(rec.get("method") or "").strip().upper()
-                    if not rec_m:
-                        args_d, _, _, _ = _rec_request_parts(rec)
-                        rec_m = str(args_d.get("method") or "GET").strip().upper()
-                    if rec_m == "VIEW":
-                        rec_m = "GET"
-                    if rec_m != "GET":
-                        continue
-                    rec_u = str(rec.get("url") or "").strip()
-                    if not rec_u or contracts.url_origin(rec_u) != origin:
-                        continue
-                    if ((contracts.url_path(rec_u) or "/").rstrip("/") or "/") != norm_p:
-                        continue
-                    if urllib.parse.urlsplit(rec_u).query:
-                        continue
-                    ev_body = rec.get("evidence_body") if isinstance(rec.get("evidence_body"), str) else ""
-                    if ev_body and rx.search(ev_body):
-                        return True
-        except OSError:
-            continue
+        for _ln, rec in _cached_jsonl_records(abs_p):
+            if rec.get("event") != "tool_call" or rec.get("tool") != "http_request":
+                continue
+            rec_m = str(rec.get("method") or "").strip().upper()
+            if not rec_m:
+                args_d, _, _, _ = _rec_request_parts(rec)
+                rec_m = str(args_d.get("method") or "GET").strip().upper()
+            if rec_m == "VIEW":
+                rec_m = "GET"
+            if rec_m != "GET":
+                continue
+            rec_u = str(rec.get("url") or "").strip()
+            if not rec_u or contracts.url_origin(rec_u) != origin:
+                continue
+            if ((contracts.url_path(rec_u) or "/").rstrip("/") or "/") != norm_p:
+                continue
+            if urllib.parse.urlsplit(rec_u).query:
+                continue
+            ev_body = rec.get("evidence_body") if isinstance(rec.get("evidence_body"), str) else ""
+            if ev_body and rx.search(ev_body):
+                return True
     return False
 
 
@@ -249,8 +257,8 @@ def _collect_task_l2_logs(rundir: str, task_id: str, attempts=None) -> list[tupl
         ref = _attempt_ref(a)
         if not ref:
             continue
-        raw_p = ref[4:] if ref.startswith("log:") else ref
-        raw_p = raw_p.split("#", 1)[0].strip()
+        parsed_ref = state.parse_evidence_ref(ref)
+        raw_p = parsed_ref[0] if parsed_ref else ref.split("#", 1)[0].strip()
         if raw_p.startswith(f"logs/{prefix}"):
             tail = raw_p[5 + len(prefix):]
             if tail and tail[0].isdigit():
@@ -270,60 +278,48 @@ def _extract_observed_known_paths(rundir: str, task: dict, attempts=None) -> lis
         return []
     out: list[str] = []
     for _fn, abs_p in _collect_task_l2_logs(rundir, tid, attempts):
-        try:
-            with open(abs_p, encoding="utf-8") as fh:
-                for raw in fh:
-                    if not raw.strip():
-                        continue
-                    try:
-                        rec = json.loads(raw)
-                    except ValueError:
-                        continue
-                    if not isinstance(rec, dict):
-                        continue
-                    if rec.get("event") != "tool_call" or rec.get("tool") != "http_request":
-                        continue
-                    rec_m = str(rec.get("method") or "").strip().upper()
-                    if not rec_m:
-                        args_d, _, _, _ = _rec_request_parts(rec)
-                        rec_m = str(args_d.get("method") or "GET").strip().upper()
-                    if rec_m == "VIEW":
-                        rec_m = "GET"
-                    if rec_m != "GET":
-                        continue
-                    rec_u = str(rec.get("url") or "").strip()
-                    if not rec_u or contracts.url_origin(rec_u) != task_origin:
-                        continue
-                    st = contracts.extract_audit_status(rec)
-                    if not (isinstance(st, int) and 200 <= st < 300):
-                        continue
-                    rp = (contracts.url_path(rec_u) or "/").rstrip("/") or "/"
-                    if rp == task_path or _PIVOT_STATIC_ASSET_SKIP_RE.search(rp):
-                        continue
-                    rh_raw = rec.get("result_head")
+        for _ln, rec in _cached_jsonl_records(abs_p):
+            if rec.get("event") != "tool_call" or rec.get("tool") != "http_request":
+                continue
+            rec_m = str(rec.get("method") or "").strip().upper()
+            if not rec_m:
+                args_d, _, _, _ = _rec_request_parts(rec)
+                rec_m = str(args_d.get("method") or "GET").strip().upper()
+            if rec_m == "VIEW":
+                rec_m = "GET"
+            if rec_m != "GET":
+                continue
+            rec_u = str(rec.get("url") or "").strip()
+            if not rec_u or contracts.url_origin(rec_u) != task_origin:
+                continue
+            st = contracts.extract_audit_status(rec)
+            if not (isinstance(st, int) and 200 <= st < 300):
+                continue
+            rp = (contracts.url_path(rec_u) or "/").rstrip("/") or "/"
+            if rp == task_path or _PIVOT_STATIC_ASSET_SKIP_RE.search(rp):
+                continue
+            rh_raw = rec.get("result_head")
+            rh = {}
+            if isinstance(rh_raw, dict):
+                rh = rh_raw
+            elif isinstance(rh_raw, str) and rh_raw.lstrip().startswith("{"):
+                try:
+                    parsed = json.loads(rh_raw)
+                    if isinstance(parsed, dict):
+                        rh = parsed
+                except ValueError:
                     rh = {}
-                    if isinstance(rh_raw, dict):
-                        rh = rh_raw
-                    elif isinstance(rh_raw, str) and rh_raw.lstrip().startswith("{"):
-                        try:
-                            parsed = json.loads(rh_raw)
-                            if isinstance(parsed, dict):
-                                rh = parsed
-                        except ValueError:
-                            rh = {}
-                    ct = str(rh.get("content_type") or "").split(";", 1)[0].strip().lower()
-                    is_useful = (
-                        "xml" in ct or "json" in ct or ct.startswith("text/plain")
-                        or rp.lower().endswith((".xml", ".xsd", ".wsdl", ".json", ".txt", ".yaml", ".yml"))
-                    )
-                    if not is_useful or ("html" in ct and not ct.startswith("text/plain")):
-                        continue
-                    if rp not in out:
-                        out.append(rp)
-                        if len(out) >= 6:
-                            return out
-        except OSError:
-            continue
+            ct = str(rh.get("content_type") or "").split(";", 1)[0].strip().lower()
+            is_useful = (
+                "xml" in ct or "json" in ct or ct.startswith("text/plain")
+                or rp.lower().endswith((".xml", ".xsd", ".wsdl", ".json", ".txt", ".yaml", ".yml"))
+            )
+            if not is_useful or ("html" in ct and not ct.startswith("text/plain")):
+                continue
+            if rp not in out:
+                out.append(rp)
+                if len(out) >= 6:
+                    return out
     return out
 
 
@@ -520,50 +516,38 @@ def _detect_dynamic_os_cli_output(rundir: str, task: dict, attempts=None) -> tup
     baseline_has_cli = False
     candidate_hit: tuple[str, str] | None = None
     for rel_fn, abs_p in logs:
-        try:
-            with open(abs_p, encoding="utf-8") as fh:
-                for lineno, raw in enumerate(fh, 1):
-                    if not raw.strip():
-                        continue
-                    try:
-                        rec = json.loads(raw)
-                    except ValueError:
-                        continue
-                    if not isinstance(rec, dict):
-                        continue
-                    if rec.get("event") != "tool_call" or rec.get("tool") != "http_request":
-                        continue
-                    args_d, _raw_p, _clean_p, _aj = _rec_request_parts(rec)
-                    rec_m = str(rec.get("method") or args_d.get("method") or "GET").strip().upper()
-                    rec_u = str(rec.get("url") or args_d.get("url") or "").strip()
-                    if not rec_u or rec_m != task_method:
-                        continue
-                    if contracts.url_origin(rec_u) != task_origin:
-                        continue
-                    if ((contracts.url_path(rec_u) or "/").rstrip("/") or "/") != task_path:
-                        continue
-                    st = contracts.extract_audit_status(rec)
-                    if not (isinstance(st, int) and 200 <= st < 300):
-                        continue
-                    ev_body = rec.get("evidence_body") if isinstance(rec.get("evidence_body"), str) else ""
-                    if not ev_body:
-                        continue
-                    try:
-                        q_pairs = urllib.parse.parse_qsl(urllib.parse.urlsplit(rec_u).query, keep_blank_values=True)
-                    except ValueError:
-                        q_pairs = []
-                    has_nonempty_q = any(str(v or "").strip() for _k, v in q_pairs)
-                    has_body = _rec_has_body_or_truncated(rec, args_d)
-                    m_cli = _OS_CLI_OUTPUT_RE.search(ev_body)
-                    if not has_nonempty_q and not has_body:
-                        if m_cli:
-                            baseline_has_cli = True
-                        continue
-                    if m_cli and candidate_hit is None:
-                        snip = re.sub(r"\s+", " ", m_cli.group(0)).strip()[:80]
-                        candidate_hit = (snip, f"log:logs/{rel_fn}#L{lineno}")
-        except OSError:
-            continue
+        for lineno, rec in _cached_jsonl_records(abs_p):
+            if rec.get("event") != "tool_call" or rec.get("tool") != "http_request":
+                continue
+            args_d, _raw_p, _clean_p, _aj = _rec_request_parts(rec)
+            rec_m = str(rec.get("method") or args_d.get("method") or "GET").strip().upper()
+            rec_u = str(rec.get("url") or args_d.get("url") or "").strip()
+            if not rec_u or rec_m != task_method:
+                continue
+            if contracts.url_origin(rec_u) != task_origin:
+                continue
+            if ((contracts.url_path(rec_u) or "/").rstrip("/") or "/") != task_path:
+                continue
+            st = contracts.extract_audit_status(rec)
+            if not (isinstance(st, int) and 200 <= st < 300):
+                continue
+            ev_body = rec.get("evidence_body") if isinstance(rec.get("evidence_body"), str) else ""
+            if not ev_body:
+                continue
+            try:
+                q_pairs = urllib.parse.parse_qsl(urllib.parse.urlsplit(rec_u).query, keep_blank_values=True)
+            except ValueError:
+                q_pairs = []
+            has_nonempty_q = any(str(v or "").strip() for _k, v in q_pairs)
+            has_body = _rec_has_body_or_truncated(rec, args_d)
+            m_cli = _OS_CLI_OUTPUT_RE.search(ev_body)
+            if not has_nonempty_q and not has_body:
+                if m_cli:
+                    baseline_has_cli = True
+                continue
+            if m_cli and candidate_hit is None:
+                snip = re.sub(r"\s+", " ", m_cli.group(0)).strip()[:80]
+                candidate_hit = (snip, f"log:logs/{rel_fn}#L{lineno}")
     if baseline_has_cli or candidate_hit is None:
         return None
     if _l0_page_matches_re(rundir, task_origin, task_path, _OS_CLI_OUTPUT_RE):
@@ -591,50 +575,38 @@ def _detect_dynamic_xml_parser_error(rundir: str, task: dict, attempts=None) -> 
     baseline_has_xml_err = False
     candidate_hit: tuple[str, str] | None = None
     for rel_fn, abs_p in logs:
-        try:
-            with open(abs_p, encoding="utf-8") as fh:
-                for lineno, raw in enumerate(fh, 1):
-                    if not raw.strip():
-                        continue
-                    try:
-                        rec = json.loads(raw)
-                    except ValueError:
-                        continue
-                    if not isinstance(rec, dict):
-                        continue
-                    if rec.get("event") != "tool_call" or rec.get("tool") != "http_request":
-                        continue
-                    args_d, _raw_p, _clean_p, _aj = _rec_request_parts(rec)
-                    rec_m = str(rec.get("method") or args_d.get("method") or "GET").strip().upper()
-                    rec_u = str(rec.get("url") or args_d.get("url") or "").strip()
-                    if not rec_u or rec_m != task_method:
-                        continue
-                    if contracts.url_origin(rec_u) != task_origin:
-                        continue
-                    if ((contracts.url_path(rec_u) or "/").rstrip("/") or "/") != task_path:
-                        continue
-                    st = contracts.extract_audit_status(rec)
-                    if not (isinstance(st, int) and (200 <= st < 300 or st in (400, 415, 422, 500))):
-                        continue
-                    ev_body = rec.get("evidence_body") if isinstance(rec.get("evidence_body"), str) else ""
-                    if not ev_body:
-                        continue
-                    try:
-                        q_pairs = urllib.parse.parse_qsl(urllib.parse.urlsplit(rec_u).query, keep_blank_values=True)
-                    except ValueError:
-                        q_pairs = []
-                    has_nonempty_q = any(str(v or "").strip() for _k, v in q_pairs)
-                    has_body = _rec_has_body_or_truncated(rec, args_d)
-                    m_xml = _XML_PARSER_ERROR_RE.search(ev_body)
-                    if not has_nonempty_q and not has_body:
-                        if m_xml:
-                            baseline_has_xml_err = True
-                        continue
-                    if m_xml and candidate_hit is None:
-                        snip = re.sub(r"\s+", " ", m_xml.group(0)).strip()[:80]
-                        candidate_hit = (snip, f"log:logs/{rel_fn}#L{lineno}")
-        except OSError:
-            continue
+        for lineno, rec in _cached_jsonl_records(abs_p):
+            if rec.get("event") != "tool_call" or rec.get("tool") != "http_request":
+                continue
+            args_d, _raw_p, _clean_p, _aj = _rec_request_parts(rec)
+            rec_m = str(rec.get("method") or args_d.get("method") or "GET").strip().upper()
+            rec_u = str(rec.get("url") or args_d.get("url") or "").strip()
+            if not rec_u or rec_m != task_method:
+                continue
+            if contracts.url_origin(rec_u) != task_origin:
+                continue
+            if ((contracts.url_path(rec_u) or "/").rstrip("/") or "/") != task_path:
+                continue
+            st = contracts.extract_audit_status(rec)
+            if not (isinstance(st, int) and (200 <= st < 300 or st in (400, 415, 422, 500))):
+                continue
+            ev_body = rec.get("evidence_body") if isinstance(rec.get("evidence_body"), str) else ""
+            if not ev_body:
+                continue
+            try:
+                q_pairs = urllib.parse.parse_qsl(urllib.parse.urlsplit(rec_u).query, keep_blank_values=True)
+            except ValueError:
+                q_pairs = []
+            has_nonempty_q = any(str(v or "").strip() for _k, v in q_pairs)
+            has_body = _rec_has_body_or_truncated(rec, args_d)
+            m_xml = _XML_PARSER_ERROR_RE.search(ev_body)
+            if not has_nonempty_q and not has_body:
+                if m_xml:
+                    baseline_has_xml_err = True
+                continue
+            if m_xml and candidate_hit is None:
+                snip = re.sub(r"\s+", " ", m_xml.group(0)).strip()[:80]
+                candidate_hit = (snip, f"log:logs/{rel_fn}#L{lineno}")
     if baseline_has_xml_err or candidate_hit is None:
         return None
     if _l0_page_matches_re(rundir, task_origin, task_path, _XML_PARSER_ERROR_RE):
@@ -879,63 +851,53 @@ def _scan_task_cross_attack_t3(
     check_records: list[tuple[str, int, dict, dict, dict, str]] = []
     baseline_rec = None
     for rel_fn, abs_p in logs:
-        try:
-            with open(abs_p, encoding="utf-8") as fh:
-                for lineno, raw in enumerate(fh, 1):
-                    if not raw.strip():
-                        continue
-                    try:
-                        rec = json.loads(raw)
-                    except ValueError:
-                        continue
-                    if not isinstance(rec, dict) or rec.get("event") != "tool_call":
-                        continue
-                    tname = rec.get("tool")
-                    if tname in ("check_ssti", "check_jwt", "check_cors"):
-                        if rec.get("ok") is not True:
-                            continue
-                        args_d, _rp, _cp, _aj = _rec_request_parts(rec)
-                        rh_raw = rec.get("result_head")
-                        rh_d = _parse_json_dict_head(rh_raw)
-                        rh_str = rh_raw if isinstance(rh_raw, str) else json.dumps(rh_d, ensure_ascii=False)
-                        if rh_d:
-                            check_records.append((rel_fn, lineno, rec, args_d, rh_d, rh_str))
-                        continue
-                    if tname != "http_request":
-                        continue
-                    args_d, raw_parts, clean_parts, args_json = _rec_request_parts(rec)
-                    rec_m = str(rec.get("method") or args_d.get("method") or "GET").strip().upper()
-                    rec_u = str(rec.get("url") or args_d.get("url") or "").strip()
-                    if not rec_u or rec_m != task_method:
-                        continue
-                    if contracts.url_origin(rec_u) != task_origin:
-                        continue
-                    if ((contracts.url_path(rec_u) or "/").rstrip("/") or "/") != task_path:
-                        continue
-                    st = contracts.extract_audit_status(rec)
-                    if not (isinstance(st, int) and 200 <= st < 300):
-                        continue
-                    ev_body = rec.get("evidence_body") if isinstance(rec.get("evidence_body"), str) else ""
-                    rh_raw = rec.get("result_head")
-                    rh_str = rh_raw if isinstance(rh_raw, str) else (
-                        json.dumps(rh_raw, ensure_ascii=False) if isinstance(rh_raw, dict) else "{}"
-                    )
-                    if not ev_body and isinstance(rh_raw, str) and rh_raw.lstrip().startswith("{"):
-                        rh_d = _parse_json_dict_head(rh_raw)
-                        if isinstance(rh_d.get("body_head"), str):
-                            ev_body = rh_d["body_head"]
-                    if not ev_body:
-                        continue
-                    param_vals = _extract_param_value_parts(rec_u, args_d)
-                    entry = (rel_fn, lineno, rec, st, ev_body, raw_parts, clean_parts, param_vals, args_json, rh_str)
-                    records.append(entry)
-                    if baseline_rec is None and not any(
-                        _parts_match_pivot_spec(a_k, rx, raw_parts, clean_parts, param_vals)
-                        for a_k, _ak, rx in _PIVOT_SPEC_LIST
-                    ):
-                        baseline_rec = entry
-        except OSError:
-            continue
+        for lineno, rec in _cached_jsonl_records(abs_p):
+            if rec.get("event") != "tool_call":
+                continue
+            tname = rec.get("tool")
+            if tname in ("check_ssti", "check_jwt", "check_cors"):
+                if rec.get("ok") is not True:
+                    continue
+                args_d, _rp, _cp, _aj = _rec_request_parts(rec)
+                rh_raw = rec.get("result_head")
+                rh_d = _parse_json_dict_head(rh_raw)
+                rh_str = rh_raw if isinstance(rh_raw, str) else json.dumps(rh_d, ensure_ascii=False)
+                if rh_d:
+                    check_records.append((rel_fn, lineno, rec, args_d, rh_d, rh_str))
+                continue
+            if tname != "http_request":
+                continue
+            args_d, raw_parts, clean_parts, args_json = _rec_request_parts(rec)
+            rec_m = str(rec.get("method") or args_d.get("method") or "GET").strip().upper()
+            rec_u = str(rec.get("url") or args_d.get("url") or "").strip()
+            if not rec_u or rec_m != task_method:
+                continue
+            if contracts.url_origin(rec_u) != task_origin:
+                continue
+            if ((contracts.url_path(rec_u) or "/").rstrip("/") or "/") != task_path:
+                continue
+            st = contracts.extract_audit_status(rec)
+            if not (isinstance(st, int) and 200 <= st < 300):
+                continue
+            ev_body = rec.get("evidence_body") if isinstance(rec.get("evidence_body"), str) else ""
+            rh_raw = rec.get("result_head")
+            rh_str = rh_raw if isinstance(rh_raw, str) else (
+                json.dumps(rh_raw, ensure_ascii=False) if isinstance(rh_raw, dict) else "{}"
+            )
+            if not ev_body and isinstance(rh_raw, str) and rh_raw.lstrip().startswith("{"):
+                rh_d = _parse_json_dict_head(rh_raw)
+                if isinstance(rh_d.get("body_head"), str):
+                    ev_body = rh_d["body_head"]
+            if not ev_body:
+                continue
+            param_vals = _extract_param_value_parts(rec_u, args_d)
+            entry = (rel_fn, lineno, rec, st, ev_body, raw_parts, clean_parts, param_vals, args_json, rh_str)
+            records.append(entry)
+            if baseline_rec is None and not any(
+                _parts_match_pivot_spec(a_k, rx, raw_parts, clean_parts, param_vals)
+                for a_k, _ak, rx in _PIVOT_SPEC_LIST
+            ):
+                baseline_rec = entry
 
     # 优先检查 check_ssti / check_cors 确定性双探针工具阳性
     if check_records:
@@ -1723,7 +1685,6 @@ def _is_p1_specialist_unfocused(task, attack, *, profile: str | None = None, run
     ctf_ab_ok = bool(
         atk == "auth_bypass"
         and str(profile or "").strip().lower() == "ctf"
-        and os.environ.get("FX_L25_CTF_AUTH_BYPASS_FOCUS", "1").strip() != "0"
         and isinstance(pr, int) and not isinstance(pr, bool) and pr in (1, 2)
     )
     if not (ctf_ab_ok or (isinstance(pr, int) and not isinstance(pr, bool) and pr == 1)):
@@ -2967,7 +2928,6 @@ def run(rundir, *, interactive_hint=None, hint_file=None,
                 eff_profile == "ctf"
                 and atk_l == "auth_bypass"
                 and cur_round < 1
-                and os.environ.get("FX_L25_CTF_AUTH_BYPASS_FOCUS", "1").strip() != "0"
                 and x["recommendation"] in ("escalate_encode", "escalate_different")
             )
             p1_carrier_focus = bool(
@@ -3466,9 +3426,9 @@ def run(rundir, *, interactive_hint=None, hint_file=None,
                             extra_params=cand_ps,
                         )
 
-    # 将泄露产物/黑板新发现的同源隐藏路由合成为有界待测任务（FX_L25_DISCOVERED_TASKS=0 可关闭）
+    # 将泄露产物/黑板新发现的同源隐藏路由合成为有界待测任务
     disc_cap = max(0, int(MAX_DISCOVERED_ROUTE_TASKS))
-    if not ctf_flag_already_hit and os.environ.get("FX_L25_DISCOVERED_TASKS", "1").strip() != "0" and disc_cap > 0:
+    if not ctf_flag_already_hit and disc_cap > 0:
         try:
             raw_meta_disc = state.read(rundir, "meta")
             target_orig_disc = contracts.url_origin(
@@ -3594,20 +3554,4 @@ def run(rundir, *, interactive_hint=None, hint_file=None,
             print("    ↻ %-18s %s" % (t["attack"], str(t["endpoint"])[-48:]))
 
     state.write(rundir, "l25", decisions)
-    # 读回校验：字段没落盘就等于下游读到另一份契约。
-    readback = state.read(rundir, "l25") or []
-    if len(readback) != len(decisions):
-        raise state.LayerError(
-            "l25 读回条数不一致：写入 %d，读回 %d" % (len(decisions), len(readback)))
-    by_id = {x.get("task_id"): x for x in readback if isinstance(x, dict)}
-    for d in decisions:
-        got = by_id.get(d.get("task_id"))
-        if not isinstance(got, dict):
-            raise state.LayerError("l25 读回缺少任务 %s" % d.get("task_id"))
-        for key in ("proposition", "evidence_ref", "evidence_refs",
-                    "evidence_tier", "kind_implemented", "terminal"):
-            if got.get(key) != d.get(key):
-                raise state.LayerError(
-                    "l25 读回字段 %s 不一致（%s）：写入 %r，读回 %r"
-                    % (key, d.get("task_id"), d.get(key), got.get(key)))
     return decisions

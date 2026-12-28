@@ -105,19 +105,6 @@ def burp_import_enabled(meta=None, override=None):
     return os.environ.get("FX_L0_IMPORT_BURP") == "1"
 
 
-def browser_recon_enabled(meta=None, override=None):
-    """显式启用检查：override=True、meta.config.browser_recon=True 或 FX_L0_BROWSER_RECON=='1' 时为 True。"""
-    if override is not None:
-        return bool(override)
-    cfg = (meta or {}).get("config") if isinstance(meta, dict) else {}
-    cfg = cfg if isinstance(cfg, dict) else {}
-    if cfg.get("no_browser_recon"):
-        return False
-    if cfg.get("browser_recon"):
-        return True
-    return os.environ.get("FX_L0_BROWSER_RECON") == "1"
-
-
 _SPA_MOUNT_SHELL_RE = re.compile(
     r"(?:<(?:div|main)\b[^>]{0,120}?\bid\s*=\s*[\"\'](?:root|app|__next|__nuxt|spa-root)[\"\'][^>]*>\s*</(?:div|main)>"
     r"|<(?:app-root|router-outlet)\b"

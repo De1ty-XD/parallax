@@ -25,7 +25,6 @@ from l4_review import (  # noqa: E402
     _attempts_by_task,
     _resolve_finding_evidence,
     classify_polarity,
-    polarity_enabled,
     provenance_gate_mode,
 )
 
@@ -493,7 +492,7 @@ def _partition_decisions(rundir, *, attempts_by_task=None, include_info=None):
             continue
         if _is_isolated_item(d, findings):
             continue
-        if polarity_enabled() and not (
+        if not (
             d.get("polarity", "present") == "present"
             and d.get("status") not in ("rejected_negative", "polarity_unclear")
             and _report_polarity(d, findings) == "present"
@@ -630,6 +629,7 @@ def _partition_decisions(rundir, *, attempts_by_task=None, include_info=None):
     kept, l5_folded = _dedupe_with_audit(raw_accepted, findings)
     return kept, findings, {
         "gate_mode": gate_mode,
+        "l4_decisions": decisions,
         "provenance_warnings": provenance_warnings,
         "provenance_downgraded": provenance_downgraded,
         "downgraded_decisions": downgraded_decisions,
@@ -642,12 +642,20 @@ def _partition_decisions(rundir, *, attempts_by_task=None, include_info=None):
     }
 
 
-def _negative_section(rundir):
-    decisions = state.read(rundir, "l4") or []
-    findings = {f.get("task_id"): f for f in (state.read(rundir, "l2_findings") or [])}
+def _negative_section(rundir, *, decisions=None, findings=None):
+    if decisions is None:
+        decisions = state.read(rundir, "l4") or []
+    if findings is None:
+        findings = {
+            f.get("task_id"): f
+            for f in (state.read(rundir, "l2_findings") or [])
+            if isinstance(f, dict)
+        }
     negatives = sum(
-        d.get("polarity") == "absent" or d.get("status") == "rejected_negative"
-        or (d.get("decision") == "accept" and _report_polarity(d, findings) == "absent")
+        isinstance(d, dict) and (
+            d.get("polarity") == "absent" or d.get("status") == "rejected_negative"
+            or (d.get("decision") == "accept" and _report_polarity(d, findings) == "absent")
+        )
         for d in decisions)
     return f"## 【负向结果】\n\n已记录负向结果：{negatives} 条（审定记录见 l4_decisions.json）。\n"
 
@@ -1000,23 +1008,27 @@ def _human_confirmed_section(human_confirmed, authz_cards, findings):
     return "\n".join(lines)
 
 
-def _pending_section(rundir, *, downgraded_decisions=None, authz_cards=None):
-    findings_list = state.read(rundir, "l2_findings") or []
-    fmap = {}
-    for f in findings_list:
-        if not isinstance(f, dict):
-            continue
-        if f.get("finding_id"):
-            fmap[f["finding_id"]] = f
-        if f.get("task_id") is not None:
-            fmap[f.get("task_id")] = f
+def _pending_section(rundir, *, downgraded_decisions=None, authz_cards=None, findings=None, l4_decisions=None):
+    if isinstance(findings, dict):
+        fmap = findings
+    else:
+        findings_list = state.read(rundir, "l2_findings") or []
+        fmap = {}
+        for f in findings_list:
+            if not isinstance(f, dict):
+                continue
+            if f.get("finding_id"):
+                fmap[f["finding_id"]] = f
+            if f.get("task_id") is not None:
+                fmap[f.get("task_id")] = f
     pending_cards = [
         c for c in (authz_cards or [])
         if isinstance(c, dict) and c.get("queue_state") not in ("human_confirmed", "legitimate")
     ]
     pending_card_ids = {c.get("card_id") for c in pending_cards if c.get("card_id")}
 
-    l4_decs = [d for d in (state.read(rundir, "l4") or [])
+    raw_l4 = l4_decisions if isinstance(l4_decisions, list) else (state.read(rundir, "l4") or [])
+    l4_decs = [d for d in raw_l4
                if isinstance(d, dict) and d.get("decision") not in ("human_confirmed", "legitimate") and (
                    d.get("decision") == "needs_confirm"
                    or d.get("status") == "needs_confirm"
@@ -1203,8 +1215,8 @@ def _run_report_inner(rundir, *, meta, profile, include_info=None):
     )
     human_sec = _human_confirmed_section(human_confirmed, authz_cards, _findings)
 
-    # 统计未裁决条目数（去重，含 L5 strict 降级项与隔离项）
-    l4_raw = state.read(rundir, "l4") or []
+    # 统计未裁决条目数（去重，含 L5 strict 降级项与隔离项，复用 _partition_decisions 已加载的 l4_decisions）
+    l4_raw = pmeta.get("l4_decisions") if isinstance(pmeta.get("l4_decisions"), list) else (state.read(rundir, "l4") or [])
     pending_l4_keys = {
         (d.get("card_id") or d.get("finding_id") or f"task:{d.get('task_id')}")
         for d in l4_raw
@@ -1260,10 +1272,11 @@ def _run_report_inner(rundir, *, meta, profile, include_info=None):
             rundir,
             downgraded_decisions=pmeta["downgraded_decisions"],
             authz_cards=authz_cards,
+            findings=_findings,
+            l4_decisions=l4_raw,
         ),
     ])
-    if polarity_enabled():
-        parts.extend(["", _negative_section(rundir)])
+    parts.extend(["", _negative_section(rundir, decisions=l4_raw, findings=_findings)])
     if coverage:
         parts.extend(["", "## 【覆盖限制】", ""])
         for name, group in coverage.items():

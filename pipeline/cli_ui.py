@@ -63,12 +63,6 @@ def _fmt_duration(seconds) -> str:
     return f"{hrs}h{mins:02d}m"
 
 
-def _status_dot(label: str, online: bool) -> str:
-    if use_color():
-        return f"[bold green]●[/bold green] {label}" if online else f"[dim red]○[/dim red] {label}"
-    return f"{label}:ok" if online else f"{label}:off"
-
-
 def _status_dot_plain(label: str, online: bool) -> str:
     dot = _ansi("1;32", "●") if online else _ansi("2;31", "○")
     if not use_color():
@@ -82,15 +76,11 @@ def render_banner(version: str, stats: dict | None = None, *, dev_mode: bool = F
     chips = []
     if "tools" in st:
         chips.append(f"{st['tools']} tools")
-    if "cve" in st:
-        chips.append(f"{st['cve']:,} CVE / {st.get('exploit', 0):,} exploits / {st.get('kev', 0):,} KEV")
     if dev_mode and "checks" in st:
         chips.append(f"{st['checks']} verify")
     svc_items = []
     if "model_up" in st:
         svc_items.append(("model:11434", bool(st["model_up"])))
-    if "embed_up" in st:
-        svc_items.append(("embed:11435", bool(st["embed_up"])))
 
     console = _make_console()
     if console is not None and use_color():
@@ -136,13 +126,9 @@ def render_help(*, dev_mode: bool = False) -> None:
             ("parallax auth [RUNDIR] [参数]", "热注入同源账号/Cookie/Bearer"),
             ("parallax hint [RUNDIR] [参数]", "注入测试方向或同源 HTTP 抓包"),
         ]),
-        ("服务与工具", [
-            ("parallax serve [start|stop|status] [--all]", "启停模型、embedding 及 UI/后端"),
-            ("parallax doctor", "环境、知识库与工具自检"),
-            ("parallax ui [--port 8096]", "启动本地 Web 界面"),
-            ("parallax ask \"问题\"", "安全知识与 CVE 问答"),
-            ("parallax report <日志> [--out FILE]", "从单作业日志生成报告"),
-            ("parallax update [--full|--check]", "更新离线 CVE/exploit-db/KEV"),
+        ("服务与诊断", [
+            ("parallax serve [start|stop|status]", "启停本地模型推理服务"),
+            ("parallax doctor", "环境、提示词与活跃工具自检"),
         ]),
     ]
     if dev_mode:

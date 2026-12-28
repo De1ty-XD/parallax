@@ -305,10 +305,6 @@ class TimeBudgetPolicy:
         self.dispatched_count += 1
         return True, None
 
-    def allow_dispatch(self, task):
-        """兼容接口：核对并记录派发。"""
-        return self.commit_dispatch(task)
-
     def should_brake_in_flight(self):
         """在途作业是否在下一轮前软刹收尾（>= 95% 预算）。"""
         if not self.enabled or self.brake_sec is None:

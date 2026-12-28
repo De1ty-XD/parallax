@@ -44,34 +44,6 @@ def parse_httpx(stdout: str):
     return {"alive_count": len(rows), "assets": shown, "dropped": dropped}
 
 
-def parse_nuclei(stdout: str, min_severity=("critical", "high", "medium")):
-    """将 nuclei -jsonl 输出解析为中高危发现摘要。"""
-    rank = {"info": 0, "low": 1, "medium": 2, "high": 3, "critical": 4}
-    keep = {rank.get(s, 0) for s in min_severity}
-    rows = []
-    for line in stdout.splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            d = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        sev = (d.get("info", {}).get("severity") or "info").lower()
-        if rank.get(sev, 0) not in keep:
-            continue
-        rows.append({
-            # 兼容连字符 template-id 与下划线 template_id
-            "template": d.get("template-id") or d.get("template_id"),
-            "severity": sev,
-            "name": (d.get("info", {}).get("name") or "")[:80],
-            "matched_at": (d.get("matched-at") or d.get("matched_at")
-                           or d.get("host") or d.get("url")),
-        })
-    shown, dropped = _cap(rows, 25)
-    return {"finding_count": len(rows), "findings": shown, "dropped": dropped}
-
-
 def parse_subfinder(stdout: str):
     hosts = [l.strip() for l in stdout.splitlines() if l.strip()]
     shown, dropped = _cap(hosts, 80)

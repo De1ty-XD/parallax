@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """推式三段式战术状态卡引擎（零向量库/嵌入服务依赖）。
 按 (attack, carrier_fingerprint, site_blackboard, working_memory, profile, allow_verify_script)
-动态组装起手判据、受阻绕过表与完成门禁（<= 750 字符）；FX_TACTICAL_SKILLS=0 回退 payloads.render。
+动态组装起手判据、受阻绕过表与完成门禁（<= 750 字符）。
 """
 from __future__ import annotations
 
@@ -115,6 +115,10 @@ _BASE_CARDS: dict[str, tuple[str, str]] = {
         "直接匿名 GET 目标配置/监控/备份端点，核实响应 Content-Type 与正文中是否真实暴露运行时环境变量、组件精确版本、密钥或内部拓扑（排除 SPA 首页软 200 回退）。",
         "若根路径 403，测试常见子端点（如 `/actuator/env`、`/debug/vars`、`/.env`、`/.git/HEAD`、备份后缀 `.bak`/`.old`/`~`）。",
     ),
+    "dir_listing": (
+        "直接匿名 GET 目标目录路径（保留尾斜杠），核实响应是否真实返回 Web 服务器自动目录索引列表（如 `Index of /` 与子文件链接，排除 SPA 首页软 200 回退）。",
+        "若当前目录受限，测试路径规范化变体（`//`、`/..%2f`）；确认目录索引开放后，优先只读检查列表中暴露的配置文件、备份文件（`.bak`/`.sql`/`.env`）或日志。",
+    ),
 }
 
 
@@ -128,10 +132,6 @@ _EXTRACTION_STAGE1: dict[str, str] = {
     "xxe": "XML 实体解析已证实！保持同源合法 XML 标签骨架，通过外部实体或源码编码过滤器读取目标文件。",
     "path_traversal": "任意文件读取已证实！结合已知路径线索或源码编码过滤器（如 `php://filter` base64）读取目标配置与关键文件。",
 }
-
-
-def tactical_skills_enabled() -> bool:
-    return os.environ.get("FX_TACTICAL_SKILLS", "1").strip() != "0"
 
 
 def canonical_skill_key(attack: str) -> str:
@@ -323,7 +323,7 @@ def render_tactical_card(
     max_chars: int = MAX_CARD_CHARS,
 ) -> str:
     """渲染单任务三段式战术状态卡；完整保留第 3 段完成门禁与代码模板（绝不腰斩语法），未知类型返回空串。"""
-    if not isinstance(task, dict) or not tactical_skills_enabled():
+    if not isinstance(task, dict):
         return ""
     skill_key = canonical_skill_key(str(task.get("attack") or ""))
     base_pair = _BASE_CARDS.get(skill_key)

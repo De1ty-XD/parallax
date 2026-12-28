@@ -4,6 +4,8 @@
 
 负责统一 urllib 系的重定向作用域校验与证书选项（requests 系主入口保留在 tools.py）。
 """
+import base64
+import json
 import urllib.error
 import urllib.parse
 import ssl
@@ -99,6 +101,29 @@ def fetch_guarded(url, check_scope_fn, timeout=10, max_hops=5):
             return b""
         return resp.read()
     raise RuntimeError("重定向超过 %d 跳" % max_hops)
+
+
+def b64url_decode_bytes(seg) -> bytes | None:
+    """单一真相源 Base64URL 解码（自动补齐 `=` padding），非法输入安全返回 None。"""
+    if not isinstance(seg, str) or not seg:
+        return None
+    try:
+        pad = "=" * (-len(seg) % 4)
+        return base64.urlsafe_b64decode((seg + pad).encode("ascii"))
+    except Exception:                                             # noqa: BLE001
+        return None
+
+
+def b64url_decode_json_dict(seg) -> dict | None:
+    """解码 JWT 段等 Base64URL JSON 对象，非 dict 或损坏时安全返回 None。"""
+    raw = b64url_decode_bytes(seg)
+    if raw is None:
+        return None
+    try:
+        obj = json.loads(raw.decode("utf-8"))
+        return obj if isinstance(obj, dict) else None
+    except Exception:                                             # noqa: BLE001
+        return None
 
 
 if __name__ == "__main__":

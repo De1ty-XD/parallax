@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""服务端配置与协议类安全检查工具（TLS / 登录探测 / CSRF 令牌 / GraphQL / 开放重定向 / Host / 方法 / SSTI / 错误处理 / 会话熵 / 未授权访问 / JWT）。
+"""服务端配置与协议类安全检查工具（TLS / CSRF 令牌 / 方法 / SSTI / 错误处理 / 会话熵 / 未授权访问 / JWT）。
 
 仅依赖标准库与 requests；各入口先经 check_scope 校验，异常转为 error 字段。
 """
@@ -193,104 +193,7 @@ def check_tls(args):
         return {"error": "%s: %s" % (type(e).__name__, str(e)[:150])}
 
 
-# 2. run_login_probe：有界凭据探测（次数上限、限速、锁定即停）
-MAX_ATTEMPTS = 20
-MIN_INTERVAL = 1.0          # 秒
-
-_LOCKOUT_PAT = re.compile(
-    r"(too\s*many|尝试次数过多|账号.{0,6}锁|锁定|locked|rate\s*limit|请稍后再试|"
-    r"try\s*again\s*later|captcha|验证码)", re.I)
-
-
-def run_login_probe(args):
-    """有界登录探测：按次数上限（MAX_ATTEMPTS）、限速与锁定检测尝试指定口令表。"""
-    try:
-        a = args if isinstance(args, dict) else {}
-        url, err = _norm_url(a.get("url"))
-        if err:
-            return err
-        g = _guard(url)
-        if g:
-            return _base(url, g)
-
-        user = str(a.get("username") or "").strip()
-        if not user:
-            return _base(url, {"error": "username 必填"})
-        pws = a.get("passwords")
-        if isinstance(pws, str):
-            pws = [pws]
-        if not isinstance(pws, list) or not pws:
-            return _base(url, {"error": "passwords 必须是非空列表"})
-        pws = [str(p) for p in pws if str(p)][:MAX_ATTEMPTS]
-        uf = str(a.get("username_field") or "username")
-        pf = str(a.get("password_field") or "password")
-        ctype = str(a.get("content_type") or "form").lower()
-        ok_status = a.get("success_status") or [200, 302]
-        if isinstance(ok_status, int):
-            ok_status = [ok_status]
-
-        # 先取基线响应以区分登录成功与均返回 200 的失败页。
-        base_body, base_len = "", 0
-        attempts, found, lockout = [], [], False
-        last = 0.0
-        for i, pw in enumerate(pws):
-            wait = MIN_INTERVAL - (time.time() - last)
-            if wait > 0:
-                time.sleep(wait)
-            last = time.time()
-            payload = {uf: user, pf: pw}
-            try:
-                if ctype == "json":
-                    r = requests.post(url, json=payload, timeout=10, verify=False,
-                                      allow_redirects=False)
-                else:
-                    r = requests.post(url, data=payload, timeout=10, verify=False,
-                                      allow_redirects=False)
-            except Exception as e:                               # noqa: BLE001
-                attempts.append({"i": i, "status": None,
-                                 "error": type(e).__name__})
-                continue
-            body = r.text[:600]
-            if i == 0 and r.status_code not in ok_status:
-                base_body, base_len = body, len(body)
-            n = len(body[:600] if body else "")
-            same_as_base = (i > 0 and base_len and n == base_len and body == base_body)
-            hit = (r.status_code in ok_status) and not same_as_base
-            attempts.append({"i": i, "status": r.status_code,
-                             "len": n, "hit": hit})
-            if hit:
-                found.append(pw)
-                break
-            if r.status_code in (429, 423) or _LOCKOUT_PAT.search(body):
-                lockout = True
-                attempts[-1]["lockout_reason"] = (
-                    "HTTP %s" % r.status_code if r.status_code in (429, 423)
-                    else "响应里出现锁定/限速特征")
-                break
-
-        return _base(url, {
-            "username": user,
-            "attempts_made": len(attempts),
-            "cap": MAX_ATTEMPTS,
-            "found": found,
-            "lockout_detected": lockout,
-            "attempts": attempts[:MAX_ATTEMPTS],
-            "weak": ([{"item": "credential", "issue": "口令可用: %s" % found[0]}]
-                     if found else []),
-            "verdict": "bad" if found else ("blocked" if lockout else "ok"),
-            "risk": "high" if found else "low",
-            "conclusion": (
-                "**找到可用口令**：%s / %s（已停止，未继续尝试）" % (user, found[0])
-                if found else
-                ("触发了锁定/限速，已提前停止（这不是失败，是保护机制生效）"
-                 if lockout else
-                 "在 %d 次尝试内未找到可用口令" % len(attempts))),
-        })
-    except Exception as e:                                       # noqa: BLE001
-        return {"error": "%s: %s" % (type(e).__name__, str(e)[:150])}
-
-
-# 3. extract_tokens：提取表单结构、CSRF token 与隐藏字段
+# 2. extract_tokens：提取表单结构、CSRF token 与隐藏字段
 _FORM_RE = re.compile(r"<form\b[^>]*>(.*?)</form>", re.I | re.S)
 _ACTION_RE = re.compile(r"\baction\s*=\s*[\"']([^\"']*)[\"']", re.I)
 _METHOD_RE = re.compile(r"\bmethod\s*=\s*[\"']([^\"']*)[\"']", re.I)
@@ -317,8 +220,20 @@ def extract_tokens(args):
         g = _guard(url)
         if g:
             return _base(url, g)
+        cur_url = url
+        r = None
         try:
-            r = requests.get(url, timeout=12, verify=False, allow_redirects=True)
+            for _hop in range(6):
+                g_hop = _guard(cur_url)
+                if g_hop:
+                    return _base(url, g_hop)
+                r = requests.get(cur_url, timeout=12, verify=False, allow_redirects=False)
+                if r.status_code not in (301, 302, 303, 307, 308):
+                    break
+                loc = (r.headers or {}).get("Location") or (r.headers or {}).get("location")
+                if not loc:
+                    break
+                cur_url = urllib.parse.urljoin(cur_url, loc)
         except Exception as e:                                   # noqa: BLE001
             return _base(url, {"error": "%s: %s" % (type(e).__name__, str(e)[:100])})
         html = r.text or ""
@@ -381,223 +296,7 @@ def extract_tokens(args):
         return {"error": "%s: %s" % (type(e).__name__, str(e)[:150])}
 
 
-# 4. check_graphql：GraphQL 只读探测与 introspection 检查
-_GQL_INTROSPECT = {"query": "{__schema{types{name kind fields{name}}}}"}
-
-_GQL_ENDPOINTS = ("/graphql", "/api/graphql", "/v1/graphql", "/gql", "/query")
-
-
-def check_graphql(args):
-    """探测 GraphQL 端点：检查 introspection 开放情况与 GET 可用性。"""
-    try:
-        a = args if isinstance(args, dict) else {}
-        base, err = _norm_url(a.get("url") or a.get("base_url"))
-        if err:
-            return err
-        g = _guard(base)
-        if g:
-            return _base(base, g)
-        u = urllib.parse.urlparse(base)
-        origin = "%s://%s" % (u.scheme, u.netloc)
-
-        cands = ([base] if a.get("url") and base.rstrip("/").endswith("graphql")
-                 else [origin + p for p in _GQL_ENDPOINTS])
-        found = []
-        for ep in cands[:6]:
-            try:
-                r = requests.post(ep, json=_GQL_INTROSPECT, timeout=8,
-                                  verify=False, allow_redirects=False)
-            except Exception:                                    # noqa: BLE001
-                continue
-            if r.status_code != 200 or "data" not in (r.text or "").lower():
-                continue
-            try:
-                obj = r.json()
-            except Exception:                                    # noqa: BLE001
-                continue
-            schema = ((obj.get("data") or {}).get("__schema") or {})
-            types = [t.get("name") for t in (schema.get("types") or [])
-                     if isinstance(t, dict) and t.get("name")]
-            if not types and "errors" not in obj:
-                continue
-            # 检测 GET 是否也可用
-            get_ok = False
-            try:
-                rg = requests.get(ep, params={"query": "{__typename}"},
-                                  timeout=8, verify=False, allow_redirects=False)
-                get_ok = rg.status_code == 200 and "__typename" in (rg.text or "")
-            except Exception:                                    # noqa: BLE001
-                pass
-            found.append({"endpoint": ep, "introspection": bool(types),
-                          "type_count": len(types),
-                          "types_head": types[:20],
-                          "get_allowed": get_ok})
-
-        weak = []
-        for f in found:
-            if f["introspection"]:
-                weak.append({"item": "graphql_introspection",
-                             "issue": "%s 的 introspection 开着（泄露 %d 个类型）"
-                                      % (f["endpoint"], f["type_count"])})
-            if f["get_allowed"]:
-                weak.append({"item": "graphql_get",
-                             "issue": "%s 允许 GET 查询（可能绕过只对 POST 生效的限制）"
-                                      % f["endpoint"]})
-
-        return _base(base, {
-            "endpoints_tested": len(cands[:6]),
-            "found": found,
-            "weak": weak,
-            "verdict": "bad" if weak else ("ok" if found else "not_found"),
-            "risk": "medium" if weak else "low",
-            "conclusion": ("发现 %d 个 GraphQL 端点，" % len(found) +
-                           ("%d 个问题" % len(weak) if weak else "未见明显问题"))
-                          if found else
-                          "未发现 GraphQL 端点（探了 %d 个常见路径）" % len(cands[:6]),
-        })
-    except Exception as e:                                       # noqa: BLE001
-        return {"error": "%s: %s" % (type(e).__name__, str(e)[:150])}
-
-
-# 5. check_open_redirect：使用 RFC 2606 .invalid 域只读探测
-_CANARY = "parallax-canary.invalid"
-_REDIRECT_PARAMS = ("next", "url", "redirect", "redirect_uri", "return",
-                    "return_to", "returnurl", "continue", "dest", "destination",
-                    "target", "to", "goto", "out", "view", "callback", "r")
-_REDIRECT_PAYLOADS = ("https://" + _CANARY + "/", "//" + _CANARY + "/",
-                      "/\\" + _CANARY + "/")
-
-
-def check_open_redirect(args):
-    """使用保留域名探测开放重定向。"""
-    try:
-        a = args if isinstance(args, dict) else {}
-        url, err = _norm_url(a.get("url"))
-        if err:
-            return err
-        g = _guard(url)
-        if g:
-            return _base(url, g)
-        params = a.get("params") or list(_REDIRECT_PARAMS)
-        if isinstance(params, str):
-            params = [params]
-        params = [str(p) for p in params][:20]
-        payloads = list(_REDIRECT_PAYLOADS)
-
-        hits = []
-        seen_status = set()
-        for pname in params:
-            for pay in payloads:
-                try:
-                    r = requests.get(url, params={pname: pay}, timeout=8,
-                                     verify=False, allow_redirects=False)
-                except Exception:                                # noqa: BLE001
-                    continue
-                seen_status.add(r.status_code)
-                loc = r.headers.get("location") or ""
-                body = (r.text or "")[:4000]
-                # 命中须 Location 跳转目标域或 body 呈跳转形态，避免纯回显误判。
-                if _CANARY in loc:
-                    hits.append({"param": pname, "payload": pay,
-                                 "status": r.status_code, "location": loc[:200],
-                                 "how": "Location 头指向外部域名"})
-                    break
-                if _CANARY in body and re.search(
-                        r'(window\.location|location\.href|href\s*=|url=)',
-                        body, re.I):
-                    hits.append({"param": pname, "payload": pay,
-                                 "status": r.status_code,
-                                 "location": loc[:200],
-                                 "how": "响应体里的跳转目标指向外部域名"})
-                    break
-
-        weak = [{"item": "open_redirect",
-                 "issue": "参数 %s 可被用作跳转（%s）" % (h["param"], h["how"])}
-                for h in hits]
-        return _base(url, {
-            "params_tested": len(params),
-            "payloads_per_param": len(payloads),
-            "status_codes_seen": sorted(seen_status),
-            "vulnerable": hits,
-            "weak": weak,
-            "verdict": "bad" if hits else "ok",
-            "risk": "medium" if hits else "low",
-            "conclusion": ("**发现开放重定向**：参数 %s" %
-                           ", ".join(sorted({h["param"] for h in hits})))
-                          if hits else "在 %d 个常见参数上没发现开放重定向（canary=%s）"
-                                       % (len(params), _CANARY),
-        })
-    except Exception as e:                                       # noqa: BLE001
-        return {"error": "%s: %s" % (type(e).__name__, str(e)[:150])}
-
-
-# 6. check_host_header：只读 Host 头注入探测
-def check_host_header(args):
-    """探测伪造 Host 头是否被信任或回显到绝对 URL。"""
-    try:
-        a = args if isinstance(args, dict) else {}
-        url, err = _norm_url(a.get("url"))
-        if err:
-            return err
-        g = _guard(url)
-        if g:
-            return _base(url, g)
-        u = urllib.parse.urlparse(url)
-        origin = "%s://%s" % (u.scheme, u.netloc)
-        path = u.path or "/"
-        if u.query:
-            path += "?" + u.query
-
-        probes = {
-            "forged_host": _CANARY,
-            "with_port": _CANARY + ":443",
-            "absolute": _CANARY,
-        }
-        hits, tested = [], 0
-        for name, hv in probes.items():
-            headers = {"Host": hv}
-            if name == "absolute":
-                # HTTP/1.1 绝对 URI 形式
-                headers["Host"] = u.netloc or _CANARY
-            target = path if name == "absolute" else path
-            try:
-                r = requests.get(origin + target, headers=headers, timeout=8,
-                                 verify=False, allow_redirects=False)
-            except Exception:                                    # noqa: BLE001
-                continue
-            tested += 1
-            blob = json.dumps(dict(r.headers), ensure_ascii=False).lower()
-            body = (r.text or "")[:6000].lower()
-            where = []
-            if _CANARY in blob:
-                where.append("响应头")
-            if _CANARY in body:
-                where.append("响应体")
-            if where:
-                hits.append({"probe": name, "host_sent": hv,
-                             "status": r.status_code,
-                             "reflected_in": where})
-
-        weak = [{"item": "host_header_injection",
-                 "issue": "伪造 Host 被回显到%s" % "/".join(h["reflected_in"])}
-                for h in hits]
-        return _base(url, {
-            "probes_tested": tested,
-            "canary": _CANARY,
-            "reflected": hits,
-            "weak": weak,
-            "verdict": "bad" if hits else "ok",
-            "risk": "medium" if hits else "low",
-            "conclusion": ("**Host 头被信任**：canary 出现在%s —— 可能导致密码重置投毒"
-                           % "/".join(hits[0]["reflected_in"]))
-                          if hits else
-                          "伪造 Host 未被回显（canary=%s）" % _CANARY,
-        })
-    except Exception as e:                                       # noqa: BLE001
-        return {"error": "%s: %s" % (type(e).__name__, str(e)[:150])}
-
-
-# 7. check_methods：只读 OPTIONS 与 TRACE 回显探测
+# 3. check_methods：只读 OPTIONS 与 TRACE 回显探测
 def check_methods(args):
     """通过 OPTIONS 与 TRACE 探测允许的方法及 TRACE 回显。"""
     try:
@@ -1009,7 +708,7 @@ def check_unauth_access(args):
         # 前置条件：须处于登录态
         try:
             import tools as _t
-            sess = _t._session_for(origin)
+            sess = _t._session_for(origin, getattr(_t, "_ACTIVE_IDENTITY", "anonymous"))
             jar = getattr(sess, "cookies", None)
             n_cookies = len(list(jar)) if jar is not None else 0
         except Exception:                                        # noqa: BLE001
@@ -1097,13 +796,9 @@ _SENSITIVE_CLAIMS = re.compile(
 
 
 def _b64url_dec(seg):
-    """base64url 解码（自动补 padding），失败返回 None。"""
-    try:
-        import base64
-        s = seg + "=" * (-len(seg) % 4)
-        return base64.urlsafe_b64decode(s.encode("ascii"))
-    except Exception:                                            # noqa: BLE001
-        return None
+    """委托 http_common.b64url_decode_bytes（单一真相源）。"""
+    import http_common as _hc
+    return _hc.b64url_decode_bytes(seg)
 
 
 def check_jwt(args):
@@ -1261,23 +956,6 @@ TLS_SPEC = {"type": "function", "function": {
     }, "required": ["url"]}
 }}
 
-LOGIN_SPEC = {"type": "function", "function": {
-    "name": "run_login_probe",
-    "description": "**有界**登录探测：对给定口令表逐个尝试（硬上限 20 次、1 次/秒、"
-                   "检测到锁定/限速立刻停）。找到即停。"
-                   "只在明确授权且需要验证弱口令时用；不要拿它扫别人的站。",
-    "parameters": {"type": "object", "properties": {
-        "url": {"type": "string", "description": "登录接口（POST）"},
-        "username": {"type": "string"},
-        "passwords": {"type": "array", "items": {"type": "string"},
-                      "description": "口令表，最多 20 个"},
-        "username_field": {"type": "string", "description": "默认 username"},
-        "password_field": {"type": "string", "description": "默认 password"},
-        "content_type": {"type": "string", "enum": ["form", "json"],
-                         "description": "默认 form"}
-    }, "required": ["url", "username", "passwords"]}
-}}
-
 TOKENS_SPEC = {"type": "function", "function": {
     "name": "extract_tokens",
     "description": "抓一个页面，提取**表单结构 / CSRF token / 隐藏字段**。"
@@ -1285,15 +963,6 @@ TOKENS_SPEC = {"type": "function", "function": {
     "parameters": {"type": "object", "properties": {
         "url": {"type": "string"}
     }, "required": ["url"]}
-}}
-
-GRAPHQL_SPEC = {"type": "function", "function": {
-    "name": "check_graphql",
-    "description": "探测 GraphQL 端点：introspection 是否开放（泄露 schema）、"
-                   "GET 是否也可查询（可能绕过只对 POST 生效的限制）。只发查询不发 mutation。",
-    "parameters": {"type": "object", "properties": {
-        "url": {"type": "string", "description": "完整 URL 或站点根；不给路径会自动探常见端点"}
-    }, "required": []}
 }}
 
 JWT_SPEC = {"type": "function", "function": {
@@ -1307,26 +976,6 @@ JWT_SPEC = {"type": "function", "function": {
         "header_value": {"type": "string", "description": "或给原始头，如 Authorization: Bearer xxx"},
         "url": {"type": "string", "description": "或给 URL，从响应里自动找 JWT"}
     }, "required": []}
-}}
-
-REDIR_SPEC = {"type": "function", "function": {
-    "name": "check_open_redirect",
-    "description": "开放重定向探测：往常见跳转参数塞外部域名（RFC 2606 的 .invalid，保证不解析），"
-                   "看是否 302 过去。只读、不会真的把人带走。",
-    "parameters": {"type": "object", "properties": {
-        "url": {"type": "string"},
-        "params": {"type": "array", "items": {"type": "string"},
-                   "description": "可选，自定义要试的参数名"}
-    }, "required": ["url"]}
-}}
-
-HOSTHDR_SPEC = {"type": "function", "function": {
-    "name": "check_host_header",
-    "description": "Host 头注入：伪造 Host 看是否被信任/回显（可导致**密码重置投毒**、"
-                   "缓存投毒、绕过基于 Host 的访问控制）。只读。",
-    "parameters": {"type": "object", "properties": {
-        "url": {"type": "string"}
-    }, "required": ["url"]}
 }}
 
 METHODS_SPEC = {"type": "function", "function": {
@@ -1391,17 +1040,13 @@ UNAUTH_SPEC = {"type": "function", "function": {
     }, "required": ["endpoints"]}
 }}
 
-SPECS = [TLS_SPEC, LOGIN_SPEC, TOKENS_SPEC, GRAPHQL_SPEC, JWT_SPEC,
-         REDIR_SPEC, HOSTHDR_SPEC, METHODS_SPEC, SSTI_SPEC, ERRH_SPEC,
+SPECS = [TLS_SPEC, TOKENS_SPEC, JWT_SPEC,
+         METHODS_SPEC, SSTI_SPEC, ERRH_SPEC,
          SESSTOK_SPEC, UNAUTH_SPEC]
 HANDLERS = {
     "check_tls": check_tls,
-    "run_login_probe": run_login_probe,
     "extract_tokens": extract_tokens,
-    "check_graphql": check_graphql,
     "check_jwt": check_jwt,
-    "check_open_redirect": check_open_redirect,
-    "check_host_header": check_host_header,
     "check_methods": check_methods,
     "check_ssti": check_ssti,
     "check_error_handling": check_error_handling,

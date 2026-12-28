@@ -1045,14 +1045,6 @@ TOOL_SPECS = [
         "parameters": {"type": "object", "properties": {
             "domain": {"type": "string", "description": "根域名，如 example.com"},
         }, "required": ["domain"]}}},
-    {"type": "function", "function": {
-        "name": "run_nuclei",
-        "description": "用 nuclei 模板扫描目标。只返回 medium 及以上级别的发现。"
-                       "适合在已知存活资产上批量查找已知漏洞与配置问题。",
-        "parameters": {"type": "object", "properties": {
-            "target": {"type": "string", "description": "单个 URL 或主机"},
-            "tags": {"type": "string", "description": "可选模板标签，如 cves,exposures,misconfiguration"},
-        }, "required": ["target"]}}},
 ]
 
 def _tool_names():
@@ -1407,40 +1399,10 @@ def _run_subfinder(args):
     return parsers.parse_subfinder(out)
 
 
-NUCLEI_TAG_OK = re.compile(r"^[a-z0-9,\-]+$")
-
-
-def _run_nuclei(args):
-    target = _argv(args.get("target", ""), "target", 300)
-    check_scope(target)
-    # 模板目录位于工作区内（knowledge/nuclei-templates）保持自包含。
-    _TPL = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-                        "knowledge", "nuclei-templates")
-    argv = ["nuclei", "-u", target, "-jsonl", "-silent", "-no-color",
-            "-severity", "medium,high,critical", "-timeout", "8",
-            "-retries", "1", "-disable-update-check",
-            # 限速以降低对目标站与 WAF 的冲击
-            ] + ([] if os.environ.get("FX_FAST_TOOLS") == "1"
-                 else ["-rate-limit", "20", "-concurrency", "5"])
-    if os.path.isdir(_TPL):
-        argv += ["-t", _TPL]
-    tags = args.get("tags")
-    if tags:
-        tags = _argv(str(tags), "tags", 100)
-        if not NUCLEI_TAG_OK.match(tags):
-            raise BadArg("tags 只允许小写字母、数字、逗号和连字符")
-        argv += ["-tags", tags]
-    out, err, rc = _run_cli(argv, 600)
-    if rc != 0 and not out:
-        return {"error": (err or "")[:200]}
-    return parsers.parse_nuclei(out)
-
-
 HANDLERS = {
     "http_request": _http_request,
     "run_httpx": _run_httpx,
     "run_subfinder": _run_subfinder,
-    "run_nuclei": _run_nuclei,
 }
 
 
@@ -1573,15 +1535,6 @@ def execute(name, args_json: str):
 
 
 try:
-    from kbtools import KB_TOOL_SPECS, KB_HANDLERS
-
-    TOOL_SPECS.extend(KB_TOOL_SPECS)
-    HANDLERS.update(KB_HANDLERS)
-    KB_LOADED = True
-except ImportError:
-    KB_LOADED = False
-
-try:
     import pathscan
 
     if not any(t["function"]["name"] == "run_pathscan" for t in TOOL_SPECS):
@@ -1590,212 +1543,6 @@ try:
     PATHSCAN_LOADED = True
 except ImportError:
     PATHSCAN_LOADED = False
-
-KB_SEARCH_SPEC = {"type": "function", "function": {
-    "name": "kb_search",
-    "description": "对本地知识库做语义检索（BM25 + 向量混合），返回最相关的知识片段。"
-                   "当你**不确定对应哪个 ATT&CK 编号**、或要查具体手法 / payload / "
-                   "测试步骤时用它；要确认某个 T#### 编号的定义请改用 kb_lookup。",
-    "parameters": {"type": "object", "properties": {
-        "query": {"type": "string",
-                  "description": "自然语言查询，如 '通过文件读取窃取凭据的手法'"},
-        "k": {"type": "integer",
-              "description": "返回条数（默认 8，上限 20）"},
-    }, "required": ["query"]}}}
-
-def _resolve_kb_dir() -> str:
-    env_dir = os.environ.get("PARALLAX_KB_DIR")
-    if env_dir:
-        return os.path.abspath(env_dir)
-    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    local = os.path.join(root, "kb")
-    parent = os.path.join(os.path.dirname(root), "kb")
-    if (
-        not os.path.exists(os.path.join(local, "cve.sqlite"))
-        and not os.path.exists(os.path.join(local, "kb.sqlite"))
-        and (
-            os.path.exists(os.path.join(parent, "cve.sqlite"))
-            or os.path.exists(os.path.join(parent, "kb.sqlite"))
-        )
-    ):
-        return parent
-    return local
-
-
-_KB_DIR = _resolve_kb_dir()
-
-
-def _kb_search(args):
-    """kb_search 处理器：入参已解析，失败返回 {"error": ...}，不抛异常。"""
-    try:
-        from retriever import retrieve
-    except ImportError as e:
-        return {"error": f"知识库检索模块不可用: {e}"}
-
-    query = args.get("query")
-    if not isinstance(query, str) or not query.strip():
-        return {"error": "query 必须是非空字符串"}
-    query = query.strip()
-    if len(query) > 300:
-        return {"error": "query 超长（>300）"}
-
-    k = args.get("k", 8)                        # 默认值与 retrieve() 保持一致
-    if isinstance(k, bool) or not isinstance(k, int):
-        return {"error": "k 必须是整数"}
-    k = max(1, min(k, 20))
-
-    try:
-        hits = retrieve(query, k=k)
-    except Exception as e:                      # 向量服务不可用等运行时错误
-        return {"error": f"{type(e).__name__}: {str(e)[:150]}"}
-
-    return {
-        "query": query,
-        "count": len(hits),
-        "body_total": sum(len(h.get("body") or "") for h in hits),
-        "results": [{"chunk_id": h.get("chunk_id"), "source": h.get("source"),
-                     "title": h.get("title"), "body": h.get("body"),
-                     "score": h.get("score"),
-                     **({"truncated": True} if h.get("truncated") else {})}
-                    for h in hits],
-    }
-
-
-if _KB_DIR not in sys.path:
-    sys.path.insert(0, _KB_DIR)
-
-# 按文件存在性探测并宽松捕获异常，避免可选知识库故障拖垮 tools.py 导入。
-try:
-    if os.path.exists(os.path.join(_KB_DIR, "kb.sqlite")) and \
-       os.path.exists(os.path.join(_KB_DIR, "vectors.npy")) and \
-       os.path.exists(os.path.join(_KB_DIR, "vector_index.json")):
-        import retriever                         # noqa: F401
-
-        if not any(t["function"]["name"] == "kb_search" for t in TOOL_SPECS):
-            TOOL_SPECS.append(KB_SEARCH_SPEC)
-        HANDLERS["kb_search"] = _kb_search
-        KB_SEARCH_LOADED = True
-    else:
-        KB_SEARCH_LOADED = False
-except Exception:
-    KB_SEARCH_LOADED = False
-
-
-# 受控代码执行工具：默认关闭，需 FX_ALLOW_EXEC=1 才注册。
-try:
-    import codeexec
-
-    if codeexec.enabled():
-        if not any(t["function"]["name"] == "run_python" for t in TOOL_SPECS):
-            TOOL_SPECS.append(codeexec.PYTHON_SPEC)
-        HANDLERS["run_python"] = codeexec.run_python
-        CODEEXEC_LOADED = True
-    else:
-        CODEEXEC_LOADED = False
-except ImportError:
-    CODEEXEC_LOADED = False
-except Exception:
-    CODEEXEC_LOADED = False
-
-
-# 离线 CVE 库查询工具（NVD/CPE，支持 product_alias 别名命中）。
-CVE_SPEC = {"type": "function", "function": {
-    "name": "cve_lookup",
-    "description": "查本地 CVE 库（NVD 2016–2025，离线，24 万+ 条）。两种用法：\n"
-                   "① 传 product + version → 该产品该版本有哪些 CVE；\n"
-                   "② 传 cve_id → 该 CVE 的详情与受影响版本范围。\n"
-                   "**看到任何产品的版本号，都应该查一次** —— 这是发现已知漏洞最快的路径。\n"
-                   "返回字段：`kev`=CISA 确认在野已被利用（最高优先）；"
-                   "`has_exploit_code`/`exploit_db_ids`=有现成利用代码；"
-                   "`match`=exact/range/unknown。\n"
-                   "**排序：匹配确定性 → KEV/有 PoC → CVSS**，"
-                   "所以靠前的未必 CVSS 分高。\n"
-                   "⚠️ `match=unknown` 是**适用性没判定出来**，不是「确定受影响」——"
-                   "不要当已确认漏洞，需人工核对版本。",
-    "parameters": {"type": "object", "properties": {
-        "product": {"type": "string",
-                    "description": "产品名，如 nginx / log4j / apache / wordpress"},
-        "version": {"type": "string",
-                    "description": "版本号，如 1.18.0。不传则只按产品名列出最新高危"},
-        "cve_id":  {"type": "string", "description": "CVE 编号，如 CVE-2021-44228"},
-        "limit":   {"type": "integer", "description": "返回条数（默认 8，上限 30）"},
-    }, "required": []}}}
-
-_CVE_DIR = _KB_DIR
-
-
-def _cve_lookup(args):
-    """cve_lookup 处理器：入参已解析，失败返回 {"error": ...}，不抛异常。"""
-    try:
-        import sys as _sys
-        if _CVE_DIR not in _sys.path:
-            _sys.path.insert(0, _CVE_DIR)
-        from cve_lookup import lookup_product, lookup_cve
-    except Exception as e:
-        return {"error": "CVE 库模块不可用: %s" % str(e)[:120]}
-
-    lim = args.get("limit", 8)
-    lim = 8 if isinstance(lim, bool) or not isinstance(lim, int) else max(1, min(lim, 30))
-
-    cid = args.get("cve_id")
-    if isinstance(cid, str) and cid.strip():
-        try:
-            r = lookup_cve(cid.strip())
-        except FileNotFoundError as e:
-            return {"error": str(e)[:160]}
-        except Exception as e:
-            return {"error": "%s: %s" % (type(e).__name__, str(e)[:120])}
-        if "error" in r:
-            return r
-        # 透传 kev 与 exploit_db 等利用可用性字段，并保留 exploit_count 兼容。
-        _edb = r.get("exploit_db") or []
-        return {"id": r["id"], "cvss": r["cvss_score"], "severity": r["severity"],
-                "status": r["status"], "cwe": r["cwe_ids"],
-                "description": (r["description"] or "")[:600],
-                "affected_products": r["affected_products"][:12],
-                "kev": bool(r.get("kev")),                    # 是否列入 CISA KEV
-                "kev_date": r.get("kev_date"),
-                "exploit_db_ids": [str(x.get("id")) for x in _edb[:5]],
-                "has_exploit_code": bool(_edb) or bool(r["exploit_count"]),
-                "public_exploits": r["exploit_count"],        # 保留兼容字段
-                "refs": [x["url"] for x in r["refs"][:6]]}
-
-    prod = args.get("product")
-    if not isinstance(prod, str) or not prod.strip():
-        return {"error": "必须提供 product 或 cve_id"}
-    ver = args.get("version") or ""
-    if not isinstance(ver, str):
-        return {"error": "version 必须是字符串"}
-    try:
-        r = lookup_product(prod.strip(), ver.strip(), limit=lim)
-    except FileNotFoundError as e:
-        return {"error": str(e)[:160]}
-    except Exception as e:
-        return {"error": "%s: %s" % (type(e).__name__, str(e)[:120])}
-
-    return {"query": r["query"], "matched_vendors": ["%s:%s" % c for c in r["candidates"][:4]],
-            "count": r["count"],
-            "note": r.get("note"),
-            # 透传 kev / has_exploit_code / exploit_db_ids，并保留 has_public_exploit 兼容。
-            "cves": [{"id": c["id"], "cvss": c["cvss_score"], "severity": c["severity"],
-                      "kev": bool(c.get("kev")),
-                      "has_exploit_code": bool(c.get("has_exploit_code")),
-                      "exploit_db_ids": (c.get("exploit_db_ids") or [])[:3],
-                      "exploit": c["has_public_exploit"],       # 保留兼容字段
-                      "match": c["match_confidence"],
-                      "desc": c["description"][:180]} for c in r["cves"]]}
-
-
-try:
-    if os.path.exists(os.path.join(_CVE_DIR, "cve.sqlite")):
-        if not any(t["function"]["name"] == "cve_lookup" for t in TOOL_SPECS):
-            TOOL_SPECS.append(CVE_SPEC)
-        HANDLERS["cve_lookup"] = _cve_lookup
-        CVE_LOADED = True
-    else:
-        CVE_LOADED = False
-except Exception:
-    CVE_LOADED = False
 
 
 def _register_tool_plugin(mod_name: str) -> bool:
@@ -1819,8 +1566,6 @@ CLIENT_SEC_LOADED = _register_tool_plugin("client_sec")
 SERVER_SEC_LOADED = _register_tool_plugin("server_sec")
 
 try:
-    if os.environ.get("FX_NO_COMPUTE") == "1":
-        raise ImportError("FX_NO_COMPUTE=1")
     import compute as _compute
 
     if not any(t["function"]["name"] == "compute" for t in TOOL_SPECS):

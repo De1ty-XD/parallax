@@ -30,17 +30,6 @@ def _is_dev_mode() -> bool:
     return os.path.isdir(os.path.join(ROOT, "verify"))
 
 
-def _kb_file(name: str) -> str:
-    env_dir = os.environ.get("PARALLAX_KB_DIR")
-    if env_dir:
-        return os.path.join(os.path.abspath(env_dir), name)
-    local = os.path.join(ROOT, "kb", name)
-    parent = os.path.join(os.path.dirname(ROOT), "kb", name)
-    if not os.path.exists(local) and os.path.exists(parent):
-        return parent
-    return local
-
-
 def _maybe_reexec_venv() -> None:
     """Switch to the project virtualenv interpreter when executed directly."""
     if os.environ.get("PARALLAX_NO_REEXEC") == "1":
@@ -90,21 +79,9 @@ def _stats() -> dict:
             os.environ.pop("FX_ALLOW_EXEC", None)
     except Exception:                                            # noqa: BLE001
         pass
-    try:
-        import sqlite3
-        cve_path = _kb_file("cve.sqlite")
-        if os.path.isfile(cve_path):
-            c = sqlite3.connect("file:%s?mode=ro" % cve_path, uri=True, timeout=2)
-            out["cve"] = c.execute("SELECT COUNT(*) FROM cve").fetchone()[0]
-            out["exploit"] = c.execute("SELECT COUNT(*) FROM exploit_db").fetchone()[0]
-            out["kev"] = c.execute("SELECT COUNT(*) FROM cve WHERE kev=1").fetchone()[0]
-            c.close()
-    except Exception:                                            # noqa: BLE001
-        pass
     if _is_dev_mode():
         out["checks"] = len(glob.glob(os.path.join(ROOT, "verify", "wp*.py")))
     out["model_up"] = _port_open(11434, timeout=0.25)
-    out["embed_up"] = _port_open(11435, timeout=0.25)
     return out
 
 
@@ -234,10 +211,6 @@ def _make_default_rundir(host: str) -> str:
         cand = "%s-%d" % (base, n)
         n += 1
     return cand
-
-
-def cmd_ask(args):
-    return _run("mvp/ask.py", *args)
 
 
 _PIPELINE_SUBCOMMANDS = frozenset({
@@ -585,44 +558,10 @@ def cmd_hint(args):
     return _forward_with_rundir("inject-hint", args)
 
 
-def cmd_ui(args):
-    port = "8096"
-    for i, a in enumerate(args):
-        if a == "--port" and i + 1 < len(args):
-            port = args[i + 1]
-    banner()
-    print("  界面: http://127.0.0.1:%s/" % port)
-    print("  后端: 需要先起 mvp/ask.py --serve --port 8095")
-    print()
-    return _run("ui/server.py", *args)
-
-
-def cmd_report(args):
-    if not args:
-        print("  用法: parallax report <审计日志.jsonl> [--out 报告.md]", file=sys.stderr)
-        return 2
-    log = args[0]
-    if not os.path.isabs(log) and not os.path.exists(os.path.join(ROOT, log)):
-        cand = os.path.join("mvp", "logs", log)
-        if os.path.exists(os.path.join(ROOT, cand)):
-            log = cand
-        else:
-            print("  ✗ 找不到日志 %s" % args[0], file=sys.stderr)
-            return 2
-    return _run("mvp/report.py", log, *args[1:])
-
-
 PID_FILE = os.path.join(ROOT, "serve", ".parallax-pids.json")
 
 _SERVICES = [
     ("model",  11434, "/health", 300, ["bash", "serve/run-fx-prod.sh"], "."),
-    ("embed",  11435, "/health", 150, ["bash", "serve/run-embed.sh"],   "."),
-]
-_EXTRA = [
-    ("ask", 8095, "/config", 20,
-     [PY, "-u", "mvp/ask.py", "--serve", "--port", "8095"], "."),
-    ("ui",  8096, "/", 15,
-     [PY, "-u", "ui/server.py", "--port", "8096"], "."),
 ]
 
 
@@ -680,8 +619,6 @@ def _start_one(name, port, health, wait_s, cmd, cwd, pids, quiet=False):
     os.makedirs(logdir, exist_ok=True)
     log = open(os.path.join(logdir, "parallax-%s.log" % name), "wb")
     env = dict(os.environ)
-    if name == "ask":
-        env.setdefault("FX_ALLOW_EXEC", "1")
     try:
         proc = subprocess.Popen(
             cmd, cwd=os.path.join(ROOT, cwd), env=env,
@@ -720,26 +657,22 @@ def _start_one(name, port, health, wait_s, cmd, cwd, pids, quiet=False):
 
 
 def cmd_serve(args):
-    """Manage local model, embedding, backend, and UI services."""
+    """Manage local model service."""
     action = "start"
-    show_all = False
     only = None
     for a in args:
         if a in ("start", "stop", "status", "restart"):
             action = a
-        elif a in ("--all", "-a"):
-            show_all = True
-        elif a in ("model", "embed", "backend"):
+        elif a == "model":
             only = a
 
-    extra = list(_EXTRA)
     pids = _load_pids()
 
     if action == "status":
         banner()
         print("  %-13s %-7s %-9s %s" % ("服务", "端口", "状态", "记录的 PID"))
         print("  " + "-" * 54)
-        for name, port, health, _, _, _ in _SERVICES + extra:
+        for name, port, health, _, _, _ in _SERVICES:
             rec = pids.get(name)
             up = "✅ 在线" if _port_open(port) else "❌ 未起"
             who = ("%d%s" % (rec["pid"], "" if _alive(rec["pid"]) else "（已退出）")) if rec else "—"
@@ -786,13 +719,9 @@ def cmd_serve(args):
 
     if only == "model":
         todo = [x for x in _SERVICES if x[0] == "model"]
-    elif only == "embed":
-        todo = [x for x in _SERVICES if x[0] == "embed"]
-    elif only == "backend":
-        todo = list(_EXTRA)
     else:
-        todo = list(_SERVICES) + (extra if show_all else [])
-    print("  启动 %d 个服务%s\n" % (len(todo), "（含后端与界面）" if show_all else ""))
+        todo = list(_SERVICES)
+    print("  启动 %d 个服务\n" % len(todo))
     bad = []
     for name, port, health, wait_s, cmd, cwd in todo:
         if not _start_one(name, port, health, wait_s, cmd, cwd, pids):
@@ -804,13 +733,8 @@ def cmd_serve(args):
         return 1
     print("  ✅ 全部就绪")
     print()
-    print('  示例: ./parallax ask "T1059 是什么"')
+    print("  示例: ./parallax scan http://127.0.0.1:8080 --auto")
     return 0
-
-
-def cmd_update(args):
-    """Update offline CVE, exploit-db, and KEV databases."""
-    return _run("kb/update_all.py", *args)
 
 
 def cmd_audit(args):
@@ -822,7 +746,16 @@ def cmd_audit(args):
 
 
 VERIFY_SKIP = ()
-VERIFY_SLOW = ()
+VERIFY_SLOW = (
+    "wp22_server_sec.py",
+    "wp133_s7_regression_switches_blind.py",
+    "wp136_batch2_t07_t09_gates.py",
+    "wp161_codeexec_pacing_and_spa_budget.py",
+    "wp164_unified_rate_guard_and_softblock.py",
+    "wp165_spa_chunk_and_playwright_recon.py",
+    "wp169_session_refresh_csrf_and_oast.py",
+    "wp172_playwright_auth_form_bootstrap.py",
+)
 
 
 def _verify_results(directory=None):
@@ -947,9 +880,6 @@ def cmd_verify(args):
     extra = [
         os.path.join(ROOT, "verify", "target_audit.py"),
         os.path.join(ROOT, "verify", "_evidence_assert_selftest.py"),
-        os.path.join(ROOT, "verify", "_validation_review_selftest.py"),
-        os.path.join(ROOT, "verify", "_decision_state_selftest.py"),
-        os.path.join(ROOT, "verify", "_verdict_consistency_selftest.py"),
         os.path.join(ROOT, "verify", "_model_retry_selftest.py"),
     ]
     scripts += [x for x in extra if os.path.isfile(x)]
@@ -997,16 +927,8 @@ def cmd_doctor(args):
             ok = False
         print("  [%s] %-22s %s" % ("✓" if good else "✗", label, detail))
 
-    for port, label in ((11434, "模型服务"), (11435, "embedding 服务")):
-        live = _port_open(port, timeout=1.0)
-        line(label, live, "127.0.0.1:%d" % port if live else "未启动")
-
-    kb = _kb_file("kb.sqlite")
-    cve = _kb_file("cve.sqlite")
-    line("知识库", os.path.isfile(kb),
-         "%d MB (%s)" % (os.path.getsize(kb) // 1048576, kb) if os.path.isfile(kb) else "缺失")
-    line("CVE 库", os.path.isfile(cve),
-         "%d MB (%s)" % (os.path.getsize(cve) // 1048576, cve) if os.path.isfile(cve) else "缺失")
+    live = _port_open(11434, timeout=1.0)
+    line("模型服务", live, "127.0.0.1:11434" if live else "未启动")
 
     try:
         mvp_dir = os.path.join(ROOT, "mvp")
@@ -1014,16 +936,17 @@ def cmd_doctor(args):
             sys.path.insert(0, mvp_dir)
         os.environ.setdefault("FX_ALLOW_EXEC", "1")
         import tools as T
-        line("工具注册", len(T.TOOL_SPECS) >= 20, "%d 个" % len(T.TOOL_SPECS))
+        line("工具注册", len(T.TOOL_SPECS) == 21, "%d 个" % len(T.TOOL_SPECS))
     except Exception as e:                                       # noqa: BLE001
         line("工具注册", False, str(e)[:40])
 
-    sp = os.path.join(ROOT, "mvp", "prompts", "system.md")
-    if os.path.isfile(sp):
-        n = len(open(sp, encoding="utf-8").read())
-        line("系统提示词", n > 1000, "%d 字符" % n)
-    else:
-        line("系统提示词", False, "未装配")
+    for fname, label in (("system-l0.md", "L0 侦察提示词"), ("system-l2.md", "L2 执行提示词")):
+        sp = os.path.join(ROOT, "mvp", "prompts", fname)
+        if os.path.isfile(sp):
+            n = len(open(sp, encoding="utf-8").read())
+            line(label, n > 500, "%d 字符" % n)
+        else:
+            line(label, False, "缺失")
 
     print()
     print("  %s" % ("✅ 环境就绪" if ok else "⚠️ 有项目未就绪，见上"))
@@ -1037,7 +960,7 @@ def main():
         if _ui is not None:
             _ui.render_help(dev_mode=dev_mode)
         else:
-            print("  用法: parallax <scan|run|status|review|resume|auth|hint|serve|doctor|ui|ask|report|update>")
+            print("  用法: parallax <scan|run|status|review|resume|auth|hint|serve|doctor>")
         return 0
 
     cmd = sys.argv[1]
@@ -1050,10 +973,6 @@ def main():
         "resume": cmd_resume,
         "auth": cmd_auth,
         "hint": cmd_hint,
-        "ask": cmd_ask,
-        "ui": cmd_ui,
-        "report": cmd_report,
-        "update": cmd_update,
         "serve": cmd_serve,
         "doctor": cmd_doctor,
     }

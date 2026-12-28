@@ -175,11 +175,6 @@ _VALID_FIRST_SEG_RE = re.compile(
 )
 
 
-def js_strict_route_enabled():
-    """回滚开关：FX_L0_STRICT_JS_ROUTE=0 时回退轻量路径归一化。"""
-    return os.environ.get("FX_L0_STRICT_JS_ROUTE", "1") != "0"
-
-
 def _valid_js_route_path_part(path_part):
     if not isinstance(path_part, str) or len(path_part) < 2 or path_part.startswith("//"):
         return False
@@ -244,21 +239,6 @@ def clean_js_candidate_path(
     """前端 JS 候选路径词法清洗与简单模板插值归一化，非法返回空串。"""
     if not isinstance(raw_path, str):
         return ""
-    if not js_strict_route_enabled():
-        p = raw_path.strip()
-        if allow_tpl_base and p.startswith("${"):
-            p = strip_tpl_base_prefix(p, in_http_call=in_http_call)
-        if not keep_fragment:
-            p = p.split("#", 1)[0].strip()
-        p = re.sub(r"\$\{[^}]*\}", "{id}", p)
-        if not p or len(p) < 2 or len(p) > 200 or p.startswith("//"):
-            return ""
-        if allow_full_url:
-            if not (p.startswith("/") or re.match(r"(?i)^https?://[^/\s]+", p)):
-                return ""
-        elif not p.startswith("/"):
-            return ""
-        return p
 
     s = raw_path.strip()
     if not s or s.endswith((",", ";")):
@@ -375,16 +355,21 @@ def _is_endpoint(p):
     return bool(re.search(r"[A-Za-z]", path_only))
 
 
-# 凭据规则
-_USER_ASSIGN = (r"""[A-Za-z0-9_]{0,24}(?:user(?:name)?|login(?:name)?|account|service_account|client_id)"""
-                r"""["']?\s*[:=]\s*["']([^"'\n]{1,80})["']""")
-_PASS_ASSIGN = (r"""[A-Za-z0-9_]{0,24}(?:pass(?:word|wd)?|pwd)"""
-                r"""["']?\s*[:=]\s*["']([^"'\n]{1,80})["']""")
-# 兼容 username/password 正反序
+# 凭据规则（要求键名引号成对闭合，避免跨三元表达式/字符串边界误匹配压缩 JS 代码）
+_USER_KEY_PAT = r"""(?:["'][A-Za-z0-9_]{0,24}(?:user(?:name)?|login(?:name)?|account|service_account|client_id)["']|\b[A-Za-z0-9_]{0,24}(?:user(?:name)?|login(?:name)?|account|service_account|client_id)\b)"""
+_PASS_KEY_PAT = r"""(?:["'][A-Za-z0-9_]{0,24}(?:pass(?:word|wd)?|pwd)["']|\b[A-Za-z0-9_]{0,24}(?:pass(?:word|wd)?|pwd)\b)"""
+_USER_ASSIGN = _USER_KEY_PAT + r"""\s*[:=]\s*(?:
+    "([^"\r\n]{1,80})"
+    |'([^'\r\n]{1,80})'
+)"""
+_PASS_ASSIGN = _PASS_KEY_PAT + r"""\s*[:=]\s*(?:
+    "([^"\r\n]{1,80})"
+    |'([^'\r\n]{1,80})'
+)"""
 _CRED_PAIR = re.compile(
-    r"(?is)(?:%s\s*[,;]\s*%s)|(?:%s\s*[,;]\s*%s)"
+    r"(?isx)(?:%s\s*[,;]\s*%s)|(?:%s\s*[,;]\s*%s)"
     % (_USER_ASSIGN, _PASS_ASSIGN, _PASS_ASSIGN, _USER_ASSIGN))
-_PASS_ONE = re.compile(r"(?is)" + _PASS_ASSIGN)
+_PASS_ONE = re.compile(r"(?isx)" + _PASS_ASSIGN)
 
 # 对象字面量中的 account + key 配对
 _OBJ_LITERAL_RE = re.compile(r"\{[^{}]{8,600}\}", re.S)
@@ -399,12 +384,14 @@ _PUBLIC_OR_PLACEHOLDER_KEY_RE = re.compile(
 )
 
 _KEY_ASSIGN = re.compile(
-    r"""(?is)\b[A-Za-z0-9_]{0,24}(?:api[_-]?key|apikey|access[_-]?key|secret[_-]?key"""
+    r"""(?is)(?:["'][A-Za-z0-9_]{0,24}(?:api[_-]?key|apikey|access[_-]?key|secret[_-]?key"""
     r"""|client[_-]?secret|private[_-]?key|auth[_-]?token|access[_-]?token"""
-    r"""|api[_-]?token|bearer[_-]?token)\b["']?\s*[:=]\s*["']([^"'\n]{6,200})["']""")
+    r"""|api[_-]?token|bearer[_-]?token)["']|\b[A-Za-z0-9_]{0,24}(?:api[_-]?key|apikey|access[_-]?key|secret[_-]?key"""
+    r"""|client[_-]?secret|private[_-]?key|auth[_-]?token|access[_-]?token"""
+    r"""|api[_-]?token|bearer[_-]?token)\b)\s*[:=]\s*(?:"([^"\r\n]{6,200})"|'([^'\r\n]{6,200})')""")
 # 过滤以 / 开头的路由值
 _GENERIC_SECRET = re.compile(
-    r"""(?is)\b(?:secret|token)\b["']?\s*[:=]\s*["']([A-Za-z0-9_\-.]{12,200})["']""")
+    r"""(?is)(?:["'](?:secret|token)["']|\b(?:secret|token)\b)\s*[:=]\s*(?:"([A-Za-z0-9_\-.]{12,200})"|'([A-Za-z0-9_\-.]{12,200})')""")
 
 _SOURCE_MAP_RE = re.compile(
     r"""(?:/[#@]\s*sourceMappingURL\s*=\s*([^\s*'"]+)|/\*[#@]\s*sourceMappingURL\s*=\s*([^\s*]+)\s*\*/)""")
@@ -488,6 +475,33 @@ def _is_path_like(v):
         r"[A-Za-z0-9_.\-]+(?:/[A-Za-z0-9_.\-{}<>:%]+)+", v))
 
 
+_JS_NOISE_LITERAL_VALUES = frozenset({
+    "undefined", "null", "true", "false", "none",
+    "text", "password", "email", "username", "hidden", "number", "tel", "url",
+    "submit", "button", "reset", "search", "checkbox", "radio", "file",
+    "same-origin", "cross-origin", "include", "omit", "cors", "no-cors",
+    "authorization", "bearer", "basic", "digest", "utf-8", "html", "json",
+})
+_JS_UPPER_CONST_RE = re.compile(r"^[A-Z]{2,}(?:_[A-Z]{2,})+$")
+_JS_CODE_EXPR_RE = re.compile(
+    r"(?:createElement\s*\(|\bfunction\s*\(|=>|\.prototype\.|\{\$ref:|this\.[A-Za-z_$])"
+)
+
+
+def _is_js_noise_value(v):
+    if not isinstance(v, str):
+        return True
+    s = v.strip()
+    if not s or s.lower() in _JS_NOISE_LITERAL_VALUES:
+        return True
+    if _is_path_like(s) or _JS_UPPER_CONST_RE.fullmatch(s) or _JS_CODE_EXPR_RE.search(s):
+        return True
+    if any(ch in s for ch in ("(", ")", "{", "}", ";")):
+        if s.count("(") != s.count(")") or s.count("{") != s.count("}") or ";" in s:
+            return True
+    return False
+
+
 def _extract_credentials(text, file_hint=""):
     """提取凭据规则命中（username/password 配对与密钥模式），保留原值供后续验证。"""
     out = []
@@ -501,17 +515,19 @@ def _extract_credentials(text, file_hint=""):
             out.append(item)
 
     for m in _CRED_PAIR.finditer(text):
-        if m.group(1) and m.group(2):
-            u, p = m.group(1).strip(), m.group(2).strip()
+        u1 = m.group(1) or m.group(2)
+        p1 = m.group(3) or m.group(4)
+        p2 = m.group(5) or m.group(6)
+        u2 = m.group(7) or m.group(8)
+        if u1 and p1:
+            u, p = u1.strip(), p1.strip()
         else:
-            p, u = m.group(3).strip(), m.group(4).strip()
+            p, u = (p2 or "").strip(), (u2 or "").strip()
         if not u or not p:
             continue
-        # 跳过占位或取值表达式
         if any(s in (u + p) for s in ("${", "{{", "EXPR")):
             continue
-        # 跳过路径形态值
-        if _is_path_like(u) or _is_path_like(p):
+        if _is_js_noise_value(u) or _is_js_noise_value(p):
             continue
         add({"kind": "username_password", "username": u[:60], "password": p[:60]})
         taken.append((m.start(), m.end()))
@@ -519,10 +535,10 @@ def _extract_credentials(text, file_hint=""):
     for m in _PASS_ONE.finditer(text):
         if any(a <= m.start() < b for a, b in taken):
             continue
-        val = m.group(1).strip()
+        val = (m.group(1) or m.group(2) or "").strip()
         if len(val) < 2 or any(s in val for s in ("${", "{{")):
             continue
-        if _is_path_like(val):                 # 跳过路径形态值
+        if _is_js_noise_value(val):
             continue
         add({"kind": "password", "value": val[:60]})
 
@@ -538,7 +554,7 @@ def _extract_credentials(text, file_hint=""):
             continue
         if any(s in (acct + kval) for s in ("${", "{{", "EXPR")):
             continue
-        if _is_path_like(acct) or _is_path_like(kval):
+        if _is_js_noise_value(acct) or _is_js_noise_value(kval):
             continue
         if _PUBLIC_OR_PLACEHOLDER_KEY_RE.search(kval):
             continue
@@ -551,14 +567,14 @@ def _extract_credentials(text, file_hint=""):
         add(item)
 
     for m in _KEY_ASSIGN.finditer(text):
-        val = m.group(1).strip()
-        if _is_path_like(val) or " " in val or _PUBLIC_OR_PLACEHOLDER_KEY_RE.search(val):
+        val = (m.group(1) or m.group(2) or "").strip()
+        if _is_js_noise_value(val) or " " in val or _PUBLIC_OR_PLACEHOLDER_KEY_RE.search(val):
             continue
         add({"kind": "api_key", "value": val[:120]})
 
     for m in _GENERIC_SECRET.finditer(text):
-        val = m.group(1).strip()
-        if _is_path_like(val) or val.lower() in ("undefined", "null", "true", "false"):
+        val = (m.group(1) or m.group(2) or "").strip()
+        if _is_js_noise_value(val):
             continue
         add({"kind": "secret", "value": val[:120]})
 

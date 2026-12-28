@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""run_python 与 run_verify_script：子进程隔离与作用域/速率受控的代码执行器。"""
+"""run_verify_script：子进程隔离与作用域/速率受控的验证脚本执行器。"""
+import copy as _copy_mod
 import json
 import os
 import re
@@ -17,145 +18,12 @@ import audit as _audit
 import guard as _guard
 import parsers as _parsers
 
-DEFAULT_TIMEOUT = 8
-MAX_TIMEOUT = 30
 MAX_OUTPUT = 1800          # 小于 parsers.compact() 的 2400 总预算
-
-# 注入用户代码前的网络禁用 prelude，拦截 socket 操作。
-_PRELUDE = textwrap.dedent('''
-    # === run_python：网络已禁用（安全边界，勿改） ===
-    import socket as _sock
-
-    class _NetBlocked(RuntimeError):
-        pass
-
-    def _msg(*_a, **_k):
-        raise _NetBlocked(
-            "网络访问在 run_python 中被禁用。"
-            "要访问目标请改用 http_request 工具 —— 它受作用域检查约束。"
-        )
-
-    # ★ 只瘫「连接」，不替换 socket 类本身。
-    #   早先试过 `socket.socket = _msg`，结果打断 stdlib 的
-    #   `class SSLSocket(socket)` —— import ssl 直接炸成 TypeError，
-    #   拦截是拦住了，但报错信息让模型完全看不懂发生了什么。
-    #   保持类不变、只毒化 connect，既拦得住又报得清。
-    _sock.socket.connect = _msg
-    _sock.socket.connect_ex = _msg
-    _sock.create_connection = _msg
-    # === prelude 结束 ===
-''')
-
-
-PYTHON_SPEC = {
-    "type": "function",
-    "function": {
-        "name": "run_python",
-        "description": (
-            "在本机执行一小段 Python 代码并返回 stdout。用于**本地计算**："
-            "算 HMAC/JWT 签名、base64/URL 编码、哈希、构造 payload、解析格式化数据等。"
-            "**网络被禁用** —— 要访问目标请用 http_request。"
-            "无第三方库保证（标准库可用）。超时 8 秒、输出上限 1800 字符。"
-        ),
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "code": {
-                    "type": "string",
-                    "description": ("要执行的 Python 源码。用 print() 输出结果 —— "
-                                    "不 print 就没有返回值。"),
-                },
-                "timeout": {
-                    "type": "integer",
-                    "description": "超时秒数（默认 8，上限 30）",
-                },
-            },
-            "required": ["code"],
-        },
-    },
-}
-
-
-def enabled() -> bool:
-    """是否需要显式开启（默认关）。"""
-    return os.environ.get("FX_ALLOW_EXEC") == "1"
 
 
 def _clip(s: str, n: int) -> str:
     s = s or ""
     return s if len(s) <= n else s[:n] + "…[TRUNCATED]"
-
-
-def run_python(args: dict) -> dict:
-    """执行用户代码。**永不抛异常** —— 失败一律返回 {"error": ...}。"""
-    if not enabled():
-        return {"error": "run_python 未启用（需设置 FX_ALLOW_EXEC=1）"}
-
-    if not isinstance(args, dict):
-        return {"error": "参数必须是对象"}
-
-    code = args.get("code")
-    if not isinstance(code, str) or not code.strip():
-        return {"error": "code 必须是非空字符串"}
-    if len(code) > 8000:
-        return {"error": f"代码过长（{len(code)} > 8000 字符）"}
-
-    tmo = args.get("timeout", DEFAULT_TIMEOUT)
-    if isinstance(tmo, bool) or not isinstance(tmo, int):
-        return {"error": "timeout 必须是整数"}
-    tmo = max(1, min(tmo, MAX_TIMEOUT))
-
-    tmpdir = tempfile.mkdtemp(prefix="rpy_")
-    path = os.path.join(tmpdir, "snippet.py")
-    try:
-        with open(path, "w", encoding="utf-8") as f:
-            f.write(_PRELUDE)
-            f.write("\n")
-            f.write(code)
-            f.write("\n")
-
-        env = {
-            "PATH": "/usr/bin:/bin",
-            "HOME": tmpdir,
-            "TMPDIR": tmpdir,
-            "PYTHONIOENCODING": "utf-8",
-            "PYTHONDONTWRITEBYTECODE": "1",
-            # 不透传 FX_* 与代理变量，避免向用户代码泄露作业配置
-        }
-
-        proc = subprocess.run(
-            [sys.executable, "-I", "-S", path],
-            cwd=tmpdir, env=env, timeout=tmo,
-            capture_output=True,
-        )
-        out = proc.stdout.decode("utf-8", "replace")
-        err = proc.stderr.decode("utf-8", "replace")
-
-        res = {
-            "ok": proc.returncode == 0,
-            "returncode": proc.returncode,
-            "stdout": _clip(out, MAX_OUTPUT),
-        }
-        if err.strip():
-            # 将网络禁用异常转为可操作提示
-            if "_NetBlocked" in err or "网络访问在 run_python 中被禁用" in err:
-                res["error"] = ("代码尝试访问网络，被安全边界拦截。"
-                                "请改用 http_request 工具（它受作用域检查约束）。")
-            else:
-                res["stderr"] = _clip(err, MAX_OUTPUT)
-        if not res.get("stdout") and not res.get("stderr") and proc.returncode == 0:
-            res["note"] = "代码没有输出。用 print() 才能看到结果。"
-        return res
-
-    except subprocess.TimeoutExpired:
-        return {"error": f"执行超时（>{tmo}s），已终止"}
-    except Exception as e:
-        return {"error": f"{type(e).__name__}: {str(e)[:150]}"}
-    finally:
-        try:
-            shutil.rmtree(tmpdir, ignore_errors=True)
-        except Exception:
-            pass
 
 
 # 受作用域与速率限制的验证脚本执行器
@@ -164,7 +32,6 @@ MAX_VERIFY_TIMEOUT = 30
 MAX_VERIFY_REQUESTS = 60
 FOCUS_EXTRACTION_MAX_VERIFY_REQUESTS = 96
 HARD_MAX_VERIFY_REQUESTS = 100
-import copy as _copy_mod
 MAX_VERIFY_RPS = 20.0
 _DEFAULT_CTF_FLAG_RE = _parsers.DEFAULT_CTF_FLAG_SHAPE_PATTERN
 
@@ -1509,28 +1376,3 @@ def _run_verify_script_inner(
                 pass
     except Exception as exc:                                      # noqa: BLE001
         return _ret(ok=False, blocked=False, reason=f"runner_error:{type(exc).__name__}")
-
-
-if __name__ == "__main__":
-    os.environ["FX_ALLOW_EXEC"] = "1"
-    import hashlib
-    import hmac
-    import base64
-
-    cases = [
-        ("HMAC 签名（V2 的卡点）", {
-            "code": 'import hmac,hashlib,base64\n'
-                    'k=b"secret"\n'
-                    'm=b"header.payload"\n'
-                    's=base64.urlsafe_b64encode(hmac.new(k,m,hashlib.sha256).digest()).rstrip(b"=").decode()\n'
-                    'print(s)\n'}),
-        ("网络应被拦截", {"code": "import urllib.request as u\nu.urlopen('http://127.0.0.1:1/')"}),
-        ("死循环应超时", {"code": "while True: pass", "timeout": 2}),
-        ("无输出要提示", {"code": "x = 1"}),
-        ("异常要回 stderr", {"code": "raise ValueError('boom')"}),
-        ("畸形入参", "not-a-dict"),
-    ]
-    for name, arg in cases:
-        r = run_python(arg)
-        flag = "✅" if isinstance(r, dict) else "❌"
-        print(f"{flag} {name:<22} → {str(r)[:110]}")

@@ -15,6 +15,7 @@ import os
 import re
 import sys
 import tempfile
+import threading
 import time
 import traceback
 import urllib.parse
@@ -188,11 +189,32 @@ _DERIVED_UI_PLACEHOLDER_VALUES = frozenset({
     "submit", "login", "sign in", "signin", "register", "search",
     "reset", "cancel", "button", "ok", "send", "query",
     "true", "false", "null", "none", "undefined", "<redacted>",
+    "text", "html", "json", "xml", "plain", "utf-8", "utf8", "charset",
+    "password", "username", "email", "hidden", "number", "checkbox", "radio", "file",
+    "same-origin", "cross-origin", "include", "omit", "cors", "no-cors",
+    "authorization", "bearer", "basic", "digest", "localhost",
 })
+_UPPER_ENUM_CONST_RE = re.compile(r"^[A-Z]{2,}(?:_[A-Z]{2,})+$")
+_PURE_PATH_VALUE_RE = re.compile(r"^/[A-Za-z0-9_./\-{}<>:]{1,180}$")
+_JS_SYNTAX_NOISE_RE = re.compile(
+    r"(?:createElement\s*\(|\bfunction\s*\(|=>|\.prototype\.|\{\$ref:|this\.[A-Za-z_$]|[)};]\s*(?:return|var|let|const|if|for)\b)"
+)
+
+
+def _is_ip_literal(text: str) -> bool:
+    s = str(text or "").strip().strip("[]")
+    if not s:
+        return False
+    try:
+        import ipaddress
+        ipaddress.ip_address(s)
+        return True
+    except ValueError:
+        return False
 
 
 def is_derived_placeholder_value(value) -> bool:
-    """判断派生材料值是否为通用 UI 控件文案或占位字面量（零靶场词）。"""
+    """判断派生材料值是否为通用 UI 控件文案、协议保留词、代码残片或占位字面量（零靶场词）。"""
     if not isinstance(value, str):
         return True
     vs = value.strip()
@@ -203,6 +225,15 @@ def is_derived_placeholder_value(value) -> bool:
         return True
     if len(vl) < 3 and vl.isalpha():
         return True
+    if _PURE_PATH_VALUE_RE.fullmatch(vs) or _is_ip_literal(vs):
+        return True
+    if _UPPER_ENUM_CONST_RE.fullmatch(vs):
+        return True
+    if _JS_SYNTAX_NOISE_RE.search(vs):
+        return True
+    if any(ch in vs for ch in ("(", ")", "{", "}", ";")):
+        if vs.count("(") != vs.count(")") or vs.count("{") != vs.count("}") or ";" in vs:
+            return True
     return False
 
 
@@ -284,6 +315,8 @@ def record_derived_artifact(rundir, artifact, *, target_origin=None):
     val_clean = val.strip()
     if is_derived_placeholder_value(val_clean):
         raise ValueError("derived artifact value rejected as UI control or placeholder")
+    if (_is_ip_literal(name) or name.lower() == "localhost") and val_clean.isdigit():
+        raise ValueError("derived artifact rejected as host:port pair")
     fp = _hashlib.sha256(val_clean.encode("utf-8")).hexdigest()[:16]
 
     try:
@@ -980,15 +1013,41 @@ def _normalize_working_memory_entry(root_id: str, raw: dict | None, patch: dict 
     }
 
 
+_STORE_RAW_CACHE_LOCK = threading.Lock()
+_STORE_RAW_CACHE: dict[str, tuple[tuple[int, int], dict]] = {}
+
+
+def _read_cached_dict_store(rundir: str, name: str) -> dict | None:
+    """按文件 (mtime_ns, size) 缓存只读顶层 JSON 字典，避免单轮 N 个任务重复解析全量状态文件。"""
+    if not rundir or not isinstance(rundir, str):
+        return None
+    path = os.path.join(rundir, FILES[name])
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    sig = (st.st_mtime_ns, st.st_size)
+    with _STORE_RAW_CACHE_LOCK:
+        hit = _STORE_RAW_CACHE.get(path)
+        if hit is not None and hit[0] == sig:
+            return hit[1]
+    try:
+        raw = read(rundir, name)
+    except Exception:                                             # noqa: BLE001
+        return None
+    if not isinstance(raw, dict):
+        return None
+    with _STORE_RAW_CACHE_LOCK:
+        if len(_STORE_RAW_CACHE) >= 32:
+            _STORE_RAW_CACHE.clear()
+        _STORE_RAW_CACHE[path] = (sig, raw)
+    return raw
+
+
 def load_working_memory(rundir: str) -> dict:
     """读取并清洗 working_memory；文件缺失、损坏或顶层非 dict 时返回空结构，永不抛异常。"""
     empty = {"schema_version": 1, "updated_at": "", "tasks": {}}
-    if not rundir or not isinstance(rundir, str):
-        return empty
-    try:
-        raw = read(rundir, "working_memory")
-    except Exception:                                             # noqa: BLE001
-        return empty
+    raw = _read_cached_dict_store(rundir, "working_memory")
     if not isinstance(raw, dict):
         return empty
     raw_tasks = raw.get("tasks")
@@ -1011,13 +1070,28 @@ def load_working_memory(rundir: str) -> dict:
 
 
 def get_task_working_memory(rundir: str, root_task_id: str) -> dict | None:
-    """读取单个 root_task_id 的归一化工作记忆字典；不存在返回 None。"""
+    """按单键 O(1) 读取指定 root_task_id 的归一化工作记忆字典，避免对全部任务重复正则脱敏。"""
     rid = root_task_id_of(root_task_id)
     if not rid:
         return None
-    store = load_working_memory(rundir)
-    entry = store["tasks"].get(rid)
-    return dict(entry) if isinstance(entry, dict) else None
+    raw = _read_cached_dict_store(rundir, "working_memory")
+    if not isinstance(raw, dict):
+        return None
+    raw_tasks = raw.get("tasks")
+    if not isinstance(raw_tasks, dict):
+        return None
+    matched = raw_tasks.get(rid)
+    if not isinstance(matched, dict):
+        for k, v in raw_tasks.items():
+            if isinstance(k, str) and isinstance(v, dict) and root_task_id_of(k) == rid:
+                matched = v
+                break
+    if not isinstance(matched, dict):
+        return None
+    norm = _normalize_working_memory_entry(rid, matched)
+    if isinstance(matched.get("updated_at"), str) and matched["updated_at"]:
+        norm["updated_at"] = matched["updated_at"]
+    return norm
 
 
 def update_task_working_memory(rundir: str, root_task_id: str, patch: dict) -> dict:
@@ -1573,12 +1647,7 @@ def _normalize_origin_blackboard(origin: str, existing: dict | None, patch: dict
 def load_site_blackboard(rundir: str) -> dict:
     """读取并清洗 site_blackboard.json；缺失、损坏或非 dict 时返回空结构，永不抛异常。"""
     empty = {"schema_version": 1, "updated_at": "", "origins": {}}
-    if not rundir or not isinstance(rundir, str):
-        return empty
-    try:
-        raw = read(rundir, "site_blackboard")
-    except Exception:                                             # noqa: BLE001
-        return empty
+    raw = _read_cached_dict_store(rundir, "site_blackboard")
     if not isinstance(raw, dict):
         return empty
     raw_origins = raw.get("origins")
@@ -1601,13 +1670,30 @@ def load_site_blackboard(rundir: str) -> dict:
 
 
 def get_origin_blackboard(rundir: str, origin_or_url: str) -> dict:
-    """按 canonical origin 读取同源黑板快照；非法或跨源绝不串用。"""
+    """按 canonical origin O(1) 读取同源黑板快照；非法或跨源绝不串用。"""
     norm_o = _contracts.url_origin(origin_or_url) if isinstance(origin_or_url, str) else None
     if not norm_o or not site_blackboard_enabled():
         return _empty_origin_blackboard(norm_o or "")
-    store = load_site_blackboard(rundir)
-    entry = store["origins"].get(norm_o)
-    return dict(entry) if isinstance(entry, dict) else _empty_origin_blackboard(norm_o)
+    raw = _read_cached_dict_store(rundir, "site_blackboard")
+    if not isinstance(raw, dict):
+        return _empty_origin_blackboard(norm_o)
+    raw_origins = raw.get("origins")
+    if not isinstance(raw_origins, dict):
+        return _empty_origin_blackboard(norm_o)
+    merged: dict | None = None
+    last_upd = ""
+    for k, v in raw_origins.items():
+        if not isinstance(k, str) or not isinstance(v, dict):
+            continue
+        if _contracts.url_origin(k) == norm_o:
+            merged = _normalize_origin_blackboard(norm_o, merged, v)
+            if isinstance(v.get("updated_at"), str) and v["updated_at"]:
+                last_upd = v["updated_at"]
+    if merged is None:
+        return _empty_origin_blackboard(norm_o)
+    if last_upd:
+        merged["updated_at"] = last_upd
+    return merged
 
 
 def update_site_blackboard(rundir: str, origin_or_url: str, patch: dict) -> dict:
@@ -1621,14 +1707,21 @@ def update_site_blackboard(rundir: str, origin_or_url: str, patch: dict) -> dict
         base = cur if isinstance(cur, dict) else {}
         raw_origins = base.get("origins")
         origins: dict[str, dict] = {}
+        existing_target: dict | None = None
         if isinstance(raw_origins, dict):
             for k, v in raw_origins.items():
                 if not isinstance(k, str) or not isinstance(v, dict):
                     continue
                 ko = _contracts.url_origin(k)
-                if ko:
-                    origins[ko] = _normalize_origin_blackboard(ko, origins.get(ko), v)
-        origins[norm_o] = _normalize_origin_blackboard(norm_o, origins.get(norm_o), safe_patch)
+                if not ko:
+                    continue
+                if ko == norm_o:
+                    existing_target = _normalize_origin_blackboard(ko, existing_target, v)
+                elif ko not in origins:
+                    origins[ko] = v
+                else:
+                    origins[ko] = _normalize_origin_blackboard(ko, origins[ko], v)
+        origins[norm_o] = _normalize_origin_blackboard(norm_o, existing_target, safe_patch)
         return {"schema_version": 1, "updated_at": now(), "origins": origins}
 
     try:

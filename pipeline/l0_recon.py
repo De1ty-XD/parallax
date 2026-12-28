@@ -592,10 +592,6 @@ _DETAIL_EXCLUDED_COLLECTIONS = frozenset({
     "document", "documents", "download", "downloads",
     "upload", "uploads", "blob", "blobs", "media", "asset", "assets",
 })
-_DETAIL_REQUIRED_FIELDS = ("team", "tenant", "org", "organization")
-_DETAIL_ID_KEYS = ("id", "project_id", "workspace_id", "org_id", "parent_id")
-_DETAIL_KEEP_KEYS = _DETAIL_ID_KEYS + _DETAIL_REQUIRED_FIELDS + ("public",)
-_DETAIL_KEEP_SET = frozenset(_DETAIL_KEEP_KEYS)
 _DETAIL_FORBIDDEN_KEYS = frozenset({
     "filename", "file_name", "original_filename", "original_name",
     "attachment_name", "mime_type", "content_disposition",
@@ -758,92 +754,6 @@ def _contains_forbidden_detail_key(obj):
     return False
 
 
-def _valid_audit_detail_obj(obj):
-    """校验详情槽位的受控白名单结构：仅允许标识、租户归属与 public 布尔标记，绝不留存文件名/正文。"""
-    if not isinstance(obj, dict) or not obj or not set(obj.keys()) <= _DETAIL_KEEP_SET:
-        return False
-    tenants = [obj[k] for k in _DETAIL_REQUIRED_FIELDS if k in obj]
-    if not tenants or not all(isinstance(v, str) and _SAFE_ID_TOKEN_RE.fullmatch(v) for v in tenants):
-        return False
-    for k in _DETAIL_ID_KEYS:
-        if k in obj and not _valid_safe_scalar_id(obj[k]):
-            return False
-    if "public" in obj and type(obj["public"]) is not bool:
-        return False
-    return True
-
-
-def _valid_audit_detail(text):
-    """校验待落盘或读取的详情投影 JSON 字符串。"""
-    if not isinstance(text, str) or not text or len(text.encode("utf-8")) > AUDIT_BODY_MAX_BYTES:
-        return False
-    try:
-        parsed = json.loads(text, parse_constant=_reject_constant, object_pairs_hook=_unique_object)
-    except (ValueError, RecursionError):
-        return False
-    return _valid_audit_detail_obj(parsed)
-
-
-def _eligible_detail_body(method, url, status, raw, *, content_disposition=""):
-    """筛选并白名单投影单个 JSON 对象的父项目详情响应（不留存原文及任何文件名属性）：
-    排除文件/附件/下载类集合及含 filename/download_path 等属性键的响应，仅保留主键、租户归属与 public 标记。
-    """
-    if is_attachment_disposition(content_disposition):
-        return None
-    if (method or "").upper() != "GET" or type(status) is not int or status != 200:
-        return None
-    if not isinstance(raw, bytes) or not (1 <= len(raw) <= AUDIT_BODY_MAX_BYTES):
-        return None
-    try:
-        if not isinstance(url, str):
-            return None
-        path = urllib.parse.urlsplit(url).path
-        dm = _DETAIL_PATH_RE.match(path)
-        if not dm or dm.group(1).lower() in _DETAIL_EXCLUDED_COLLECTIONS:
-            return None
-        text = raw.decode("utf-8", errors="strict")
-        parsed = json.loads(text, parse_constant=_reject_constant,
-                            object_pairs_hook=_unique_object)
-        if not isinstance(parsed, dict) or not parsed:
-            return None
-        if _contains_forbidden_detail_key(parsed):
-            return None
-        if not any(isinstance(parsed.get(k), str) and _SAFE_ID_TOKEN_RE.fullmatch(parsed.get(k))
-                   for k in _DETAIL_REQUIRED_FIELDS):
-            return None
-        if auth.redact(parsed, preserve_identity=False) != parsed or auth.redact(text) != text:
-            return None
-        decoded = json.dumps(parsed, ensure_ascii=False, sort_keys=True)
-        if auth.redact(decoded) != decoded:
-            return None
-        projected = {}
-        for k in _DETAIL_ID_KEYS:
-            if k in parsed and parsed[k] is not None:
-                if not _valid_safe_scalar_id(parsed[k]):
-                    return None
-                projected[k] = parsed[k]
-        for k in _DETAIL_REQUIRED_FIELDS:
-            if k in parsed and parsed[k] is not None:
-                val = parsed[k]
-                if not isinstance(val, str) or not _SAFE_ID_TOKEN_RE.fullmatch(val):
-                    return None
-                projected[k] = val
-        if "public" in parsed and parsed["public"] is not None:
-            if type(parsed["public"]) is not bool:
-                return None
-            projected["public"] = parsed["public"]
-        if not _valid_audit_detail_obj(projected):
-            return None
-        proj_text = json.dumps(projected, ensure_ascii=False, sort_keys=True)
-        if len(proj_text.encode("utf-8")) > AUDIT_BODY_MAX_BYTES:
-            return None
-        if auth.redact(projected, preserve_identity=False) != projected or auth.redact(proj_text) != proj_text:
-            return None
-    except Exception:  # noqa: BLE001 任一解析、投影或脱敏检查失败，仅丢弃这份候选详情
-        return None
-    return proj_text
-
-
 def _has_audit_body(rec):
     """判断审计行是否已留存可解析的 200 完整内层 result_head.body。
     显式排除 detail 与 parent_list 专用 body_kind 标记槽位。
@@ -971,7 +881,6 @@ def _fetch_discovery(url, write_rec, note, *, endpoint=None, session=None, heade
     empty_body = b"" if raw_body else ""
     # 候选正文与投影父列表初值均为 None，仅在流完整读完且上下文正常退出、所有校验通过后才赋值。
     audit_body = None
-    audit_detail = None
     audit_parent_list = None
     # method 键在但值为 None 时 .get 默认值不生效。
     method = ((endpoint or {}).get("method") or "GET").upper()
@@ -1083,12 +992,8 @@ def _fetch_discovery(url, write_rec, note, *, endpoint=None, session=None, heade
         if retain_audit_body and not raw_body:
             audit_body = _eligible_audit_body(
                 method, url, status, raw, content_disposition=content_disposition)
-            # 详情端点存单对象正文，与列表正文分槽。
-            if audit_body is None:
-                audit_detail = _eligible_detail_body(
-                    method, url, status, raw, content_disposition=content_disposition)
             # 无参父列表仅存投影主键行（无 name/filename），与列表正文分槽。
-            if audit_body is None and audit_detail is None:
+            if audit_body is None:
                 audit_parent_list = _eligible_parent_list(
                     method, url, status, raw, content_disposition=content_disposition)
         return status, response_headers, body
@@ -1107,12 +1012,9 @@ def _fetch_discovery(url, write_rec, note, *, endpoint=None, session=None, heade
             breaker.release_if_unsettled(lease)
         meta = dict(endpoint or {})
         meta.pop("audit_body", None)
-        meta.pop("audit_detail", None)
         meta.pop("audit_parent_list", None)
         if audit_body is not None:
             meta["audit_body"] = audit_body
-        if audit_detail is not None:
-            meta["audit_detail"] = audit_detail
         if audit_parent_list is not None:
             meta["audit_parent_list"] = audit_parent_list
         write_rec(url, status, length, note, content_type=content_type,
@@ -1688,10 +1590,8 @@ def _source_endpoints(src, source):
         covered.append(m.span())
     try:
         import js_analysis as _jsa
-        strict_js = _jsa.js_strict_route_enabled()
         js_routes = _jsa.extract_js_routes(src)
     except Exception:                                             # noqa: BLE001
-        strict_js = os.environ.get("FX_L0_STRICT_JS_ROUTE", "1") != "0"
         js_routes = []
     for rt in js_routes:
         if not isinstance(rt, dict):
@@ -1731,35 +1631,28 @@ def _source_endpoints(src, source):
             line_end = raw_end if raw_end != -1 else len(src)
             method = "GET"
             has_method_token = False
-            if strict_js:
-                win_start = max(line_start, m.start() - 120)
-                win_end = min(line_end, m.end() + 120)
-                q_start, q_end = (
-                    _enclosing_quote_span(src, m.start(), m.end(), line_start, line_end)
-                    if rx is _PATH_IN_JS_RE else (m.start(), m.end())
-                )
-                valid_candidates = []
-                for t in _METHOD_RE.finditer(src, win_start, win_end):
-                    if t.end() <= m.start():
-                        eff_s = q_start if t.end() <= q_start else m.start()
-                        between = src[t.end():eff_s]
-                    elif t.start() >= m.end():
-                        eff_e = q_end if t.start() >= q_end else m.end()
-                        between = src[eff_e:t.start()]
-                    else:
-                        continue
-                    if _same_js_call_context(between):
-                        valid_candidates.append((len(between), abs(t.start() - m.start()), t))
-                if valid_candidates:
-                    has_method_token = True
-                    _, _, nearest = min(valid_candidates, key=lambda item: (item[0], item[1]))
-                    method = next(g for g in nearest.groups() if g)
-            else:
-                tokens = list(_METHOD_RE.finditer(src, line_start, line_end))
-                if tokens:
-                    has_method_token = True
-                    nearest = min(tokens, key=lambda t: abs(t.start() - m.start()))
-                    method = next(g for g in nearest.groups() if g)
+            win_start = max(line_start, m.start() - 120)
+            win_end = min(line_end, m.end() + 120)
+            q_start, q_end = (
+                _enclosing_quote_span(src, m.start(), m.end(), line_start, line_end)
+                if rx is _PATH_IN_JS_RE else (m.start(), m.end())
+            )
+            valid_candidates = []
+            for t in _METHOD_RE.finditer(src, win_start, win_end):
+                if t.end() <= m.start():
+                    eff_s = q_start if t.end() <= q_start else m.start()
+                    between = src[t.end():eff_s]
+                elif t.start() >= m.end():
+                    eff_e = q_end if t.start() >= q_end else m.end()
+                    between = src[eff_e:t.start()]
+                else:
+                    continue
+                if _same_js_call_context(between):
+                    valid_candidates.append((len(between), abs(t.start() - m.start()), t))
+            if valid_candidates:
+                has_method_token = True
+                _, _, nearest = min(valid_candidates, key=lambda item: (item[0], item[1]))
+                method = next(g for g in nearest.groups() if g)
             if path.endswith("/") and rx is _ROUTE_IN_JS_RE:
                 mc = re.match(
                     r"(?:\s*\+\s*|\s*\)?\s*\.\s*concat\s*\(\s*)([A-Za-z_$][\w$.]{0,40})",
@@ -3365,8 +3258,8 @@ def _jwt_subject_markers(token):
 
 
 def _js_auth_candidates(pages, origin):
-    """从内存 JS/内联脚本正文中提取高置信度登录账号或 Bearer/JWT（默认开，FX_L0_JS_AUTH=0 关）。"""
-    if os.environ.get("FX_L0_JS_AUTH", "1") == "0" or not isinstance(pages, dict):
+    """从内存 JS/内联脚本正文中提取高置信度登录账号或 Bearer/JWT。"""
+    if not isinstance(pages, dict):
         return []
     sources = []
     for url, body in (pages.get("script_bodies") or {}).items():
@@ -5259,8 +5152,8 @@ def _run(rundir, *, rounds=None, goal=None, import_burp=None, burp_url=None,
         return data.count(b"\n") + 1, True
 
     def _write_lead_rec(url, status, length, note, *, audit_body=None,
-                        audit_detail=None, audit_parent_list=None, **fields):
-        # 显式消费内部参数 audit_body / audit_detail / audit_parent_list，
+                        audit_parent_list=None, **fields):
+        # 显式消费内部参数 audit_body / audit_parent_list，
         # 仅写入内层 result_head，绝不污染外层字段。
         base_rec = {"event": "tool_call", "tool": "http_request",
                     "method": "GET", "url": url, "round": 0, "ok": True,
@@ -5272,8 +5165,6 @@ def _run(rundir, *, rounds=None, goal=None, import_burp=None, burp_url=None,
         inner_extra = None
         if isinstance(audit_body, str) and audit_body:
             inner_extra = {"body": audit_body}
-        elif _valid_audit_detail(audit_detail):
-            inner_extra = {"body": audit_detail, "body_kind": "detail", "detail_complete": True}
         elif _valid_audit_parent_list(audit_parent_list):
             inner_extra = {
                 "body_kind": "parent_list",

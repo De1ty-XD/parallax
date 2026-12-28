@@ -32,7 +32,6 @@ import urllib.parse
 
 import confidentiality
 import entities
-import governance
 import ownership
 import slot_asserts
 
@@ -102,6 +101,11 @@ def build_assertion_context(
             ),
             "content_type": str(resp.get("content_type") or ""),
             "body": str(resp.get("body") or ""),
+            **(
+                {"content_length": resp["content_length"]}
+                if isinstance(resp.get("content_length"), int) and not isinstance(resp.get("content_length"), bool)
+                else {}
+            ),
         },
         "baseline": baseline,
         "contrast": contrast,
@@ -762,150 +766,6 @@ def status_of(rec):
     """从审计记录严格提取合法 3 位 HTTP 状态码（复用 slot_asserts.extract_audit_status 单一真相源）。"""
     st = slot_asserts.extract_audit_status(rec)
     return st if isinstance(st, int) and st >= 0 else None
-
-
-def _evidence_score(rec):
-    """越大越好：2xx > 有 evidence_body > 非 2xx。"""
-    st = status_of(rec)
-    good = 1 if (st is not None and 200 <= st < 400) else 0
-    has_ev = 1 if rec.get("evidence_body") else 0
-    return (good, has_ev)
-
-
-
-def _target_family(tgt, validate_mod):
-    """从 finding.target 抽取用于证据升级扫描的 (host, paths) 路径族。
-
-    复用 `validate._parse_finding_target` 解析路径（天然截断占位符与花括号集合）；
-    无法解析时返回空结果。
-    """
-    try:
-        ft = validate_mod._parse_finding_target(tgt)
-    except Exception:                                             # noqa: BLE001
-        return "", []
-    return ft.get("host") or "", [p for p in (ft.get("paths") or []) if p]
-
-
-def _record_path(rec):
-    """从一条 tool_call 记录的 args 里取出它实际打到的路径。"""
-    try:
-        a = json.loads(rec.get("args") or "{}")
-    except Exception:                                             # noqa: BLE001
-        return ""
-    if not isinstance(a, dict):
-        return ""
-    u = a.get("url") or a.get("target") or a.get("endpoint") or ""
-    if not isinstance(u, str) or not u:
-        return ""
-    try:
-        return urllib.parse.urlparse(u).path or "/"
-    except Exception:                                             # noqa: BLE001
-        return ""
-
-
-def _named_in_finding(rec, finding):
-    """判断记录路径是否在 finding 文本中被明确引用（至少两段、长度 ≥ 6，避免泛化短路径误配）。"""
-    path = _record_path(rec)
-    if not path or len(path) < 6 or path.count("/") < 2:
-        return False
-    blob = " ".join(str(finding.get(k) or "")
-                    for k in ("evidence", "title", "target", "description"))
-    return path in blob
-
-
-def find_best_evidence(finding, records, validate_mod=None):
-    """找出支撑该 finding 的**最佳**证据调用。
-
-    先用 `validate.find_evidence()` 拿到契约意义上的那条，
-    再在同一目标下扫描**更优**的调用（2xx 优先、有 evidence_body 优先）。
-    """
-    if validate_mod is None:
-        try:
-            import validate as validate_mod       # noqa: PLC0415
-        except ImportError:
-            return None
-    try:
-        first = validate_mod.find_evidence(finding, records)
-    except Exception:                                            # noqa: BLE001
-        return None
-    if first is None:
-        return None
-    best, best_score = first, _evidence_score(first)
-    # 若模型在 title/evidence 点名了同路径或更具体子路径且评分不劣，则优先采用点名记录
-    _best_path = _record_path(best)
-    _named = [
-        _r for _r in records
-        if isinstance(_r, dict) and _r.get("event") == "tool_call"
-        and _named_in_finding(_r, finding)
-        and _best_path and (_rp := _record_path(_r))
-        and (_rp == _best_path or _rp.startswith(_best_path))
-    ]
-    if _named:
-        _named.sort(key=_evidence_score, reverse=True)
-        _ns = _evidence_score(_named[0])
-        if _ns >= best_score:
-            best, best_score = _named[0], _ns
-
-    if best_score[0] == 1 and best_score[1] == 1:
-        return best
-
-    tgt = str(finding.get("target") or "")
-    _fam_host, _fam_paths = _target_family(tgt, validate_mod)
-    if not _fam_paths and not _fam_host:
-        return best
-
-    def _compatible(rec, ref):
-        if not rec.get("ok"):
-            return False
-        if (rec.get("tool") or "") != (ref.get("tool") or ""):
-            return False
-        try:
-            ra = json.loads(rec.get("args") or "{}")
-            fa = json.loads(ref.get("args") or "{}")
-        except Exception:                                        # noqa: BLE001
-            return False
-        if not isinstance(ra, dict) or not isinstance(fa, dict):
-            return False
-        if (ra.get("method") or "GET").upper() != (fa.get("method") or "GET").upper():
-            return False
-        ru = str(ra.get("url") or ra.get("base_url") or ra.get("target") or "")
-        fu = str(fa.get("url") or fa.get("base_url") or fa.get("target") or "")
-        if not ru or not fu:
-            return False
-        if urllib.parse.urlparse(ru).path != urllib.parse.urlparse(fu).path:
-            return False
-        return True
-
-    for r in records:
-        if not isinstance(r, dict) or r.get("event") != "tool_call":
-            continue
-        # 允许同分但被显式点名的记录参与候选替换
-        _rs = _evidence_score(r)
-        if _rs < best_score or (_rs == best_score
-                                and not _named_in_finding(r, finding)):
-            continue
-        # 按路径 family 过滤，避免子串误命中响应正文
-        if _fam_paths:
-            r_path = _record_path(r)
-            if not r_path or not any(validate_mod._path_match(p, r_path)
-                                     for p in _fam_paths):
-                continue
-        elif _fam_host:
-            try:
-                _a = json.loads(r.get("args") or "{}")
-                _ru = (_a.get("url") if isinstance(_a, dict) else "") or ""
-                r_host = validate_mod._host_of_url(_ru)
-            except Exception:                                     # noqa: BLE001
-                r_host = ""
-            if not r_host or not validate_mod._host_match(_fam_host, r_host):
-                continue
-        # 允许 finding 文本中显式点名的更具体子路径绕过精确路径限制
-        if not _compatible(r, best) and not _named_in_finding(r, finding):
-            continue
-        best, best_score = r, _evidence_score(r)
-        if best_score == (1, 1):
-            break
-    return best
 
 
 # 每类断言返回 (passed: bool, reason: str)，passed=False 仅表示证据不足以证实。
@@ -1582,10 +1442,6 @@ _XSS_NON_EXEC_CTX_REASON = (
 _XSS_BASELINE_REASON = "本次响应与基线均含该片段，可执行出现次数没有增加"
 
 
-def _xss_lexical_ctx_enabled() -> bool:
-    return os.environ.get("FX_XSS_LEXICAL_CTX", "1").strip() != "0"
-
-
 def _is_ascii_alpha(ch: str) -> bool:
     return ("a" <= ch <= "z") or ("A" <= ch <= "Z")
 
@@ -2078,8 +1934,6 @@ def _assert_xss(ev, args, status, result_head="", *, context=None):
                 "响应缺少 Content-Type 且正文为 JSON（或截断 JSON），原样回显不足以证明反射型 XSS",
                 False)
 
-    use_lexical = _xss_lexical_ctx_enabled()
-
     # 路径 1：显式写后回读差分契约（stored XSS 写前基线 → 写入 → 写后回读）
     if wr is not None:
         before_raw = wr.get("before_body")
@@ -2104,24 +1958,16 @@ def _assert_xss(ev, args, status, result_head="", *, context=None):
         saw_non_exec_raw = False
         saw_baseline = False
         for frag in frags:
-            if use_lexical:
-                if _xss_fragment_in_executable_context(body_text, frag, baseline_body=before_body):
-                    rb_raw = wr.get("readback_url")
-                    rb_hint = rb_raw if isinstance(rb_raw, str) else ""
-                    suffix = f"（回读页 {rb_hint}）" if rb_hint else ""
-                    return True, "写后回读差分确认：payload 片段 %r 未编码回显%s" % (frag[:40], suffix)
-                if frag in body_text:
-                    if frag in before_body and _xss_fragment_in_executable_context(body_text, frag):
-                        saw_baseline = True
-                    else:
-                        saw_non_exec_raw = True
-            elif frag in body_text:
-                if before_body and body_text.count(frag) <= before_body.count(frag):
-                    continue
+            if _xss_fragment_in_executable_context(body_text, frag, baseline_body=before_body):
                 rb_raw = wr.get("readback_url")
                 rb_hint = rb_raw if isinstance(rb_raw, str) else ""
                 suffix = f"（回读页 {rb_hint}）" if rb_hint else ""
                 return True, "写后回读差分确认：payload 片段 %r 未编码回显%s" % (frag[:40], suffix)
+            if frag in body_text:
+                if frag in before_body and _xss_fragment_in_executable_context(body_text, frag):
+                    saw_baseline = True
+                else:
+                    saw_non_exec_raw = True
         if saw_baseline:
             return False, _XSS_BASELINE_REASON
         if saw_non_exec_raw:
@@ -2141,19 +1987,14 @@ def _assert_xss(ev, args, status, result_head="", *, context=None):
     for p in payloads:
         frags = _extract_xss_fragments(p)
         for frag in frags:
-            if use_lexical:
-                if _xss_fragment_in_executable_context(body_text, frag, baseline_body=base_body):
-                    return True, "payload 片段 %r 原样回显（未编码）" % frag[:40]
-                if frag in body_text:
-                    if frag in base_body and _xss_fragment_in_executable_context(body_text, frag):
-                        saw_baseline = True
-                    else:
-                        saw_non_exec_raw = True
-                    continue
-            elif frag in body_text:
-                if base_body and body_text.count(frag) <= base_body.count(frag):
-                    continue
+            if _xss_fragment_in_executable_context(body_text, frag, baseline_body=base_body):
                 return True, "payload 片段 %r 原样回显（未编码）" % frag[:40]
+            if frag in body_text:
+                if frag in base_body and _xss_fragment_in_executable_context(body_text, frag):
+                    saw_baseline = True
+                else:
+                    saw_non_exec_raw = True
+                continue
             enc = (frag.replace("<", "&lt;").replace(">", "&gt;")
                        .replace('"', "&quot;").replace("'", "&#"))
             if enc and enc in body_text:
@@ -2672,6 +2513,14 @@ def _idor_relationship(context, parsed):
         if not role_disabled and isinstance(viewer, dict) and owner_value is not None:
             decision, reason = _relationship_explains_access(
                 viewer, owner_value, obj, context.get("owner_team"))
+    elif parsed is None:
+        derived = _owner_from_siblings(context, None)
+        if derived is not None and not _is_redacted_value(derived[1]):
+            owner_field, owner_value = derived[0], derived[1]
+            context["owner_source"] = "sibling_collection:%s" % derived[2]
+            if not role_disabled and isinstance(viewer, dict):
+                decision, reason = _relationship_explains_access(
+                    viewer, owner_value, {}, context.get("owner_team"))
     _record_idor_relationship(context, owner_field, owner_value, decision, reason)
 
 
@@ -2872,15 +2721,6 @@ def _foreign_tenant_listing(records, args, viewer, my_team):
     return (("集合接口接受外部租户选择器 %s=%s（执行者属 %s），返回 %d 条含成员标识、"
              "无归属字段且带非摘要字段的记录 —— 跨租户目录读取"
              % (key, qteam, my_team, len(matches))), refs)
-
-
-def _custom_idor_check(ev, args, status, context=None):
-    """用户扩展槽（IDOR）：返回 (passed, reason, supported) 接管判定，或返回 None 走默认逻辑。
-
-    TODO(user): 可在此利用 context['actor'] / context['baseline'] / context['contrast']
-    实现「匿名可读敏感字段（无 owner 字段）」「同租户跨用户读取」等通用访问控制判据。
-    """
-    return None
 
 
 # 记录级归属判定接线（entities → _assert_idor）
@@ -3164,118 +3004,11 @@ def _judge_ambiguous_entities(ents, viewer, my_team, context):
     return (False, observed, True)
 
 
-def _s3b_idor_verdict(obj, owner_hit, me, viewer, my_team, conflicts, args, context):
-    """对象归属与操作授权结构化判定（当 context 提供 object_ownership 或 authz_rules 时启用）。"""
-    if not isinstance(context, dict):
-        return None
-    has_s3b = (context.get("object_ownership") is not None
-               or context.get("authz_rules") is not None)
-    if not has_s3b:
-        return None
-
-    own_spec = context.get("object_ownership") if isinstance(context.get("object_ownership"), dict) else {}
-    req = context.get("request") if isinstance(context.get("request"), dict) else {}
-    req_method = str(req.get("method") or (context.get("task") or {}).get("method") or "GET").upper()
-    req_url = str(req.get("url") or _extract_request_path(args, context=context) or "")
-
-    obj_id = None
-    for k in ("id", "object_id", "uuid", "key", "slug"):
-        v = obj.get(k) if isinstance(obj, dict) else None
-        if isinstance(v, (str, int)) and not isinstance(v, bool) and str(v).strip():
-            obj_id = str(v).strip()
-            break
-    if not obj_id and own_spec.get("object_id"):
-        obj_id = str(own_spec["object_id"]).strip()
-    if not obj_id and req_url:
-        obj_id = ownership.infer_object_id_from_url(req_url) or None
-
-    same_page = {
-        "object_id": obj_id,
-        "resource_type": own_spec.get("resource_type") or "object",
-        "owner": owner_hit[1] if owner_hit else own_spec.get("same_page_owner"),
-        "team": (_item_team(obj) if isinstance(obj, dict) else None) or own_spec.get("same_page_team"),
-        "record_ref": own_spec.get("record_ref") or "$",
-        "resource_path": req_url,
-    }
-    raw_mems = own_spec.get("collection_memberships")
-    memberships = list(raw_mems) if isinstance(raw_mems, (list, tuple)) else []
-    # 合并 sibling_ownership 中与本对象 ID 匹配的归属观测
-    sibling_sources = [context.get("ownership"), context.get("sibling_ownership")]
-    for src_idx in sibling_sources:
-        if not isinstance(src_idx, dict) or not obj_id:
-            continue
-        sib_entry = ownership.lookup_ownership_for_url(src_idx, req_url, object_id=obj_id)
-        if not isinstance(sib_entry, dict) and src_idx is context.get("sibling_ownership"):
-            sib_entry = src_idx.get(obj_id)
-        if isinstance(sib_entry, dict) and isinstance(sib_entry.get("observations"), list):
-            for obs in sib_entry["observations"]:
-                if isinstance(obs, dict) and obs.get("public") is True:
-                    continue
-                memberships.append(obs)
-
-    own_res = ownership.resolve_object_ownership(
-        same_page=same_page,
-        collection_memberships=memberships,
-        list_scope=own_spec.get("list_scope"),
-        expected_collection_scope=str(own_spec.get("expected_collection_scope") or ""),
-        resource_type=str(own_spec.get("resource_type") or "object"),
-        detail_observed_at=own_spec.get("detail_observed_at"),
-    )
-
-    resolved_owner = own_res.get("owner")
-    is_self = False
-    if resolved_owner and me:
-        is_self = _record_is_self_owner(
-            obj if isinstance(obj, dict) else {},
-            (owner_hit[0] if owner_hit else "owner", resolved_owner),
-            me, viewer, my_team,
-        )
-
-    actor = _actor_for_confidentiality(context, viewer)
-    op = ownership.operation_from_method(req_method)
-    op_scope = ownership.infer_operation_scope(
-        req_url, explicit_scope=own_spec.get("operation_scope"),
-    )
-    rules = context.get("authz_rules")
-    if rules is None and isinstance(context.get("authorization_basis"), dict):
-        rules = [context["authorization_basis"]]
-
-    eval_res = ownership.evaluate_operation_authz(
-        own_res,
-        rules or [],
-        actor,
-        operation=op,
-        operation_scope=op_scope,
-        resource_path=req_url,
-        is_same_owner=is_self,
-        conflicts=conflicts,
-    )
-    context["s3b_assessment"] = eval_res
-
-    tier = eval_res.get("tier")
-    observed = eval_res.get("observed") or ""
-    reason = eval_res.get("reason") or observed
-    expected = eval_res.get("expected")
-    missing = list(eval_res.get("missing") or [])
-    prop = {"expected": expected} if expected else {}
-
-    if tier == TIER_T3:
-        return True, reason, True, {"proposition": prop, "observed": observed}
-    if tier == TIER_EXPLAINED:
-        return False, reason, True, _tier_hint(TIER_EXPLAINED, [], observed, prop or None)
-    if tier == TIER_T2:
-        return False, reason, True, _tier_hint(TIER_T2, missing or ["缺少适用操作授权规则"], observed, prop or None)
-    return False, reason, True, _tier_hint(TIER_T1, [], observed, prop or None)
-
-
 def _assert_idor(ev, args, status, context=None):
     """IDOR 断言：基于记录级归一化逐条校验属主、租户与独立授权依据。
 
     区分单对象、集合、歧义与非结构化正文；归属未知或截断无有效记录时保守返回不足。
     """
-    custom = _custom_idor_check(ev, args, status, context=context)
-    if custom is not None:
-        return custom
     status = _status_of(status)
     if status is not None and status != 200:
         if status in _REJECT_STATUS:
@@ -3303,52 +3036,6 @@ def _assert_idor(ev, args, status, context=None):
     )
     basis = _authorization_basis_detail(context)
 
-    # 若 context 携带 object_governance，先于正文解析执行附件管辖判定
-    if isinstance(context, dict) and isinstance(context.get("object_governance"), dict):
-        gov_spec = context["object_governance"]
-        ev_text = entities._as_text(ev)
-        ct_gov = _response_content_type(context)
-        if ev_text.strip():
-            skip_gov, skip_why = slot_asserts._is_login_or_spa_or_error(ev_text, ct_gov)
-            if skip_gov:
-                return False, "附件端点返回非业务内容：%s" % skip_why, True, _explained_hint(skip_why)
-        else:
-            att_meta = gov_spec.get("attachment") if isinstance(gov_spec.get("attachment"), dict) else {}
-            raw_len = gov_spec.get("content_length") if gov_spec.get("content_length") is not None else att_meta.get("content_length")
-            has_len = isinstance(raw_len, int) and not isinstance(raw_len, bool) and raw_len > 0
-            has_dig = bool(gov_spec.get("content_digest") or att_meta.get("content_digest"))
-            if not has_len and not has_dig:
-                obs_empty = "附件响应正文为空且缺少有效内容长度/摘要观察，未证明实际取得附件内容"
-                return False, obs_empty, True, _tier_hint(TIER_T1, [], obs_empty)
-        req = context.get("request") if isinstance(context.get("request"), dict) else {}
-        req_method = str(req.get("method") or (context.get("task") or {}).get("method") or "GET").upper()
-        req_url = str(req.get("url") or _extract_request_path(args, context=context) or "")
-        actor_gov = _actor_for_confidentiality(context, viewer)
-        if my_team and not actor_gov.get("team"):
-            actor_gov["team"] = my_team
-        gov_res = governance.evaluate_attachment_governance(
-            gov_spec,
-            actor_gov,
-            operation=ownership.operation_from_method(req_method),
-            body=ev,
-            conflicts=conflicts,
-            resource_url=req_url,
-        )
-        context["s6_governance_assessment"] = gov_res
-        gtier = gov_res.get("tier")
-        gobs = gov_res.get("observed") or ""
-        greason = gov_res.get("reason") or gobs
-        gexp = gov_res.get("expected")
-        gmiss = list(gov_res.get("missing") or [])
-        gprop = {"expected": gexp} if gexp else {}
-        if gtier == TIER_T3:
-            return True, greason, True, {"proposition": gprop, "observed": gobs}
-        if gtier == TIER_EXPLAINED:
-            return False, greason, True, _tier_hint(TIER_EXPLAINED, [], gobs, gprop or None)
-        if gtier == TIER_T2:
-            return False, greason, True, _tier_hint(TIER_T2, gmiss or ["缺少附件管辖继承规则"], gobs, gprop or None)
-        return False, greason, True, _tier_hint(TIER_T1, [], gobs, gprop or None)
-
     ents = entities.normalize_entities(
         ev, content_type=_response_content_type(context))
     if isinstance(context, dict):
@@ -3364,6 +3051,15 @@ def _assert_idor(ev, args, status, context=None):
     fmt = ents.get("format")
 
     if state == "empty_body":
+        resp_meta = context.get("response") if isinstance(context, dict) and isinstance(context.get("response"), dict) else {}
+        raw_clen = resp_meta.get("content_length")
+        sib_owner = str((context or {}).get("owner_value") or "").strip() if isinstance(context, dict) else ""
+        if (
+            isinstance(raw_clen, int) and not isinstance(raw_clen, bool) and raw_clen > 0
+            and sib_owner and me and sib_owner.lower() != str(me).lower()
+        ):
+            obs_bin = "非空二进制/附件响应（content_length=%d），关联属主 %s 与执行者 %s 不同" % (raw_clen, sib_owner, me)
+            return (False, obs_bin, True, _tier_hint(TIER_T2, ["缺少非文本附件的独立读取授权规则"], obs_bin))
         reason = "响应正文为空，无法判断归属"
         return (False, reason, True, _tier_hint(TIER_T1, [], reason))
 
@@ -3445,9 +3141,6 @@ def _assert_idor(ev, args, status, context=None):
                     _explained_hint("public=true"))
 
         owner_hit = _effective_owner(obj)
-        s3b_res = _s3b_idor_verdict(obj, owner_hit, me, viewer, my_team, conflicts, args, context)
-        if s3b_res is not None:
-            return s3b_res
         if owner_hit is not None:
             owner_field, owner_val = owner_hit
             is_self = _record_is_self_owner(obj, owner_hit, me, viewer, my_team)
@@ -4047,13 +3740,8 @@ _UNAUTH_PRIV_ROLES = frozenset({"admin", "superadmin", "root", "staff", "owner"}
 
 
 def _b64url_json(seg):
-    try:
-        pad = "=" * ((4 - len(seg) % 4) % 4)
-        raw = base64.urlsafe_b64decode((seg + pad).encode("ascii"))
-        obj = json.loads(raw.decode("utf-8"))
-        return obj if isinstance(obj, dict) else None
-    except Exception:                                             # noqa: BLE001
-        return None
+    import http_common as _hc
+    return _hc.b64url_decode_json_dict(seg)
 
 
 def _request_headers_from(args, context=None):
@@ -4140,15 +3828,6 @@ def _has_sensitive_unauth_body(ev):
     return _has_protected(cls)
 
 
-def _custom_unauth_access_check(ev, args, status, context=None):
-    """用户扩展槽（unauth_access）：返回 (passed, reason, supported) 接管判定，或 None 走默认逻辑。
-
-    TODO(user): 可在此基于 context['response'] / context['actor'] 实现
-    「匿名/低权访问返回敏感字段（SSN/pass_hash/token）或导出数据」通用判据。
-    """
-    return None
-
-
 def _extract_request_path(args, context=None):
     url = slot_asserts._req_url_from(args, context)
     if not url:
@@ -4178,9 +3857,6 @@ def _auth_bypass_observation(ev, args, status):
 
 def _assert_unauth_access(ev, args, status, context=None):
     """未授权访问：拒绝将公开接口、已脱敏占位符或正常已认证访问误判为未授权访问。"""
-    custom = _custom_unauth_access_check(ev, args, status, context=context)
-    if custom is not None:
-        return custom
     ok, why = _auth_bypass_observation(ev, args, status)
     if not ok:
         return False, why, True
@@ -4968,20 +4644,7 @@ def _json_pointer(body, path):
     return body
 
 
-def _custom_state_change_check(ev, args, status, context=None):
-    """用户扩展槽（state_change）：返回 (passed, reason, supported) 接管判定，或 None 走默认逻辑。
-
-    TODO(user): 可在此读取 context['snapshots'] 与 context['task']['invariant_spec']
-    实现不依赖特定路径/字段名的通用状态机与幂等性断言。
-    """
-    return None
-
-
-_STATE_DIFF_VOLATILE_KEYS = frozenset({
-    "updated_at", "modified_at", "last_modified",
-    "timestamp", "ts", "server_time",
-    "request_id", "trace_id", "nonce",
-})
+_STATE_DIFF_VOLATILE_KEYS = slot_asserts._VOLATILE_KEYS
 
 
 def _strip_state_diff_volatile(obj):
@@ -5087,9 +4750,6 @@ def _assert_state_change(ev, args, status, context=None):
     每次尝试附 action_method、action_status、before_body、after_body。
     任务为开放字典，无需新增固定 schema；不自动推导身份或不变量。
     """
-    custom = _custom_state_change_check(ev, args, status, context=context)
-    if custom is not None:
-        return custom
     try:
         data = json.loads(args) if isinstance(args, str) else args
     except (TypeError, ValueError):
@@ -6462,13 +6122,18 @@ _ROUTER = {
 }
 
 
-# 用户自定义待实现断言扩展槽（默认空字典；未实现前保持 supported=False，实现后移入 _ROUTER）
+def _compile_dispatch_meta(fn):
+    sig = inspect.signature(fn)
+    params = sig.parameters
+    pos_params = [
+        p for p in params.values()
+        if p.name != "context"
+        and p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+    ]
+    return (len(pos_params) >= 4, "context" in params)
 
-def _slot_todo(kind):
-    return False, f"TODO: {kind} 断言待用户实现（已预留槽位）", False
 
-
-_USER_ASSERTION_SLOTS = {}
+_ROUTER_DISPATCH_META = {k: _compile_dispatch_meta(fn) for k, fn in _ROUTER.items()}
 
 
 _DISABLE_ENV_BY_KIND = {
@@ -6492,8 +6157,8 @@ def is_implemented(kind: str) -> bool:
 
 
 def has_assertion_slot(kind: str) -> bool:
-    """判断给定类型是否已注册正式断言或用户预留槽位（供 L2 预检放行采集）。"""
-    return is_implemented(kind) or kind in _ROUTER or kind in _USER_ASSERTION_SLOTS
+    """判断给定类型是否已注册正式断言（供 L2 预检放行采集）。"""
+    return is_implemented(kind) or kind in _ROUTER
 
 
 def assess_evidence(kind, evidence_body, request_args=None, status=None,
@@ -6534,10 +6199,6 @@ def assess_evidence(kind, evidence_body, request_args=None, status=None,
                         missing=["payload 执行标记未出现"])
 
     fn = _ROUTER.get(kind)
-    is_slot = False
-    if fn is None:
-        fn = _USER_ASSERTION_SLOTS.get(kind)
-        is_slot = fn is not None
     if fn is None:
         return apply_authz_force_human_cap(
             _verdict(TIER_UNIMPLEMENTED,
@@ -6546,25 +6207,9 @@ def assess_evidence(kind, evidence_body, request_args=None, status=None,
             kind, context=context, evidence_body=evidence_body,
             request_args=request_args, result_head=result_head,
         )
-    if is_slot:
-        # TODO 槽位即使被调用也不产生结论
-        why = "TODO: %s 断言待用户实现（已预留槽位）" % kind
-        try:
-            res = fn(evidence_body or "", request_args or "", _status_of(status),
-                     str(result_head or ""), context=context)
-            if isinstance(res, (tuple, list)) and len(res) >= 2 and str(res[1]).strip():
-                why = str(res[1])
-        except Exception:                                        # noqa: BLE001
-            pass
-        return apply_authz_force_human_cap(
-            _verdict(TIER_UNIMPLEMENTED, reason=why,
-                     proposition=prop, kind=kind, state="unimplemented"),
-            kind, context=context, evidence_body=evidence_body,
-            request_args=request_args, result_head=result_head,
-        )
 
     st = _coerce_ssrf_status(status) if kind == "ssrf" else _status_of(status)
-    _OBSERVATIONAL = ("config", "component", "cors", "cookie_flags", "oauth_redirect")
+    _OBSERVATIONAL = ("config", "component", "cors", "cookie_flags", "oauth_redirect", "missing_headers")
     has_rich_ctx = isinstance(context, dict) and bool(
         context.get("differential") or context.get("snapshots")
         or context.get("contrast") or context.get("write_readback")
@@ -6606,19 +6251,17 @@ def assess_evidence(kind, evidence_body, request_args=None, status=None,
                 evidence_body=evidence_body or "", request_args=request_args,
                 result_head=result_head,
             )
-        sig = inspect.signature(fn)
-        params = sig.parameters
-        pos_params = [
-            p for p in params.values()
-            if p.name != "context"
-            and p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
-        ]
-        if "context" in params:
-            if len(pos_params) >= 4:
+        meta = _ROUTER_DISPATCH_META.get(kind)
+        if meta is None or _ROUTER.get(kind) is not fn:
+            takes_head, takes_ctx = _compile_dispatch_meta(fn)
+        else:
+            takes_head, takes_ctx = meta
+        if takes_ctx:
+            if takes_head:
                 res = fn(evidence_body or "", request_args or "", st, str(result_head or ""), context=context)
             else:
                 res = fn(evidence_body or "", request_args or "", st, context=context)
-        elif len(pos_params) >= 4:
+        elif takes_head:
             res = fn(evidence_body or "", request_args or "", st, str(result_head or ""))
         else:
             res = fn(evidence_body or "", request_args or "", st)
@@ -6634,6 +6277,7 @@ def assess_evidence(kind, evidence_body, request_args=None, status=None,
                         passed=False, supported=False, implemented=True,
                         terminal=False, proposition=prop, state="error", kind=kind)
 
+
 def assert_evidence(kind, evidence_body, request_args=None, status=None,
                     result_head=None, context=None):
     """三元组兼容接口：`(passed, reason, supported)`，内部委托 `assess_evidence()`。
@@ -6646,159 +6290,3 @@ def assert_evidence(kind, evidence_body, request_args=None, status=None,
     return (bool(verdict.get("passed")),
             str(verdict.get("reason") or ""),
             bool(verdict.get("supported")))
-
-
-# 负向判据：在同目标全部调用（含失败记录）中检索与结论直接矛盾的类型专属反证
-_DENY_STATUS = {401, 403, 407}
-_ACCESS_CLAIMS = {"idor", "auth_bypass", "file_read", "ssrf"}
-
-
-def candidate_calls(finding, records, limit=3):
-    """检索同目标候选调用（包含失败记录，以免遗漏反证）。"""
-    if not isinstance(records, list):
-        return []
-    tgt = str(finding.get("target") or "").strip()
-    if not tgt:
-        return []
-    frags = re.findall(r"https?://[^\s，,）)]+", tgt) + re.findall(r"/[A-Za-z0-9_\-./]{2,}", tgt)
-    frags = [f for f in dict.fromkeys(frags) if len(f.strip("/")) >= 2]
-    if not frags:
-        return []
-    out = []
-    for r in records:
-        if not isinstance(r, dict) or r.get("event") != "tool_call":
-            continue
-        blob = str(r.get("args") or "") + " " + str(r.get("url") or "")
-        if not any(f[:48] in blob for f in frags):
-            continue
-        out.append(r)
-    return out[-max(1, min(int(limit), 8)):]        # 最近的 N 条，不是最早的
-
-
-def _auth_ctx(rec):
-    """粗判一次调用的认证上下文：带不带 Authorization / Cookie。
-
-    用途：负向校验时，**不能拿"无凭据的 403"去推翻"带凭据的越权"**。
-    返回 True（带认证）/ False（不带）/ "?"（拿不到 args）。
-    """
-    a = rec.get("args")
-    if not isinstance(a, str) or not a.strip():
-        return "?"
-    try:
-        d = json.loads(a)
-    except Exception:                                            # noqa: BLE001
-        return "?"
-    if not isinstance(d, dict):
-        return "?"
-    h = d.get("headers") or {}
-    if not isinstance(h, dict):
-        return False
-    low = {str(k).lower() for k in h}
-    return bool({"authorization", "cookie", "x-api-key"} & low)
-
-
-def _encoded_forms(frag):
-    return {
-        frag.replace("<", "&lt;").replace(">", "&gt;"),
-        frag.replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;"),
-        frag.replace('"', "&quot;").replace("'", "&#x27;"),
-        frag.replace("<", "%3C").replace(">", "%3E"),
-        frag.replace("'", "\\'"),
-    }
-
-
-def refute_evidence(kind, candidates):
-    """负向判据：从候选调用里找**直接反证**。
-
-    返回 (refuted: bool, reason: str, supported: bool)
-        refuted=True  有直接反证 → 结论**可以被推翻**
-        supported=False 该类型没有负向判据（不判定，保持原状）
-    """
-    cands = [c for c in (candidates or []) if isinstance(c, dict)]
-    if not cands:
-        # 无候选调用时视为数据不足，不构成反证
-        return False, "没有任何候选调用（不判定）", False
-
-    # ① 访问类：所有候选均有状态码、全部被拒且认证上下文一致时才构成反证
-    if kind in _ACCESS_CLAIMS:
-        statuses = [status_of(c) for c in cands]
-        if any(s is None for s in statuses):
-            return (False, "有 %d 条候选没有状态码 —— 判不了（不判定）"
-                    % sum(1 for s in statuses if s is None), False)
-        ctxs = {_auth_ctx(c) for c in cands}
-        if len(ctxs) > 1:
-            return (False, "候选调用的认证上下文不一致（%s）—— "
-                           "无凭据的拒绝不能推翻带凭据的结论（不判定）"
-                    % "/".join(str(x) for x in sorted(ctxs)), False)
-        if all(s in _DENY_STATUS for s in statuses):
-            return (True, "同目标 %d 次调用（认证上下文一致=%s）全部被拒（HTTP %s）—— "
-                          "本次未能复现原发现"
-                    % (len(statuses), ctxs.pop(), "/".join(str(s) for s in sorted(set(statuses)))),
-                    True)
-        return False, "没有出现一致的拒绝", True
-
-    # ② XSS：payload 仅以编码形式出现构成反证
-    if kind == "xss":
-        # 逐次调用判定：仅在同一次调用中只有编码回显、无原始回显时构成反证
-        use_lexical = _xss_lexical_ctx_enabled()
-        any_body = False
-        for c in cands:
-            raw_b = c.get("evidence_body")
-            body = raw_b if isinstance(raw_b, str) else ""
-            if not body.strip():
-                continue
-            any_body = True
-            raw = enc = False
-            raw_c_args = c.get("args")
-            c_args = raw_c_args if isinstance(raw_c_args, (dict, str)) else ""
-            for p in _args_payloads(c_args):
-                frags = re.findall(
-                    r"<[a-zA-Z][^>]{0,80}>|on\w+\s*=\s*[\"']?[^\"'>\s]{0,60}", p)
-                for frag in frags:
-                    if len(frag) < 6:
-                        continue
-                    if use_lexical:
-                        if _count_executable_xss_occurrences(body, frag) > 0:
-                            raw = True
-                        if (
-                            any(e and e != frag and e in body for e in _encoded_forms(frag))
-                            or (frag in body and any(e and e != p and e in body for e in _encoded_forms(p)))
-                        ):
-                            enc = True
-                    else:
-                        if frag in body:
-                            raw = True
-                        if any(e and e in body for e in _encoded_forms(frag)):
-                            enc = True
-            if enc and not raw:
-                return (True, "同一次调用里 payload **只以编码形式**回显 —— "
-                              "输出编码生效，本次未能复现原发现", True)
-            if raw:
-                return False, "payload 原样回显（不反驳）", True
-        if not any_body:
-            return False, "候选调用没有原始响应（不判定）", False
-        return False, "未发现编码证据", True
-
-    # ③ 其余类型缺乏可靠的单次调用反证信号，保守不判定
-    return False, "类型 %r 没有可靠的负向判据（不判定）" % kind, False
-
-
-def review_needs_validation(finding, records, validate_mod=None):
-    """对 likely/speculative 级 finding 做负向校验，检索是否存在直接反证。
-
-    返回 dict: {"outcome": "refuted"|"no_counter_evidence"|"not_applicable", "reason": str, "kind": str, "n_calls": int}
-    """
-    kind = infer_kind(finding)
-    cands = candidate_calls(finding, records)
-    if not cands:
-        return {"outcome": "not_applicable", "kind": kind, "n_calls": 0,
-                "reason": "找不到同目标的调用记录（不判定）"}
-    refuted, why, supported = refute_evidence(kind, cands)
-    if not supported:
-        return {"outcome": "not_applicable", "kind": kind, "n_calls": len(cands),
-                "reason": why}
-    if refuted:
-        return {"outcome": "refuted", "kind": kind, "n_calls": len(cands),
-                "reason": why}
-    return {"outcome": "no_counter_evidence", "kind": kind, "n_calls": len(cands),
-            "reason": why}

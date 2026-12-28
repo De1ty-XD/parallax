@@ -49,15 +49,11 @@ _PRESENT_RE = re.compile(
     r"\s+(?:is\s+|was\s+)?(?:present|exists?|confirmed|successful|succeeded)\b|"
     r"\b(?:can|could|successfully)\s+(?:read|access|modify|delete|forge|execute|bypass)\b|"
     r"\b(?:data (?:leak|exposure)|arbitrary (?:file read|code execution))\b", re.I)
-# 缺失控制本身是肯定风险的陈述，不能把其中的“不存在”当作漏洞不存在。
+# 缺失控制本身是肯定风险的陈述，不能把其中的“不存在/未开启”当作漏洞不存在。
 _MISSING_CONTROL_RE = re.compile(
-    r"(?:不存在|缺少|缺失|未实施)(?:归属|权限|身份|访问|安全)(?:校验|检查|控制|验证)|"
-    r"\b(?:no|missing)\s+(?:ownership|authorization|access|security)\s+(?:checks?|controls?)\b", re.I)
+    r"(?:不存在|缺少|缺失|未实施|未开启|未启用)(?:鉴权|认证|授权|归属|权限|身份|访问|安全|签名|会话)?(?:校验|检查|控制|验证|鉴权|认证|授权|签名|防护)|"
+    r"\b(?:no|missing|disabled)\s+(?:ownership|authorization|authentication|access|security|signature)\s+(?:checks?|controls?|verification)\b", re.I)
 _BASELINE_RE = re.compile(r"基线|正常请求|对照|\b(?:baseline|control request|legitimate request)\b", re.I)
-
-
-def polarity_enabled():
-    return os.environ.get("FX_L4_POLARITY", "1") != "0"
 
 
 def classify_polarity(finding):
@@ -604,7 +600,7 @@ def run(rundir, *, interactive=True):
                 rec_nc["authz_lane"] = evidence_assert.AUTHZ_LANE_A
             decisions.append(rec_nc)
             continue
-        polarity = classify_polarity(f) if polarity_enabled() else None
+        polarity = classify_polarity(f)
         if polarity in ("absent", "unclear"):
             status = "rejected_negative" if polarity == "absent" else "polarity_unclear"
             decisions.append({"task_id": f.get("task_id"), "title": f.get("title"),
@@ -620,7 +616,8 @@ def run(rundir, *, interactive=True):
             if verdict is None:
                 verdict = "proven"
             title = str(item["finding"].get("title") or "")
-            self_neg = bool(_SELF_NEGATION_RE.search(title))
+            cleaned_title = _MISSING_CONTROL_RE.sub(" ", title)
+            self_neg = bool(_SELF_NEGATION_RE.search(cleaned_title))
             if self_neg:
                 decision = "reject"
             else:
@@ -704,10 +701,9 @@ def run(rundir, *, interactive=True):
             if ans == "q":
                 _preserve_unvisited_human_decisions()
                 print(f"  已保存 {len(decisions)} 条审定结果，退出。")
-                if polarity_enabled():
-                    for reviewed in decisions:
-                        if reviewed.get("decision") == "accept":
-                            reviewed.setdefault("polarity", "present")
+                for reviewed in decisions:
+                    if reviewed.get("decision") == "accept":
+                        reviewed.setdefault("polarity", "present")
                 state.write(rundir, "l4", decisions)
                 return decisions
             print("  输入 y/n/s/q")
@@ -745,9 +741,8 @@ def run(rundir, *, interactive=True):
                               "reason": "human_reject",
                               "review_mode": "human", "note": ""})
 
-    if polarity_enabled():
-        for decision in decisions:
-            if decision.get("decision") == "accept":
-                decision.setdefault("polarity", "present")
+    for decision in decisions:
+        if decision.get("decision") == "accept":
+            decision.setdefault("polarity", "present")
     state.write(rundir, "l4", decisions)
     return decisions

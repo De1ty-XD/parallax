@@ -94,10 +94,12 @@ def extract(body):
             out[path] = {"state": "resolved", "value": value, "evidence": ev}
         return out
 
-    # 非 JSON 的响应：只在**明确的键值对形态**里抽（`key: value` 或 `key=value`）
+    # 非 JSON 的响应：仅按行级配置键值对或引号闭合字面量提取，拒绝无引号的压缩 JS 代码语句
     for m in re.finditer(
-            r"""(?i)([a-z0-9_.\-]{3,40})\s*[:=]\s*["']?([^\s"'<>]{6,400})["']?""", body):
-        key, value = m.group(1), m.group(2)
+            r"""(?im)^\s*([a-z_][a-z0-9_.\-]{2,40})\s*[:=]\s*(?:"([^"\r\n<>]{6,400})"|'([^'\r\n<>]{6,400})'|([^\s"'<>;(){}]{6,400}))\s*(?:#.*)?$""",
+            body):
+        key = m.group(1)
+        value = m.group(2) or m.group(3) or m.group(4) or ""
         if not _INTERESTING_KEY_RE.search(key):
             continue
         if not _shape_ok(value):
@@ -393,12 +395,16 @@ def resolve_ref(ref, name, *, rundir=None):
         item = extract(raw).get(name)
         return item["value"] if item else None
 
-    raw_path, _, line_s = ref_s.rpartition("#L")
-    raw_path = raw_path[4:] if raw_path.startswith("log:") else raw_path
-    try:
-        want = int(line_s)
-    except ValueError:
-        return None
+    import state as _state
+    parsed_ref = _state.parse_evidence_ref(ref_s)
+    if parsed_ref is not None:
+        raw_path, want = parsed_ref
+    else:
+        raw_path, _, line_s = ref_s.rpartition("#L")
+        try:
+            want = int(line_s)
+        except ValueError:
+            return None
     try:
         with open(raw_path, encoding="utf-8", errors="replace") as f:
             for i, line in enumerate(f, 1):

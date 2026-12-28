@@ -121,11 +121,6 @@ def _confidentiality_baseline_enabled():
     return os.environ.get("FX_CONFIDENTIALITY_BASELINE", "1") != "0"
 
 
-def _cookie_flags_summary_fallback_enabled():
-    """l0_headers.json 摘要回退开关（默认 0 禁用；置 1 仅用于对照）。"""
-    return os.environ.get("FX_COOKIE_FLAGS_SUMMARY_FALLBACK", "0") == "1"
-
-
 def _cookie_applies_to_url(cookie_dict, req_url):
     """判断一条会话 Cookie 在域/路径/协议上是否会随 req_url 发送。"""
     if not isinstance(cookie_dict, dict) or not req_url:
@@ -187,7 +182,7 @@ def _enrich_assertion_context(ctx, task, *, default_baseline_factory=None, basel
     if isinstance(task, dict):
         for opt_key in (
             "authorization_basis", "confidentiality_baseline", "delegation",
-            "object_ownership", "authz_rules", "object_governance", "config_baseline",
+            "config_baseline",
         ):
             val = task.get(opt_key)
             if val is not None and (opt_key != "authorization_basis" or val):
@@ -2355,13 +2350,22 @@ def _write_contract_json_mode(task):
 
 
 
+def _resolve_replay_kind(attack: str) -> str:
+    atk = str(attack or "").strip().lower()
+    if atk in ("idor", "unauth_access", "func_authz", "auth_bypass", "jwt_alg_none", "stale_session"):
+        return atk
+    if evidence_assert.is_implemented(atk):
+        return atk
+    return evidence_assert.infer_kind({"title": atk})
+
+
 def _run_write_authz_replay(task, attempts, runtime, *, attempts_out=None):
     """受控写方法（POST/PUT/PATCH/DELETE）越权判定：
     - 默认无副作用档：仅消费 L0/导入流量已观测到的跨身份 401/403 vs 2xx 边界，或发送零副作用空校验预检；
     - 显式 --allow-state-probe 授权档：对非破坏性写端点执行跨租户重放 + 属主读回前后快照比对。
     """
     attack = str(task.get("attack") or "").strip().lower()
-    kind = attack if attack in ("idor", "func_authz", "unauth_access") else evidence_assert.infer_kind({"title": attack})
+    kind = _resolve_replay_kind(attack)
     endpoint = str(task.get("endpoint") or "")
     method = str(task.get("method") or "GET").upper()
     rundir = runtime.get("rundir")
@@ -3007,15 +3011,7 @@ def _run_write_authz_replay(task, attempts, runtime, *, attempts_out=None):
 
 def run_multi_actor_replay(task, attempts, runtime, *, attempts_out=None):
     attack = str(task.get("attack") or "").strip().lower()
-    kind = evidence_assert.infer_kind({"title": attack}) if attack not in ("idor", "unauth_access", "func_authz", "jwt_alg_none", "stale_session") else attack
-    kind_map = {
-        "idor": "idor",
-        "unauth_access": "unauth_access",
-        "func_authz": "func_authz",
-        "jwt_alg_none": "jwt_alg_none",
-        "stale_session": "stale_session",
-    }
-    kind = kind_map.get(attack, kind)
+    kind = _resolve_replay_kind(attack)
     endpoint = str(task.get("endpoint") or "")
     method = str(task.get("method") or "GET").upper()
     rundir = runtime.get("rundir")
@@ -3393,7 +3389,6 @@ def run_multi_actor_replay(task, attempts, runtime, *, attempts_out=None):
     if (
         attack == "auth_bypass"
         and getattr(bare, "status_code", None) in (401, 403)
-        and os.environ.get("FX_BYPASS_HEADER_CONTROL", "1").strip() != "0"
     ):
         bare_body_norm = (getattr(bare, "text", None) or "").strip()
         for _hname, _hval in _single_bypass_header_variants(endpoint):
@@ -4773,7 +4768,6 @@ def run_state_snapshot_diff(task, attempts, runtime, *, attempts_out=None):
         attack == "csrf"
         and passed
         and supported
-        and os.environ.get("FX_CSRF_ANON_CONTROL", "1").strip() != "0"
         and callable(runtime.get("isolated_request_fn"))
     ):
         iso_fn = runtime["isolated_request_fn"]
@@ -5008,10 +5002,7 @@ def _run_upload_probe(task, runtime, *, attempts_out=None):
 
     # 当受控纯文本样本确认按原文件名直出回读时，可选执行一次零脚本静态标签 MIME 检查以区分安全纯文本回显与无限制活跃文档直出
     best_path = contracts.url_path(best["url"]).rstrip("/")
-    if (
-        os.environ.get("FX_UPLOAD_ACTIVE_MIME_CHECK", "1").strip() != "0"
-        and best_path.lower().endswith("/" + filename.lower())
-    ):
+    if best_path.lower().endswith("/" + filename.lower()):
         h_nonce = uuid.uuid4().hex[:10]
         h_marker = "parallaxup" + h_nonce
         html_tag = f'<p id="{h_marker}">parallax-upload-mime-check</p>'
@@ -6405,7 +6396,6 @@ def _run_param_differential_once(task, attempts, runtime, *, attempts_out=None, 
         and method != "DELETE"
         and b_cands
         and not _DESTRUCTIVE_ACTION_PATH_RE.search(urllib.parse.unquote(parts.path))
-        and os.environ.get("FX_SQLI_POST_DIFF", "1").strip() != "0"
     ):
         param = next(
             (p for p in b_cands if "pass" not in p.lower() and "pwd" not in p.lower() and "secret" not in p.lower()),
@@ -6792,8 +6782,7 @@ def run_param_differential(task, attempts, runtime, *, attempts_out=None):
         return saw_deny
 
     should_escalate_session = (
-        os.environ.get("FX_TECH_HIGH_PRIV_RETRY", "1").strip() != "0"
-        and attack in _TECH_SESSION_ESCALATION_ATTACKS
+        attack in _TECH_SESSION_ESCALATION_ATTACKS
         and bool(endpoint)
         and not (has_fixed or t.get("anonymous"))
         and isinstance(task_auth, dict)
@@ -7551,55 +7540,6 @@ def run_passive_http_audit(task, attempts, runtime, *, attempts_out=None):
         l0_session_cookie_names = _load_l0_auth_session_cookie_names(rundir, endpoint) if rundir else []
         if not parsed_cookies and rundir:
             parsed_cookies = _load_l0_http_cookie_records(rundir, endpoint)
-            if parsed_cookies:
-                primary_source_ref = parsed_cookies[0].get("source_ref")
-        if not parsed_cookies and rundir and _cookie_flags_summary_fallback_enabled():
-            # 仅当显式置 FX_COOKIE_FLAGS_SUMMARY_FALLBACK=1 时启用旧回退路径（对照用，不得用于放行）。
-            ep_origin = contracts.url_origin(endpoint)
-            try:
-                ep_host = (urllib.parse.urlsplit(endpoint).hostname or "").lower()
-            except ValueError:
-                ep_host = ""
-            for fname, key in (("l0_headers.json", "set_cookies"), ("l0_auth.json", "identities")):
-                fpath = os.path.join(rundir, fname)
-                if not os.path.isfile(fpath):
-                    continue
-                try:
-                    with open(fpath, encoding="utf-8") as fh:
-                        obj = json.load(fh)
-                except (OSError, ValueError):
-                    continue
-                if fname == "l0_headers.json" and isinstance(obj, dict):
-                    base_u = str(obj.get("base") or "")
-                    if base_u and ep_origin and contracts.url_origin(base_u) != ep_origin:
-                        continue
-                    for item in obj.get(key) or ():
-                        parts = _sa._split_set_cookie_header(item) if isinstance(item, str) else [item]
-                        for part in parts:
-                            pc = _sa._parse_set_cookie(part)
-                            if pc is not None:
-                                pc["source_ref"] = "l0_headers.json"
-                                parsed_cookies.append(pc)
-                elif fname == "l0_auth.json" and isinstance(obj, dict) and not parsed_cookies:
-                    for ident in obj.get(key) or ():
-                        if not isinstance(ident, dict):
-                            continue
-                        sess = ident.get("session") if isinstance(ident.get("session"), dict) else {}
-                        id_origin = str(ident.get("origin") or sess.get("origin") or "").strip()
-                        if id_origin and ep_origin and contracts.url_origin(id_origin) != ep_origin:
-                            continue
-                        for item in sess.get("cookies") or ():
-                            parts = _sa._split_set_cookie_header(item) if isinstance(item, str) else [item]
-                            for part in parts:
-                                pc = _sa._parse_set_cookie(part)
-                                if pc is None:
-                                    continue
-                                if pc.get("domain") and ep_host and not _sa._domain_matches(pc["domain"], ep_host):
-                                    continue
-                                pc["source_ref"] = "l0_auth.json:%s" % (ident.get("identity_id") or "")
-                                parsed_cookies.append(pc)
-                        if parsed_cookies:
-                            break
             if parsed_cookies:
                 primary_source_ref = parsed_cookies[0].get("source_ref")
         set_cookies = parsed_cookies

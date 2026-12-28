@@ -39,7 +39,7 @@ _CSRF_TOKEN_PARAMS = frozenset((
     "authenticity_token", "__requestverificationtoken",
 ))
 _VOLATILE_KEYS = frozenset((
-    "timestamp", "updated_at", "modified_at", "last_seen", "last_active",
+    "timestamp", "ts", "updated_at", "modified_at", "last_modified", "last_seen", "last_active",
     "request_id", "trace_id", "correlation_id", "nonce", "csrf_token",
     "etag", "server_time", "now", "elapsed_ms", "duration_ms",
 ))
@@ -1149,34 +1149,6 @@ def assert_func_authz(ev, args, status, result_head="", *, context=None):
             missing=["主体角色/团队声明存在冲突，需先核实真实主体身份"],
         )
 
-    # 显式操作授权规则或 authorization_basis
-    authz_rules = ctx.get("authz_rules")
-    if isinstance(authz_rules, (list, dict)) and authz_rules:
-        own_dummy = {
-            "object_key": ownership.make_object_key(resource_type="endpoint", collection_scope=req_path, object_id=req_path),
-            "owner": "__service__",
-            "team": None,
-            "status": "confirmed",
-            "reason": None,
-            "refs": {"record_ref": req_path, "collection_membership_refs": [], "list_scope_ref": None},
-        }
-        eval_res = ownership.evaluate_operation_authz(
-            own_dummy, authz_rules, actor,
-            operation=ownership.operation_from_method(req_method),
-            operation_scope="all",
-            resource_path=req_url,
-            is_same_owner=False,
-            conflicts=actor["conflicts"],
-        )
-        ctx["func_authz_rule_assessment"] = eval_res
-        return _verdict_tuple(
-            eval_res["tier"],
-            reason=eval_res["reason"],
-            observed=eval_res["observed"],
-            missing=eval_res["missing"],
-            expected=eval_res["expected"],
-        )
-
     explicit_basis = _extract_explicit_basis(ctx)
     if explicit_basis is not None:
         exp = {
@@ -1454,28 +1426,6 @@ def assert_func_authz(ev, args, status, result_head="", *, context=None):
                     "rule_ref": raw_b_ref7 or "invariant://monotonicity",
                 }
                 return _verdict_tuple(TIER_T3, reason=obs, observed=obs, expected=exp)
-            # 角色层级对比要求显式非真值引用，且层级值为数值（排除 bool）。
-            hierarchy = ctx.get("role_hierarchy")
-            h_ref = str(ctx.get("role_hierarchy_ref") or "").strip()
-            if h_ref and confidentiality._GT_FORBIDDEN_RE.search(h_ref):
-                return _verdict_tuple(TIER_T2, reason="角色层级引用包含真值标签，已拒绝", missing=["缺少不依赖真值标签的角色层级规则引用"])
-            if isinstance(hierarchy, dict) and h_ref and actor["role"] and b_role:
-                low_rank = hierarchy.get(actor["role"])
-                high_rank = hierarchy.get(b_role)
-                if (isinstance(low_rank, (int, float)) and not isinstance(low_rank, bool)
-                        and isinstance(high_rank, (int, float)) and not isinstance(high_rank, bool)
-                        and low_rank < high_rank):
-                    obs = "同端点 %s：更高权限角色 %s（%s）被拒（HTTP %s），而低权限角色 %s（%s）返回 HTTP 200" % (
-                        req_path or req_url, b_role, b_actor, b_st7, actor["role"], principal
-                    )
-                    exp = {
-                        "decision": "deny",
-                        "basis_kind": "privilege_order",
-                        "authz_lane": "A_human_authz",
-                        "rule": "显式角色层级中低权限角色的授权不得强于高权限角色",
-                        "rule_ref": h_ref,
-                    }
-                    return _verdict_tuple(TIER_T3, reason=obs, observed=obs, expected=exp)
             # 无显式全序层级时不升档。
             obs = "主体 %s（role=%s）返回 HTTP 200，另一主体 %s（role=%s）返回 HTTP %s；两者角色权限无明确包含关系，不能推断功能越权" % (
                 principal, actor["role"] or "未知", b_actor, b_role or "未知", b_st7

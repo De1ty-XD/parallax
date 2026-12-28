@@ -1,19 +1,16 @@
 #!/usr/bin/env bash
 # ============================================================================
-# Local OpenAI-compatible inference server launcher (llama-server)
+# Local OpenAI-compatible llama.cpp server launcher (example / template)
 #
 #   Usage:
-#     MODEL_PATH=/path/to/model.gguf bash serve/run-fx-prod.sh
+#     MODEL_PATH=/path/to/model.gguf ./serve/run-fx-prod.sh
 #
 #   Optional environment variables:
-#     LLAMA_BIN=/path/to/llama-server   (or LLAMA_DIR=/path/to/llama.cpp; defaults to PATH)
-#     MODEL_PATH=/path/to/model.gguf    (required)
+#     LLAMA_BIN=/path/to/llama-server   (or LLAMA_DIR=/path/to/llama.cpp; falls back to PATH)
 #     MMPROJ_PATH=/path/to/mmproj.gguf  (optional multimodal projector)
-#     DRAFT_MODEL_PATH=/path/to/mtp.gguf (optional MTP draft model)
-#     DRAFT_N_MAX=2                     (speculative draft token limit)
-#     MODEL_ALIAS=qwen38-fx             (OpenAI API model alias; matches FX_ALIAS)
-#     HOST=127.0.0.1  PORT=11434
-#     CTX_SIZE=65536  PARALLEL=2  GPU_LAYERS=999
+#     DRAFT_MODEL_PATH=/path/to/draft.gguf  DRAFT_N_MAX=2  (optional MTP speculative draft)
+#     MODEL_ALIAS=qwen38-fx             (defaults to FX_ALIAS or qwen38-fx)
+#     HOST=127.0.0.1  PORT=11434        CTX_SIZE=65536  PARALLEL=2  GPU_LAYERS=999
 #     BATCH_SIZE=4096 UBATCH_SIZE=1024  KV_TYPE=f16
 #     API_KEY=sk-xxx                    (optional; leave empty for localhost-only)
 # ============================================================================

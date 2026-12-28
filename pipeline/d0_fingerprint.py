@@ -651,5 +651,3 @@ def _run_d0_fingerprint_inner(
         )
     return summary
 
-
-run_d0_recon = run_d0_fingerprint

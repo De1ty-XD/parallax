@@ -931,17 +931,9 @@ def extract_template_object_constraints(task):
     """
     t = task if isinstance(task, dict) else {}
     sources = [t]
-    for key in ("authorization_basis", "object_ownership", "object_governance"):
-        sub = t.get(key)
-        if isinstance(sub, dict):
-            sources.append(sub)
-    raw_rules = t.get("authz_rules")
-    if isinstance(raw_rules, dict):
-        sources.append(raw_rules)
-    elif isinstance(raw_rules, (list, tuple)):
-        for rule in raw_rules:
-            if isinstance(rule, dict):
-                sources.append(rule)
+    sub = t.get("authorization_basis")
+    if isinstance(sub, dict):
+        sources.append(sub)
 
     explicit_map = {}
     flat_oids = set()
@@ -1268,12 +1260,7 @@ def is_target_for_task(task, endpoint_check_result, *, method=None, check_task_m
     if check_task_method and task_m_raw and method is not None:
         if not method_matches_task(task_m_raw, m):
             return False
-    has_task_policy = bool(
-        t.get("authorization_basis")
-        or t.get("authz_rules")
-        or t.get("object_governance")
-        or t.get("object_ownership")
-    )
+    has_task_policy = bool(t.get("authorization_basis"))
     if rc == "match":
         if endpoint_check_result.get("match_kind") == "template":
             bindings = endpoint_check_result.get("template_bindings") or []

@@ -97,11 +97,6 @@ def _same_family_path(cand_path, base_path):
     return contracts.same_family_segments(cand_segs, base_segs)
 
 
-def _has_url_authority(u):
-    s = str(u or "").strip()
-    return "://" in s or s.startswith("//")
-
-
 def _url_matches_scope(rec_url, target_url, support_urls, *, allow_support=False, allow_parent=False, allow_same_family=True):
     rec_u, tgt_u = str(rec_url or "").strip(), str(target_url or "").strip()
     if not rec_u or not tgt_u or contracts.has_placeholders(rec_u):
@@ -287,12 +282,7 @@ class ControlChecklistTracker:
         rb_target = self.support_endpoints[0] if self.support_endpoints else target_url
 
         scoped_recs = []
-        has_task_policy = bool(
-            self.task.get("authorization_basis")
-            or self.task.get("authz_rules")
-            or self.task.get("object_governance")
-            or self.task.get("object_ownership")
-        )
+        has_task_policy = bool(self.task.get("authorization_basis"))
         task_attack = str(self.task.get("attack") or "").strip().lower()
         task_method = str(self.task.get("method") or "").strip().upper()
         for idx, rec in enumerate(http_recs):

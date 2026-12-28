@@ -23,8 +23,7 @@ Parallax is a local, intelligent security workbench designed for **authorized bl
 | **Dual-Track (A/B) Evidence Triage** | High-confidence technical vulnerabilities (Track B) are auto-confirmed; object/function-level authorization issues lacking a public business specification (Track A) are routed into dual-identity human review cards, eliminating false highs on legitimate shared data. |
 | **Lossless Resume & Tactical Hints** | Full run state is persisted as JSON artifacts in `rundir` under `fcntl.flock` mutual exclusion; supports incremental budget extension via `resume --add-time` and mid-run direction or same-origin raw HTTP injection via `parallax hint`. |
 | **Survival Guardrails & Script Sandbox** | Cross-layer shared adaptive rate-limit / WAF backoff and circuit breaker; verification scripts run in an isolated sandbox with AST allowlist validation, scope enforcement, and smooth rate limiting. |
-| **Offline Knowledge & CVE Retrieval** | Hybrid BM25 + vector retrieval (RRF fusion) and offline local CVE / Exploit-DB / CISA KEV lookup, with automatic parent-directory asset fallback. |
-| **Black-Box & CTF Profiles** | `--blackbox` (default) enforces end-to-end redaction and strict read-only/non-destructive boundaries; `--ctf` enables custom flag regex matching and early stop on capture. |
+| **Black-Box & CTF Profiles** | `--blackbox` (default) enforces end-to-end redaction and strict read-only/non-destructive boundaries; `--ctf` enables decoupled read-only CTF extraction (`ctf_extract.py`), custom flag regex matching, and early stop on capture. |
 
 ---
 
@@ -62,10 +61,8 @@ flowchart TD
         EA["Evidence Assertion & Redaction (evidence_assert.py + parsers.py + confidentiality.py)"]
     end
 
-    subgraph Local["Local Models & Offline Knowledge"]
-        LLM["Local Inference Server (127.0.0.1:11434)"]
-        EMB["Embedding Server (127.0.0.1:11435)"]
-        KB["Offline KB & CVE Databases (kb.sqlite + cve.sqlite + vectors.npy)"]
+    subgraph Local["Local Model & Optional Tools"]
+        LLM["Local / OpenAI-Compatible LLM (127.0.0.1:11434)"]
         EXT["Optional External Security Tools (tools/)"]
     end
 
@@ -94,8 +91,6 @@ flowchart TD
     ENG --> RL
     ENG --> LLM
     L25 --> LLM
-    ENG --> KB
-    KB --> EMB
     ENG --> EXT
 ```
 
@@ -214,7 +209,7 @@ pip install -r requirements.txt
 pip install playwright && playwright install chromium
 ```
 
-- **LLM & Embedding Backends (llama-server, Ollama, or any OpenAI-compatible API)**:
+- **LLM Backend (llama-server, Ollama, or any OpenAI-compatible API)**:
   - Primary inference server: Any OpenAI-compatible `/v1/chat/completions` endpoint configured via `FX_BASE` (default `http://127.0.0.1:11434`), `FX_ALIAS` (model name), and optional `FX_API_KEY` / `FX_API_KEY_FILE`:
 
 ```bash
@@ -227,34 +222,23 @@ export FX_BASE=https://api.example.com
 export FX_ALIAS=your-model-name
 export FX_API_KEY=sk-...
 
-# Option C: Launch local llama-server via bundled scripts
-MODEL_PATH=/path/to/your-model.gguf ./parallax serve model
+# Option C: Launch local llama-server via bundled script
+MODEL_PATH=/path/to/your-model.gguf ./parallax serve
 ```
 
-  - Embedding server (optional, for vector KB retrieval): Any OpenAI-compatible `/v1/embeddings` endpoint configured via `EMBED_BASE` (default `http://127.0.0.1:11435`, e.g., `MODEL_PATH=/path/to/bge-m3.gguf ./parallax serve embed`).
-- **Offline Knowledge Base & Optional Security Tools**:
-  - Place offline databases under `./kb/` (`kb.sqlite`, `cve.sqlite`, `vectors.npy`, `vector_index.json`) or set `PARALLAX_KB_DIR`. If `./kb/` is missing, Parallax automatically falls back to `../kb/`.
+- **Optional External Security Tools**:
   - Place optional external security tools (e.g., `ffuf`, `sqlmap`, `jsluice`) under `./tools/` or set `PARALLAX_TOOLS_DIR`. If `./tools/bin` is missing, Parallax automatically falls back to `../tools/`.
 
 ### 2. Start Services & Health Check
 
 ```bash
-# If using local llama-server scripts (skip if pointing FX_BASE at Ollama or a remote API)
-MODEL_PATH=/path/to/model.gguf ./parallax serve model
-MODEL_PATH=/path/to/bge-m3.gguf ./parallax serve embed
+# If using the bundled llama-server launcher (skip if pointing FX_BASE at Ollama or a remote API)
+MODEL_PATH=/path/to/model.gguf ./parallax serve
 ./parallax serve status
 ./parallax serve stop
 
-# Verify inference services, KB, CVE DB, tool registry (39 tools), and system prompts
+# Verify inference service, tool registry (21 active tools), and L0/L2 system prompts
 ./parallax doctor
-```
-
-To build or incrementally update offline CVE / Exploit-DB / CISA KEV datasets:
-
-```bash
-./parallax update --check
-./parallax update           # Incremental update
-./parallax update --full    # Full rebuild
 ```
 
 ### 3. Environment Variables
@@ -265,11 +249,9 @@ To build or incrementally update offline CVE / Exploit-DB / CISA KEV datasets:
 | `FX_ALIAS` | Model name/alias sent in chat completion requests |
 | `FX_API_KEY` | Optional Bearer API key for external/authenticated OpenAI-compatible endpoints |
 | `FX_API_KEY_FILE` | Optional path to a file containing the API key (used when `FX_API_KEY` is unset) |
-| `EMBED_BASE` | Base URL of the OpenAI-compatible embedding server (default `http://127.0.0.1:11435`) |
-| `LLAMA_BIN` / `MODEL_PATH` | Optional binary & GGUF model path for the bundled `serve/*.sh` `llama-server` launchers |
+| `LLAMA_BIN` / `MODEL_PATH` | Optional binary & GGUF model path for the bundled `serve/run-fx-prod.sh` launcher |
 | `PARALLAX_PYTHON` | Explicitly specify the Python interpreter `./parallax` switches to |
 | `PARALLAX_NO_REEXEC=1` | Disable automatic virtual environment re-execution |
-| `PARALLAX_KB_DIR` | Directory containing `kb.sqlite`, `cve.sqlite`, and `vectors.npy` |
 | `PARALLAX_TOOLS_DIR` | Root directory for external security tools (`bin/`, `sqlmap/`, `pylib/`, etc.) |
 | `PARALLAX_LAST_RUN_FILE` | Override the pointer file tracking the most recent `rundir` (default `./.parallax-last-run`) |
 | `FX_PROXY` | Optional proxy for public lookup/update tools (empty by default; proxies are disabled for localhost targets) |
@@ -394,7 +376,7 @@ When no directory is passed, these commands automatically target the most recent
 
 `--ctf` and `--blackbox` are mutually exclusive. In default `--blackbox` mode, strings resembling `flag{...}` are never exempted from redaction, no CTF flag fields are emitted, and flag-based early stopping is disabled.
 
-### 6. Fine-Grained Layer Control & Utilities
+### 6. Fine-Grained Layer Control
 
 ```bash
 # Execute or re-run individual pipeline layers
@@ -405,15 +387,6 @@ When no directory is passed, these commands automatically target the most recent
 ./parallax run l25 --rundir runs/demo --auto
 ./parallax run l4  --rundir runs/demo --auto
 ./parallax run l5  --rundir runs/demo --include-info
-
-# Local security knowledge & CVE Q&A
-./parallax ask "What known high-severity CVEs affect nginx 1.18.0?"
-
-# Start the zero-dependency local Web UI (forwards to http://127.0.0.1:8095/ask by default)
-./parallax ui --port 8096
-
-# Generate a Markdown report from a single-job JSONL audit log
-./parallax report mvp/logs/<session>.jsonl --out report.md
 ```
 
 ---
@@ -429,12 +402,8 @@ When no directory is passed, these commands automatically target the most recent
 | `parallax resume [RUNDIR]` | Lossless checkpoint resume | `--add-time <600\|300s\|10m\|1h>`, `--inject-auth`, `--reopen-auth-blocked`, `--hint-file`, `--escalate-model`, `--auto` |
 | `parallax auth [RUNDIR]` | Hot-inject same-origin account/session | `--auth`, `--identity`, `--bearer`, `--cookie`, `--role`, `--team`, `--verify`, `--reopen-auth-blocked` |
 | `parallax hint [RUNDIR]` | Inject direction hint or same-origin HTTP capture | `--task`, `--text`, `--raw-http` |
-| `parallax serve [action]` | Manage local inference & UI services | `start`, `stop`, `restart`, `status`, `--all`, `model`, `embed`, `backend` |
-| `parallax doctor` | Environment, KB, and tool readiness self-check | None |
-| `parallax ui` | Launch local Web UI | `--port`, `--mock` |
-| `parallax ask "question"` | Local security KB & CVE Q&A | `--json`, `--serve`, `--port` |
-| `parallax report <log>` | Export report from a single-job audit log | `--out` |
-| `parallax update` | Update offline CVE / Exploit-DB / KEV databases | `--check`, `--full` |
+| `parallax serve [action]` | Manage local inference service | `start`, `stop`, `restart`, `status` |
+| `parallax doctor` | Environment, prompts, and active tool readiness self-check | None |
 
 ---
 
@@ -443,6 +412,9 @@ When no directory is passed, these commands automatically target the most recent
 ```text
 parallax/
 ├── parallax                  Unified CLI entry point (auto venv switching & shortcuts)
+├── requirements.txt          Python runtime dependencies
+├── examples/
+│   └── accounts.example.json Multi-role authentication configuration template
 ├── pipeline/                 Layered pipeline & shared primitives
 │   ├── run.py                Subcommand dispatch, budget policy, resume orchestration
 │   ├── cli_ui.py             Terminal banners, grouped help, status & review card rendering
@@ -454,6 +426,7 @@ parallax/
 │   ├── l2_primitives.py      Deterministic vulnerability verification & multi-identity diffing
 │   ├── l2_guards.py          Write-operation, read-only task, and scope execution guards
 │   ├── deep_verify.py        Deep differential verification & structured payload probing
+│   ├── ctf_extract.py        Decoupled read-only CTF flag extractor & clue auditor (--ctf only)
 │   ├── l25_escalate.py       Layered failure attribution, cross-class derivation, escalation
 │   ├── l4_review.py          Polarity guardrails, A/B track routing, human verdict persistence
 │   ├── l5_report.py          Deterministic report assembly, fingerprint dedup, health checks
@@ -469,11 +442,10 @@ parallax/
 │   ├── oob_listener.py       Local OOB callback listener (optional external OAST bridge)
 │   ├── outputs.py            Output normalization & evidence pointer verification
 │   ├── path_utils.py         Standard-library URL/path normalization utilities
-│   ├── payloads.py           Layered generic probing payload sets
 │   └── tactical_skills.py    Protocol-semantic tactical hint cards
 ├── mvp/                      Single-job execution engine, tool registry & assertion core
 │   ├── agent.py              Tool-calling loop, context budgeting, audit logging
-│   ├── tools.py              39-tool registry & HTTP session management
+│   ├── tools.py              21-tool active registry & HTTP session management
 │   ├── codeexec.py           AST-restricted isolated Python verification script sandbox
 │   ├── guard.py              Scope enforcement, protocol gates, dangerous-call blocking
 │   ├── http_common.py        No-redirect hop-by-hop same-origin validation
@@ -488,27 +460,14 @@ parallax/
 │   ├── sec_tools.py          Optional external security tool wrappers
 │   ├── client_sec.py         Client-side security checks
 │   ├── server_sec.py         Server-side configuration & response header checks
-│   ├── kbtools.py            Read-only knowledge base & technique ID lookup
 │   ├── parsers.py            Tool output parsing, run profiles & secret redaction
 │   ├── compute.py            Deterministic hashing, HMAC & encoding utilities
 │   ├── validate.py           Evidence-chain reference validation
-│   ├── verdict.py            Verdict status enums & consistency validation
 │   ├── checklist.py          Structured coverage checklist reconstruction from audit logs
-│   ├── taskcard.py           Human task card & adjudication record management
-│   ├── governance.py         Finding governance & redaction helpers
 │   ├── audit.py              JSONL audit log writer
-│   ├── report.py             Single-job Markdown report generator
-│   ├── ask.py                Security Q&A CLI & lightweight HTTP backend
-│   ├── goals.py / tactics.py Goal decomposition & endpoint vulnerability heuristics
-│   ├── run_state.py          Single-job state persistence
-│   ├── engagement/           Cross-job asset & finding database modules
-│   ├── experience/           Experience recall & verification modules
-│   ├── findings/             Finding ledger & checkpoint modules
-│   └── prompts/ / system.md  Layered prompt templates
-├── kb/                       Knowledge base, CVE, hybrid vector retrieval & build scripts
-├── knowledge/                Generic enumeration wordlists & derived prompt chunks
-├── serve/                    Local inference & embedding server launch scripts
-└── ui/                       Zero-dependency local Web UI & lightweight forwarding server
+│   └── prompts/              Layered L0/L2 system prompt templates (system-l0.md, system-l2.md)
+├── knowledge/wordlists/      Generic path & operation enumeration wordlists
+└── serve/                    Parameterized local llama-server launch script
 ```
 
 ---
@@ -525,11 +484,10 @@ parallax/
 
 ## Troubleshooting
 
-1. **`./parallax doctor` reports inference or embedding server offline**: Run `./parallax serve`, then check `serve/parallax-model.log` or `serve/parallax-embed.log`.
-2. **`./parallax doctor` reports missing KB or CVE databases**: Ensure offline databases exist under `./kb/` or `../kb/`, or set `export PARALLAX_KB_DIR=/path/to/kb`.
-3. **Dynamic SPA recon captures no frontend API routes**: Verify `playwright` and Chromium are installed in the active virtual environment and pass `--browser-recon` explicitly.
-4. **A pipeline layer fails and exits**: Run `./parallax status` to locate the failed stage, inspect `errors/<layer>.error.json` -> `logs/*.jsonl` -> `l2_attempts.json`, fix the cause, and resume losslessly with `./parallax resume --add-time 10m --auto`.
-5. **Time budget expires with `budget_deferred` tasks remaining**: Run `./parallax resume --add-time 15m --auto` to append budget on top of elapsed time; already `proven` tasks are never re-executed.
+1. **`./parallax doctor` reports inference server offline**: Start Ollama or your OpenAI-compatible server (or run `MODEL_PATH=/path/to/model.gguf ./parallax serve` and inspect `serve/parallax-model.log`), and verify `FX_BASE` / `FX_ALIAS`.
+2. **Dynamic SPA recon captures no frontend API routes**: Verify `playwright` and Chromium are installed in the active virtual environment and pass `--browser-recon` explicitly.
+3. **A pipeline layer fails and exits**: Run `./parallax status` to locate the failed stage, inspect `errors/<layer>.error.json` -> `logs/*.jsonl` -> `l2_attempts.json`, fix the cause, and resume losslessly with `./parallax resume --add-time 10m --auto`.
+4. **Time budget expires with `budget_deferred` tasks remaining**: Run `./parallax resume --add-time 15m --auto` to append budget on top of elapsed time; already `proven` tasks are never re-executed.
 
 ---
 

@@ -23,8 +23,7 @@ Parallax 是一个面向**授权黑盒 Web 安全评估**与 **CTF 验证**的�
 | **A/B 双轨证据分流** | 高置信技术漏洞（B 档）自动确认；缺乏公开业务规格的对象/功能级越权（A 档）强制沉淀为双身份对照复核卡，杜绝把正常业务共享误判为高危。 |
 | **断点续跑与方向接力** | 全状态以 `rundir` JSON 文件落盘并经 `fcntl.flock` 互斥；支持 `resume --add-time` 增量追加预算，以及 `parallax hint` 注入测试方向或同源原始 HTTP 抓包。 |
 | **生存护栏与脚本沙箱** | 跨层共享限流/WAF 自适应退避与熔断器；验证脚本经 AST 白名单校验、作用域与平滑速率限制在隔离沙箱内执行。 |
-| **离线知识与 CVE 检索** | 集成 BM25 + 向量混合检索（RRF 融合）与本地 CVE / Exploit-DB / CISA KEV 离线查询，支持父目录资产自动回退。 |
-| **纯黑盒与 CTF 双档位** | `--blackbox`（默认）全链路脱敏且严守只读/非破坏边界；`--ctf` 启用自定义旗标匹配与命旗早停。 |
+| **纯黑盒与 CTF 双档位** | `--blackbox`（默认）全链路脱敏且严守只读/非破坏边界；`--ctf` 启用独立只读 CTF 提取器（`ctf_extract.py`）、自定义旗标匹配与命旗早停。 |
 
 ---
 
@@ -62,10 +61,8 @@ flowchart TD
         EA["证据断言与脱敏 (evidence_assert.py + parsers.py + confidentiality.py)"]
     end
 
-    subgraph Local["本地模型与离线知识底座"]
-        LLM["本地推理服务 (127.0.0.1:11434)"]
-        EMB["向量嵌入服务 (127.0.0.1:11435)"]
-        KB["离线知识与 CVE 库 (kb.sqlite + cve.sqlite + vectors.npy)"]
+    subgraph Local["本地模型与可选工具底座"]
+        LLM["本地 / OpenAI 兼容推理服务 (127.0.0.1:11434)"]
         EXT["可选外部安全工具 (tools/)"]
     end
 
@@ -94,8 +91,6 @@ flowchart TD
     ENG --> RL
     ENG --> LLM
     L25 --> LLM
-    ENG --> KB
-    KB --> EMB
     ENG --> EXT
 ```
 
@@ -214,7 +209,7 @@ pip install -r requirements.txt
 pip install playwright && playwright install chromium
 ```
 
-- **推理与向量服务（支持 llama-server、Ollama 或任意 OpenAI 兼容 API）**：
+- **推理服务（支持 llama-server、Ollama 或任意 OpenAI 兼容 API）**：
   - 主推理服务：任意兼容 `/v1/chat/completions` 的端点，通过 `FX_BASE`（默认 `http://127.0.0.1:11434`）、`FX_ALIAS`（模型名）及可选的 `FX_API_KEY` / `FX_API_KEY_FILE` 指定：
 
 ```bash
@@ -228,33 +223,22 @@ export FX_ALIAS=your-model-name
 export FX_API_KEY=sk-...
 
 # 方式 C：使用内置脚本拉起本机 llama-server
-MODEL_PATH=/path/to/your-model.gguf ./parallax serve model
+MODEL_PATH=/path/to/your-model.gguf ./parallax serve
 ```
 
-  - 向量嵌入服务（可选，用于混合向量检索）：任意兼容 `/v1/embeddings` 的端点，通过 `EMBED_BASE` 指定（默认 `http://127.0.0.1:11435`，如 `MODEL_PATH=/path/to/bge-m3.gguf ./parallax serve embed`）。
-- **离线知识库与外部工具（可选）**：
-  - 离线库放在 `./kb/`（`kb.sqlite`、`cve.sqlite`、`vectors.npy`、`vector_index.json`）或通过 `PARALLAX_KB_DIR` 指定；当本地 `./kb/` 缺失时，会自动回退探测 `../kb/`。
+- **可选外部安全工具**：
   - 外部安全工具（如 `ffuf`、`sqlmap`、`jsluice` 等）放在 `./tools/` 或通过 `PARALLAX_TOOLS_DIR` 指定；当本地 `./tools/bin` 缺失时，会自动回退探测 `../tools/`。
 
 ### 2. 启动服务与自检
 
 ```bash
-# 若使用本机 llama-server 脚本（如已通过 FX_BASE 对接 Ollama 或远端 API 可跳过）
-MODEL_PATH=/path/to/model.gguf ./parallax serve model
-MODEL_PATH=/path/to/bge-m3.gguf ./parallax serve embed
+# 若使用内置 llama-server 脚本（如已通过 FX_BASE 对接 Ollama 或远端 API 可跳过）
+MODEL_PATH=/path/to/model.gguf ./parallax serve
 ./parallax serve status
 ./parallax serve stop
 
-# 检查模型服务、知识库、CVE 库、工具注册（39 项）与系统提示词是否就绪
+# 检查模型服务、活跃工具注册（21 项）与 L0/L2 系统提示词是否就绪
 ./parallax doctor
-```
-
-如需构建或增量更新离线 CVE / Exploit-DB / KEV 数据：
-
-```bash
-./parallax update --check
-./parallax update           # 增量更新
-./parallax update --full    # 全量重建
 ```
 
 ### 3. 常用环境变量
@@ -265,11 +249,9 @@ MODEL_PATH=/path/to/bge-m3.gguf ./parallax serve embed
 | `FX_ALIAS` | 请求推理服务时携带的模型名/别名 |
 | `FX_API_KEY` | 外部或带鉴权 OpenAI 兼容 API 的 Bearer 密钥（留空则不带鉴权） |
 | `FX_API_KEY_FILE` | 存放 API 密钥的文件路径（仅在 `FX_API_KEY` 未设置且显式指定时读取） |
-| `EMBED_BASE` | OpenAI 兼容向量嵌入服务基础地址（默认 `http://127.0.0.1:11435`） |
-| `LLAMA_BIN` / `MODEL_PATH` | 内置 `serve/*.sh` 启动 `llama-server` 时使用的可执行文件与 GGUF 模型路径 |
+| `LLAMA_BIN` / `MODEL_PATH` | 内置 `serve/run-fx-prod.sh` 启动 `llama-server` 时使用的可执行文件与 GGUF 模型路径 |
 | `PARALLAX_PYTHON` | 显式指定 `./parallax` 自动切换的 Python 解释器路径 |
 | `PARALLAX_NO_REEXEC=1` | 禁用虚拟环境自动重执行 |
-| `PARALLAX_KB_DIR` | 指定 `kb.sqlite`、`cve.sqlite`、`vectors.npy` 所在目录 |
 | `PARALLAX_TOOLS_DIR` | 指定外部安全工具根目录（下含 `bin/`、`sqlmap/`、`pylib/` 等） |
 | `PARALLAX_LAST_RUN_FILE` | 覆盖默认记录最近一次 `rundir` 的指针文件路径（默认 `./.parallax-last-run`） |
 | `FX_PROXY` | 显式为公网查询/更新工具指定代理（默认为空，且对本机目标禁用代理） |
@@ -394,7 +376,7 @@ chmod 600 accounts.json
 
 `--ctf` 与 `--blackbox` 互斥；默认 `--blackbox` 模式下严禁豁免形似 `flag{...}` 的敏感字段脱敏，且不会输出任何 CTF 旗标字段或触发命旗早停。
 
-### 6. 分层精细控制与辅助工具
+### 6. 分层精细控制
 
 ```bash
 # 逐层执行与重跑
@@ -405,15 +387,6 @@ chmod 600 accounts.json
 ./parallax run l25 --rundir runs/demo --auto
 ./parallax run l4  --rundir runs/demo --auto
 ./parallax run l5  --rundir runs/demo --include-info
-
-# 安全知识与 CVE 问答
-./parallax ask "nginx 1.18.0 有哪些已知高危漏洞"
-
-# 启动本地 Web 界面（后端默认 http://127.0.0.1:8095/ask）
-./parallax ui --port 8096
-
-# 从单作业 JSONL 日志生成报告
-./parallax report mvp/logs/<session>.jsonl --out report.md
 ```
 
 ---
@@ -429,12 +402,8 @@ chmod 600 accounts.json
 | `parallax resume [RUNDIR]` | 断点无损续跑 | `--add-time <600\|300s\|10m\|1h>`、`--inject-auth`、`--reopen-auth-blocked`、`--hint-file`、`--escalate-model`、`--auto` |
 | `parallax auth [RUNDIR]` | 热注入同源账号/会话 | `--auth`、`--identity`、`--bearer`、`--cookie`、`--role`、`--team`、`--verify`、`--reopen-auth-blocked` |
 | `parallax hint [RUNDIR]` | 注入方向提示或同源 HTTP 抓包 | `--task`、`--text`、`--raw-http` |
-| `parallax serve [操作]` | 启停本地服务 | `start`、`stop`、`restart`、`status`、`--all`、`model`、`embed`、`backend` |
-| `parallax doctor` | 环境、知识库与工具就绪自检 | 无 |
-| `parallax ui` | 启动本地 Web 界面 | `--port`、`--mock` |
-| `parallax ask "问题"` | 本地安全知识与 CVE 问答 | `--json`、`--serve`、`--port` |
-| `parallax report <日志>` | 从单作业日志导出报告 | `--out` |
-| `parallax update` | 更新离线 CVE / Exploit-DB / KEV | `--check`、`--full` |
+| `parallax serve [操作]` | 启停本地模型推理服务 | `start`、`stop`、`restart`、`status` |
+| `parallax doctor` | 环境、提示词与活跃工具就绪自检 | 无 |
 
 ---
 
@@ -443,6 +412,9 @@ chmod 600 accounts.json
 ```text
 parallax/
 ├── parallax                  统一 CLI 入口（支持虚拟环境自动切换与快捷命令）
+├── requirements.txt          Python 运行依赖清单
+├── examples/
+│   └── accounts.example.json 多角色认证配置示例模板
 ├── pipeline/                 分层流水线与公共原语
 │   ├── run.py                命令行子命令调度、预算策略、续跑编排
 │   ├── cli_ui.py             终端横幅、分组帮助、状态看板与复核卡渲染
@@ -454,6 +426,7 @@ parallax/
 │   ├── l2_primitives.py      确定性漏洞验证与多身份对照原语
 │   ├── l2_guards.py          写操作、只读任务与作用域执行守卫
 │   ├── deep_verify.py        深度差分验证与结构化载荷探测
+│   ├── ctf_extract.py        CTF 专属只读提取器与旗标审计（仅 --ctf 生效）
 │   ├── l25_escalate.py       失败分层归因、跨类派生与升级重派
 │   ├── l4_review.py          极性护栏、A/B 轨道分流与人工裁决落盘
 │   ├── l5_report.py          确定性报告拼装、指纹归并与健康校验
@@ -469,11 +442,10 @@ parallax/
 │   ├── oob_listener.py       本地带外回调监听（可选对接外部 OAST）
 │   ├── outputs.py            产出规范化与证据指针校验
 │   ├── path_utils.py         URL / 路径归一化纯标准库工具
-│   ├── payloads.py           通用分层探测载荷集
 │   └── tactical_skills.py    基于协议语义的战术状态提示卡
 ├── mvp/                      单作业执行引擎、工具注册与断言核心
 │   ├── agent.py              工具调用循环、上下文预算与审计落盘
-│   ├── tools.py              39 项工具注册表与 HTTP 会话管理
+│   ├── tools.py              21 项活跃工具注册表与 HTTP 会话管理
 │   ├── codeexec.py           AST 受限的隔离 Python 验证脚本沙箱
 │   ├── guard.py              作用域校验、协议门禁与危险调用拦截
 │   ├── http_common.py        禁重定向逐跳同源检查共享实现
@@ -488,27 +460,14 @@ parallax/
 │   ├── sec_tools.py          可选外部安全工具封装
 │   ├── client_sec.py         客户端安全检查工具
 │   ├── server_sec.py         服务端配置与响应头安全检查
-│   ├── kbtools.py            知识库与技术编号只读查询
 │   ├── parsers.py            工具输出解析、运行档位与敏感值脱敏
 │   ├── compute.py            哈希、HMAC 与编码确定性计算工具
 │   ├── validate.py           证据链引用校验
-│   ├── verdict.py            结论状态枚举与一致性校验
 │   ├── checklist.py          审计日志结构化覆盖清单重建
-│   ├── taskcard.py           人工任务卡与裁决记录管理
-│   ├── governance.py         发现治理与脱敏辅助
 │   ├── audit.py              JSONL 审计日志写入器
-│   ├── report.py             单作业 Markdown 报告生成
-│   ├── ask.py                安全知识问答 CLI 与轻量 HTTP 后端
-│   ├── goals.py / tactics.py 目标拆解与端点漏洞启发提示
-│   ├── run_state.py          单作业状态持久化
-│   ├── engagement/           跨作业资产与发现数据库模块
-│   ├── experience/           经验召回与校验模块
-│   ├── findings/             发现账本与检查点模块
-│   └── prompts/ / system.md  分层提示词模板
-├── kb/                       知识库、CVE 与向量混合检索及建库脚本
-├── knowledge/                通用枚举词表与提示词分块
-├── serve/                    本地推理与 embedding 服务启动脚本
-└── ui/                       零外部依赖本地 Web 界面与轻量转发服务
+│   └── prompts/              分层 L0/L2 系统提示词模板（system-l0.md、system-l2.md）
+├── knowledge/wordlists/      通用路径与操作枚举词表
+└── serve/                    参数化本地 llama-server 启动脚本
 ```
 
 ---
@@ -525,11 +484,10 @@ parallax/
 
 ## 常见问题排查
 
-1. **`./parallax doctor` 提示模型或 embedding 服务未启动**：运行 `./parallax serve`，随后查看 `serve/parallax-model.log` 或 `serve/parallax-embed.log`。
-2. **`./parallax doctor` 提示知识库或 CVE 库缺失**：确认离线库位于 `./kb/` 或 `../kb/`，或显式设置 `export PARALLAX_KB_DIR=/path/to/kb`。
-3. **动态 SPA 测绘未捕获到前端接口**：确认当前 Python 虚拟环境已安装 `playwright` 及 Chromium，并在扫描时显式传入 `--browser-recon`。
-4. **某层运行报错中断**：执行 `./parallax status` 定位失败阶段，按 `errors/<layer>.error.json` → `logs/*.jsonl` → `l2_attempts.json` 顺序排查，修复后用 `./parallax resume --add-time 10m --auto` 无损续跑。
-5. **时间预算提前结束并存在 `budget_deferred` 任务**：使用 `./parallax resume --add-time 15m --auto` 直接在已耗时间上追加预算续跑，已 `proven` 任务不会重复执行。
+1. **`./parallax doctor` 提示模型服务未启动**：启动 Ollama 或 OpenAI 兼容服务（或运行 `MODEL_PATH=/path/to/model.gguf ./parallax serve` 并查看 `serve/parallax-model.log`），确认 `FX_BASE` 与 `FX_ALIAS` 配置正确。
+2. **动态 SPA 测绘未捕获到前端接口**：确认当前 Python 虚拟环境已安装 `playwright` 及 Chromium，并在扫描时显式传入 `--browser-recon`。
+3. **某层运行报错中断**：执行 `./parallax status` 定位失败阶段，按 `errors/<layer>.error.json` → `logs/*.jsonl` → `l2_attempts.json` 顺序排查，修复后用 `./parallax resume --add-time 10m --auto` 无损续跑。
+4. **时间预算提前结束并存在 `budget_deferred` 任务**：使用 `./parallax resume --add-time 15m --auto` 直接在已耗时间上追加预算续跑，已 `proven` 任务不会重复执行。
 
 ---
 

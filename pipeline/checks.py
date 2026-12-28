@@ -12,8 +12,6 @@ import os
 import re
 import time
 
-import requests
-
 
 AUDIT_HEAD_LIMIT = 2000
 
@@ -29,47 +27,6 @@ def _empty_result():
         "elapsed_ms": 0,
         "request": {"method": "", "url": "", "body": None},
     }
-
-
-def send(method, url, *, headers=None, json_body=None, data=None, timeout=10,
-         audit_path=None):
-    """发送一次请求，完整保留响应正文；异常转为结果返回。"""
-    result = _empty_result()
-    started = time.perf_counter()
-    try:
-        result["request"]["method"] = str(method)
-        result["request"]["url"] = str(url)
-        if json_body is not None:
-            result["request"]["body"] = json.dumps(json_body, ensure_ascii=False)
-        elif data is not None:
-            result["request"]["body"] = str(data)
-
-        # 两种正文同时传入时，以 JSON 正文为准，与记录保持一致。
-        response = requests.request(
-            method,
-            url,
-            headers=headers,
-            json=json_body,
-            data=data if json_body is None else None,
-            timeout=timeout,
-            verify=False,
-            allow_redirects=True,
-        )
-        result.update({
-            "status": response.status_code,
-            "headers": {
-                str(key).lower(): str(value)[:200]
-                for key, value in response.headers.items()
-            },
-            "body": response.text,
-            "ok": True,
-        })
-    except Exception as exc:
-        result["error"] = str(exc)
-    # 审计 harness 直接发出的请求，供证据核验引用。
-    if audit_path:
-        _audit(result, audit_path)
-    return result
 
 
 def _audit(result, path, *, return_line=False, tool="http_request", event="tool_call", extra=None):
@@ -166,110 +123,6 @@ def read_state(audit_path, url, *, identity=None, json_pointer_root="/", return_
     if return_line:
         return body, result["status"], line_no
     return body, result["status"]
-
-
-def send_many(method, url, candidates, *, headers=None, field=None, timeout=10,
-              stop_on_predicate=None):
-    """逐个发送候选内容，仅在调用方提供的停止条件成立时提前结束。"""
-    request_headers = dict(headers or {})
-    if field is None:
-        # 避免调用方使用不同大小写的同名请求头产生冲突。
-        request_headers = {
-            key: value for key, value in request_headers.items()
-            if key.lower() != "content-type"
-        }
-        request_headers["Content-Type"] = "text/plain"
-
-    results = []
-    for index, candidate in enumerate(candidates, 1):
-        if field is not None:
-            result = send(method, url, headers=request_headers,
-                          json_body={field: candidate}, timeout=timeout)
-        else:
-            result = send(method, url, headers=request_headers,
-                          data=candidate, timeout=timeout)
-        result.update({"candidate": candidate, "index": index})
-        results.append(result)
-        if stop_on_predicate is not None and stop_on_predicate(result):
-            break
-    return results
-
-
-def compare_verbatim(expected, body):
-    """在原始正文中直接查找子串，不做解码或规范化。"""
-    # 避免 expected 或 body 为 None 时在 len() / .find() 抛异常。
-    if expected is None or body is None:
-        return {"matched": False, "offset": None, "expected_len": 0}
-    expected = str(expected)
-    body = str(body)
-    if not expected:
-        return {"matched": False, "offset": None, "expected_len": 0}
-    offset = body.find(expected)
-    return {
-        "matched": offset >= 0,
-        "offset": offset if offset >= 0 else None,
-        "expected_len": len(expected),
-    }
-
-
-def _call_safely(fn):
-    """执行零参数回调，把回调异常转换成统一结果。"""
-    started = time.perf_counter()
-    try:
-        return fn()
-    except Exception as exc:
-        result = _empty_result()
-        result["error"] = str(exc)
-        result["elapsed_ms"] = int((time.perf_counter() - started) * 1000)
-        return result
-
-
-def read_back(write_fn, read_fn, *, attempts=3):
-    """先写入，再按次数读取；仅根据传输结果和状态码推进阶段。"""
-    write_result = _call_safely(write_fn)
-    if not write_result.get("ok") or write_result.get("status") not in (200, 201, 202, 204):   # 写接口常返回 201/202/204
-        return {"phase": "write_failed", "write": write_result, "read": None}
-
-    read_result = None
-    for _ in range(attempts):
-        read_result = _call_safely(read_fn)
-        if read_result.get("ok") and read_result.get("status") == 200:
-            return {"phase": "read_ok", "write": write_result, "read": read_result}
-    return {"phase": "read_failed", "write": write_result, "read": read_result}
-
-
-def classify_status(status):
-    """按 HTTP 状态码范围和指定的单独状态返回分类。"""
-    if not isinstance(status, int):
-        return "unknown"
-    if 200 <= status < 300:
-        return "ok"
-    if 300 <= status < 400:
-        return "redirect"
-    if status == 401:
-        return "unauthorized"
-    if status == 403:
-        return "forbidden"
-    if status == 404:
-        return "not_found"
-    if 400 <= status < 500:
-        return "client_error"
-    if 500 <= status < 600:
-        return "server_error"
-    return "unknown"
-
-
-def summarise(results):
-    """统计状态码、状态分类和传输异常数量，不解释结果含义。"""
-    summary = {"total": len(results), "by_status": {}, "by_class": {}, "errors": 0}
-    for result in results:
-        status = result.get("status")
-        status_class = classify_status(status)
-        summary["by_status"][status] = summary["by_status"].get(status, 0) + 1
-        summary["by_class"][status_class] = summary["by_class"].get(status_class, 0) + 1
-        if not result.get("ok"):
-            summary["errors"] += 1
-    return summary
 
 
 # 预检产生的 primary_failure 值；全部表示无法评估，不是漏洞发现。

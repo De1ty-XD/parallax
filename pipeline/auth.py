@@ -55,6 +55,11 @@ _PURE_URL_PATH_RE = re.compile(r"^/[A-Za-z0-9_./\-{}<>:]{1,180}$")
 _STRUCTURAL_PROTOCOL_TOKENS = frozenset({
     "http", "https", "ws", "wss", "localhost", "true", "false",
     "null", "none", "bearer", "basic", "digest",
+    "text", "html", "json", "xml", "plain", "utf-8", "utf8", "charset",
+    "application", "multipart", "form-data", "urlencoded", "javascript",
+    "octet-stream", "same-origin", "cross-origin", "include", "omit",
+    "cors", "no-cors", "authorization", "content-type", "accept",
+    "cookie", "set-cookie", "password", "username", "email", "hidden",
 })
 
 
@@ -184,7 +189,7 @@ def _should_remember_cookie_val(cname, cval, *, profile=None, flag_regex=None):
     v = cval.strip()
     if len(v) < 4 or v in ("<ref>", "<redacted>"):
         return False
-    if v.lower() in _BENIGN_COOKIE_VALUES or _has_ctf_flag_shape(v, profile=profile, flag_regex=flag_regex):
+    if v.lower() in _BENIGN_COOKIE_VALUES or _is_structural_protocol_value(v) or _has_ctf_flag_shape(v, profile=profile, flag_regex=flag_regex):
         return False
     if str(cname or "").strip().lower() in _non_session_cookie_names():
         return False
@@ -307,7 +312,7 @@ def _remember(value, *, profile=None, flag_regex=None):
                         elif (
                             len(item.strip()) >= 4
                             and not item.strip().isdigit()
-                            and (low == "password" or not _is_structural_protocol_value(item))
+                            and not _is_structural_protocol_value(item)
                         ):
                             _SECRETS.add(item)
             elif low == "headers" and isinstance(item, dict):
@@ -625,6 +630,10 @@ def _client(origin, identity, session=None):
         raise ValueError("identity origin mismatch")
     tools.check_scope(origin)
     client = tools.requests.Session()
+    if hasattr(tools, "_apply_active_proxy"):
+        tools._apply_active_proxy(client)
+    else:
+        client.trust_env = False
     headers, cookies = materialise(session or {})
     client.headers.update(headers)
     for cookie in cookies:
