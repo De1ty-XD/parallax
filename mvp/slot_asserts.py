@@ -944,9 +944,27 @@ def _is_login_or_spa_or_error(ev, content_type=""):
         return True, "返回 SPA 前端兜底壳页，未取得受保护功能结果"
     parsed = _safe_json(text)
     if isinstance(parsed, dict) and parsed:
-        err_keys = {"error", "errors", "message", "detail", "details", "status", "code", "ok"}
-        if set(str(k).lower() for k in parsed.keys()).issubset(err_keys):
-            if any(k in {str(x).lower() for x in parsed} for k in ("error", "errors")):
+        low_map = {str(k).strip().lower(): v for k, v in parsed.items()}
+        for fk in ("success", "ok", "authenticated", "logged_in", "is_authenticated"):
+            if fk in low_map:
+                fv = low_map[fk]
+                if (
+                    fv is False
+                    or (isinstance(fv, (int, float)) and not isinstance(fv, bool) and fv == 0)
+                    or (isinstance(fv, str) and fv.strip().lower() in ("false", "0", "no", "fail", "failed", "error"))
+                ):
+                    return True, "返回显式失败状态 JSON 响应，未取得受保护功能结果"
+        st_val = low_map.get("status")
+        if isinstance(st_val, str) and st_val.strip().lower() in (
+            "error", "err", "fail", "failed", "denied", "unauthorized", "forbidden",
+        ):
+            return True, "返回显式错误状态 JSON 响应，未取得受保护功能结果"
+        err_keys = {
+            "error", "errors", "message", "msg", "detail", "details",
+            "cause", "reason", "status", "code", "ok", "success", "statuscode",
+        }
+        if set(low_map.keys()).issubset(err_keys):
+            if any(k in low_map for k in ("error", "errors", "cause")):
                 return True, "返回错误 JSON 响应，未取得受保护功能结果"
     return False, ""
 

@@ -1282,6 +1282,97 @@ def has_cross_attack_pivot_candidates(rundir: str, batch_tasks) -> bool:
     return False
 
 
+_PARTIAL_FLAG_PREFIX_RE = re.compile(r"\b(?:flag|ctf|key)\{[A-Za-z0-9_@!?.:\-]{4,64}", re.I)
+
+
+def adaptive_blind_extract_enabled() -> bool:
+    """回滚开关：FX_ADAPTIVE_BLIND_EXTRACT=0 时停用已确认盲注部分进展的单次自适应续提。"""
+    return os.environ.get("FX_ADAPTIVE_BLIND_EXTRACT", "1").strip() != "0"
+
+
+def _detect_partial_blind_extract_progress(rundir: str, task: dict, attempts_for_task=()) -> str:
+    """检测已进入 focus_extraction 的盲注任务是否产出了未闭合旗标前缀或脚本长输出，以决定是否允许单次续提。"""
+    if not adaptive_blind_extract_enabled() or not isinstance(task, dict):
+        return ""
+    if not bool(task.get("focus_extraction")) or bool(task.get("adaptive_extract_continued")):
+        return ""
+    atk_l = str(task.get("attack") or "").strip().lower()
+    if atk_l not in _CTF_EXTRACT_ATTACKS:
+        return ""
+
+    blobs: list[str] = []
+    atts = list(attempts_for_task or ())
+    if not atts and rundir:
+        tid = str(task.get("task_id") or "")
+        if tid:
+            try:
+                atts = [a for a in (state.read(rundir, "l2_attempts") or ()) if isinstance(a, dict) and a.get("task_id") == tid]
+            except Exception:                                     # noqa: BLE001
+                atts = []
+    for a in atts:
+        if isinstance(a, dict):
+            blobs.append(_attempt_body_blob(a))
+
+    if rundir:
+        try:
+            wm = state.get_task_working_memory(rundir, state.root_task_id_of(task))
+            if isinstance(wm, dict):
+                for wk in ("notes", "summary", "last_output", "partial_extract_hint"):
+                    wv = wm.get(wk)
+                    if isinstance(wv, str) and wv.strip():
+                        blobs.append(wv)
+        except Exception:                                         # noqa: BLE001
+            pass
+
+    script_progress = ""
+    log_p = str(task.get("log_path") or "").strip()
+    if log_p and os.path.isfile(log_p):
+        try:
+            with open(log_p, encoding="utf-8", errors="replace") as _lfh:
+                for raw_ln in _lfh:
+                    raw_ln = raw_ln.strip()
+                    if not raw_ln:
+                        continue
+                    try:
+                        rec = json.loads(raw_ln)
+                    except ValueError:
+                        continue
+                    if not isinstance(rec, dict):
+                        continue
+                    ev_b = rec.get("evidence_body")
+                    if isinstance(ev_b, str) and ev_b:
+                        blobs.append(ev_b)
+                    rh_raw = rec.get("result_head")
+                    rh_d = None
+                    if isinstance(rh_raw, dict):
+                        rh_d = rh_raw
+                    elif isinstance(rh_raw, str) and rh_raw.strip():
+                        blobs.append(rh_raw)
+                        try:
+                            parsed = json.loads(rh_raw)
+                            if isinstance(parsed, dict):
+                                rh_d = parsed
+                        except ValueError:
+                            rh_d = None
+                    if rec.get("tool") == "run_verify_script" and isinstance(rh_d, dict):
+                        rc_val = rh_d.get("request_count")
+                        out_s = str(rh_d.get("stdout") or ev_b or "").strip()
+                        if isinstance(rc_val, int) and not isinstance(rc_val, bool) and rc_val >= 28:
+                            if len([ch for ch in out_s if ch.isprintable() and not ch.isspace()]) >= 6:
+                                if not evidence_assert.detect_ctf_flag(out_s, profile="ctf"):
+                                    script_progress = out_s.replace("\n", " ")[:64]
+        except OSError:
+            pass
+
+    for blob in blobs:
+        if not blob or evidence_assert.detect_ctf_flag(blob, profile="ctf"):
+            continue
+        m = _PARTIAL_FLAG_PREFIX_RE.search(blob)
+        if m:
+            return m.group(0)[:64]
+    return script_progress
+
+
 def has_ctf_extract_candidates(rundir: str, batch_tasks, *, profile: str | None = None) -> bool:
     """供 run.py 判定升阶批次跑完后是否新产出无旗 T3 finding 需触发 1 轮受控提取（只读、零副作用）。"""
     if not rundir or not deep_verify.ctf_continue_on_safe_t3():
@@ -1311,20 +1402,35 @@ def has_ctf_extract_candidates(rundir: str, batch_tasks, *, profile: str | None 
         for t in all_tasks
         if isinstance(t, dict) and t.get("focus_extraction") is True
     }
+    continued_roots = {
+        state.root_task_id_of(t)
+        for t in all_tasks
+        if isinstance(t, dict) and t.get("adaptive_extract_continued") is True
+    }
     max_r = _max_esc_subrounds()
     for t in (batch_tasks or ()):
         if not isinstance(t, dict):
             continue
         tid = str(t.get("task_id") or "")
         rid = state.root_task_id_of(t)
-        if not tid or rid in extracted_roots or bool(t.get("focus_extraction")):
+        if not tid:
             continue
         cur_r = _safe_nonneg_int(t.get("escalation_round"), 0)
-        is_piv = str(t.get("source") or "").strip().lower() == "cross_attack_pivot"
-        if not is_piv and t.get("focus_escalation") is True:
-            continue
-        if cur_r > 1 or cur_r >= max_r:
-            continue
+        is_adaptive = (
+            bool(t.get("focus_extraction"))
+            and rid not in continued_roots
+            and cur_r <= 2
+            and cur_r < max_r
+            and bool(_detect_partial_blind_extract_progress(rundir, t))
+        )
+        if not is_adaptive:
+            if rid in extracted_roots or bool(t.get("focus_extraction")):
+                continue
+            is_piv = str(t.get("source") or "").strip().lower() == "cross_attack_pivot"
+            if not is_piv and t.get("focus_escalation") is True:
+                continue
+            if cur_r > 1 or cur_r >= max_r:
+                continue
         atk_l = str(t.get("attack") or "").strip().lower()
         if atk_l not in _CTF_EXTRACT_ATTACKS:
             continue
@@ -2825,6 +2931,7 @@ def run(rundir, *, interactive_hint=None, hint_file=None,
     })
     _task_ids_now = {t["task_id"] for t in tasks}
     ctf_extract_candidates = []
+    adaptive_hints_by_tid: dict[str, str] = {}
     if (
         eff_profile == "ctf"
         and deep_verify.ctf_continue_on_safe_t3()
@@ -2835,17 +2942,28 @@ def run(rundir, *, interactive_hint=None, hint_file=None,
             for t_prev in tasks
             if isinstance(t_prev, dict) and t_prev.get("focus_extraction") is True
         }
+        continued_roots = {
+            state.root_task_id_of(t_prev)
+            for t_prev in tasks
+            if isinstance(t_prev, dict) and t_prev.get("adaptive_extract_continued") is True
+        }
         for rid, (task, x) in latest_by_root.items():
-            if rid in pending_roots or rid in extracted_roots:
+            if rid in pending_roots:
                 continue
             cur_ce_round = _safe_nonneg_int(task.get("escalation_round"), 0)
-            is_piv_src = str(task.get("source") or "").strip().lower() == "cross_attack_pivot"
-            if bool(task.get("focus_extraction")):
-                continue
-            if not is_piv_src and task.get("focus_escalation") is True:
-                continue
-            if cur_ce_round > 1 or cur_ce_round >= max_esc_rounds:
-                continue
+            prog_hint = ""
+            if bool(task.get("focus_extraction")) and rid not in continued_roots and cur_ce_round <= 2 and cur_ce_round < max_esc_rounds:
+                prog_hint = _detect_partial_blind_extract_progress(rundir, task, by_task.get(task["task_id"], ()))
+            if not prog_hint:
+                if rid in extracted_roots or bool(task.get("focus_extraction")):
+                    continue
+                is_piv_src = str(task.get("source") or "").strip().lower() == "cross_attack_pivot"
+                if not is_piv_src and task.get("focus_escalation") is True:
+                    continue
+                if cur_ce_round > 1 or cur_ce_round >= max_esc_rounds:
+                    continue
+            else:
+                adaptive_hints_by_tid[task["task_id"]] = prog_hint
             atk_l = str(task.get("attack") or "").strip().lower()
             if atk_l not in _CTF_EXTRACT_ATTACKS:
                 continue
@@ -3019,6 +3137,7 @@ def run(rundir, *, interactive_hint=None, hint_file=None,
                 )
             )
             next_ce_r = _safe_nonneg_int(task.get("escalation_round"), 0) + 1
+            adap_hint = adaptive_hints_by_tid.get(task["task_id"], "")
             nt = _make_escalation_task(
                 task, decision, t_atts,
                 next_round=next_ce_r,
@@ -3026,8 +3145,15 @@ def run(rundir, *, interactive_hint=None, hint_file=None,
                 focus_rounds=f_rounds,
                 allow_verify_script=allow_vs,
                 root_id=rid,
-                extraction_focus=is_confirmed_t3,
+                extraction_focus=(is_confirmed_t3 or bool(adap_hint)),
             )
+            if adap_hint:
+                nt["adaptive_extract_continued"] = True
+                nt["partial_extract_hint"] = adap_hint[:80]
+                nt["escalation_hint"] = (
+                    f"{nt.get('escalation_hint') or ''}\n"
+                    f"已提取部分进展（勿从头重跑，请从末尾继续）：{adap_hint[:80]}"
+                ).strip()
         elif is_focus:
             cur_round = _safe_nonneg_int(task.get("escalation_round"), 0)
             next_round = cur_round + 1
@@ -3551,7 +3677,24 @@ def run(rundir, *, interactive_hint=None, hint_file=None,
         print("  + 生成了 %d 条升级/新发现路由任务（常规上限 %d + 发现路由上限 %d）" % (
             len(new_tasks), MAX_ESCALATIONS, disc_cap))
         for t in new_tasks:
-            print("    ↻ %-18s %s" % (t["attack"], str(t["endpoint"])[-48:]))
+            print("    ↻ %-18s %s" % (t["attack"], _format_endpoint_brief(str(t["endpoint"]))))
 
     state.write(rundir, "l25", decisions)
     return decisions
+
+
+def _format_endpoint_brief(url: str, max_len: int = 76) -> str:
+    """保留 URL 协议与源站前缀的简洁摘要格式化，避免截断成 'ttp://...'。"""
+    u = str(url or "").strip()
+    if len(u) <= max_len:
+        return u
+    try:
+        sp = urllib.parse.urlsplit(u)
+        if sp.scheme and sp.netloc:
+            prefix = f"{sp.scheme}://{sp.netloc}"
+            rem = max_len - len(prefix) - 3
+            if rem >= 12:
+                return f"{prefix}/…/{u[-rem:].lstrip('/')}"
+    except ValueError:
+        pass
+    return u[: max(8, max_len - 1)] + "…"

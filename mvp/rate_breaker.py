@@ -285,6 +285,16 @@ _GENERIC_CHALLENGE_MUTATION_RE = re.compile(
     r"|enable\s+javascript\s+and\s+cookies\s+to\s+continue)",
     re.I,
 )
+_EXPLICIT_CAPTCHA_WIDGET_RE = re.compile(
+    r"(?:\bg-recaptcha\b|google\.com/recaptcha|\bh-captcha\b|hcaptcha\.com/1/api\.js"
+    r"|cf-turnstile|challenges\.cloudflare\.com/turnstile|\b__cf_chl_opt\b"
+    r"|\binitGeetest\b|\bgeetest_challenge\b|datadome\.co/captcha|verify\s+you\s+are\s+human)",
+    re.I,
+)
+_JSON_CAPTCHA_ERRORS = frozenset({
+    "captcha_required", "invalid_captcha", "human_verification_required",
+    "challenge_required", "turnstile_required", "recaptcha_required",
+})
 _ALLOWED_PROXY_SCHEMES = frozenset({"http", "https", "socks5", "socks5h"})
 
 
@@ -294,6 +304,32 @@ def l2_rate_guard_enabled() -> bool:
 
 def unified_rate_guard_enabled() -> bool:
     return os.environ.get("FX_UNIFIED_RATE_GUARD", "1").strip() != "0"
+
+
+def per_route_rate_guard_enabled() -> bool:
+    return os.environ.get("FX_PER_ROUTE_RATE_GUARD", "1").strip() != "0"
+
+
+_UUID_SEG_RE = re.compile(
+    r"\A[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z",
+    re.I,
+)
+
+
+def _route_bucket_of(url: str) -> str:
+    """提取通用路由冷却桶（取前 3 个非纯数字/非 UUID 路径段并转小写）。"""
+    path = urlsplit(str(url or "")).path or "/"
+    kept: list[str] = []
+    for raw_seg in path.split("/"):
+        seg = raw_seg.strip()
+        if not seg:
+            continue
+        if seg.isdigit() or _UUID_SEG_RE.match(seg):
+            continue
+        kept.append(seg.lower())
+        if len(kept) >= 3:
+            break
+    return "/" + "/".join(kept) if kept else "/"
 
 
 def _safe_nonneg_int(val, default: int = 0) -> int:
@@ -480,11 +516,25 @@ def classify_defense_signal(status, headers=None, body: str = "", *, baseline_si
                         code_is_429 = True
                         break
                 err_is_rl = False
-                for ek in ("error", "type"):
+                err_is_captcha = False
+                for ek in ("error", "type", "code", "message"):
                     ev = parsed.get(ek)
-                    if isinstance(ev, str) and ev.strip().lower() in ("rate_limit_exceeded", "too_many_requests"):
-                        err_is_rl = True
-                        break
+                    if isinstance(ev, str):
+                        ev_low = ev.strip().lower()
+                        if ev_low in ("rate_limit_exceeded", "too_many_requests"):
+                            err_is_rl = True
+                        elif ev_low in _JSON_CAPTCHA_ERRORS or "captcha_required" in ev_low:
+                            err_is_captcha = True
+                if parsed.get("captcha_required") is True or err_is_captcha:
+                    out.update(
+                        blocked=True,
+                        kind="human_challenge",
+                        soft_block=True,
+                        human_challenge_required=True,
+                        rule="json_human_challenge",
+                        source="body_json",
+                    )
+                    return out
                 if code_is_429 or parsed_retry is not None or err_is_rl:
                     eff_retry = parsed_retry if parsed_retry is not None else parse_retry_after(hdrs)
                     out.update(
@@ -515,7 +565,18 @@ def classify_defense_signal(status, headers=None, body: str = "", *, baseline_si
                     blocked=True,
                     kind="waf_block",
                     soft_block=True,
+                    human_challenge_required=bool(_EXPLICIT_CAPTCHA_WIDGET_RE.search(b_str)),
                     rule="html_challenge_shell",
+                    source="body_html",
+                )
+                return out
+            if _EXPLICIT_CAPTCHA_WIDGET_RE.search(b_str):
+                out.update(
+                    blocked=True,
+                    kind="human_challenge",
+                    soft_block=True,
+                    human_challenge_required=True,
+                    rule="html_captcha_widget",
                     source="body_html",
                 )
                 return out
@@ -564,9 +625,15 @@ class _SurvivalOriginState:
     clean_baseline_url: str = ""
     clean_baseline_sig: dict | None = None
     probe_in_flight: bool = False
+    human_challenge_endpoints: list[str] = None  # type: ignore[assignment]
+    rate_limited_routes: list[str] = None  # type: ignore[assignment]
     serial_lock: threading.RLock = None  # type: ignore[assignment]
 
     def __post_init__(self):
+        if self.human_challenge_endpoints is None:
+            self.human_challenge_endpoints = []
+        if self.rate_limited_routes is None:
+            self.rate_limited_routes = []
         if self.serial_lock is None:
             self.serial_lock = threading.RLock()
 
@@ -750,6 +817,16 @@ class BlackboxSurvivalGuard:
                     and 0 <= orig_pidx < len(self._proxy_pool)
                 ):
                     self._active_proxy_idx = orig_pidx
+                hc_raw = item.get("human_challenge_endpoints")
+                if isinstance(hc_raw, list):
+                    st.human_challenge_endpoints = [
+                        str(x).strip() for x in hc_raw if isinstance(x, str) and x.strip()
+                    ][:64]
+                rlr_raw = item.get("rate_limited_routes")
+                if isinstance(rlr_raw, list):
+                    st.rate_limited_routes = [
+                        str(x).strip() for x in rlr_raw if isinstance(x, str) and x.strip()
+                    ][:64]
         return True
 
     def save_state(self) -> bool:
@@ -780,6 +857,8 @@ class BlackboxSurvivalGuard:
                     "skipped": int(st.skipped),
                     "clean_baseline_url": str(st.clean_baseline_url or ""),
                     "clean_baseline_sig": dict(st.clean_baseline_sig) if isinstance(st.clean_baseline_sig, dict) else None,
+                    "human_challenge_endpoints": list(st.human_challenge_endpoints or []),
+                    "rate_limited_routes": list(st.rate_limited_routes or []),
                     "active_proxy_idx": int(pidx),
                     "cooldown_remaining_sec": round(min(self._max_wait, rem), 4),
                 }
@@ -899,17 +978,48 @@ class BlackboxSurvivalGuard:
                 for orig, st in self._origins.items()
             }
 
+    def is_origin_globally_throttled(self, url: str) -> bool:
+        origin = self._origin_of(url)
+        with self._lock:
+            st = self._origins.get(origin)
+            if st is None:
+                return False
+            if st.exhausted:
+                return True
+            if not st.throttled_single_slot:
+                return False
+            return bool(
+                st.waf_detected
+                or bool(st.human_challenge_endpoints)
+                or st.conn_errors >= self._conn_after
+                or len(st.rate_limited_routes) >= 2
+                or not per_route_rate_guard_enabled()
+            )
+
     @contextmanager
     def acquire_slot(self, url: str):
         origin = self._origin_of(url)
+        rb = _route_bucket_of(url)
         with self._lock:
             st = self._get_state(origin)
             if st.exhausted:
                 st.skipped += 1
                 reason = st.last_reason or "hard_ban"
                 raise RateLimitCircuitOpen(f"rate_guard_circuit_open:{reason}")
-            need_serial = st.throttled_single_slot
+            route_isolated_bypass = (
+                per_route_rate_guard_enabled()
+                and not st.waf_detected
+                and not st.human_challenge_endpoints
+                and st.conn_errors < self._conn_after
+                and 0 < len(st.rate_limited_routes) < 2
+                and rb not in st.rate_limited_routes
+            )
+            need_serial = False if route_isolated_bypass else st.throttled_single_slot
             s_lock = st.serial_lock
+
+        if route_isolated_bypass:
+            yield origin
+            return
 
         if need_serial:
             s_lock.acquire()
@@ -1035,6 +1145,7 @@ class BlackboxSurvivalGuard:
                     new_proxy_to_apply = self._proxy_pool[self._active_proxy_idx]
                     should_apply_proxy = True
                     st.rate_limit_trips = 0
+                    st.rate_limited_routes.clear()
                     st.waf_hits = 0
                     st.consecutive_waf_blocks = 0
                     st.conn_errors = 0
@@ -1073,6 +1184,48 @@ class BlackboxSurvivalGuard:
         if audit_event:
             self._emit_audit(audit_event, **audit_fields)
 
+    def is_human_challenge_paused(self, url: str) -> bool:
+        """查询目标端点是否已命中人机挑战（CAPTCHA）并处于合规暂停态（0 自动重试）。"""
+        origin = self._origin_of(url)
+        ep_key = str(url or "").split("?", 1)[0].split("#", 1)[0]
+        if not origin or not ep_key:
+            return False
+        with self._lock:
+            st = self._origins.get(origin)
+            if st is None:
+                return False
+            return ep_key in (st.human_challenge_endpoints or ())
+
+    def clear_human_challenge(self, url: str) -> bool:
+        """在操作者于可见浏览器人工完成人机验证并返回正常 200 后，解除该端点的暂停状态。"""
+        origin = self._origin_of(url)
+        ep_key = str(url or "").split("?", 1)[0].split("#", 1)[0]
+        if not origin or not ep_key:
+            return False
+        removed = False
+        with self._lock:
+            st = self._origins.get(origin)
+            if st is not None and ep_key in (st.human_challenge_endpoints or ()):
+                st.human_challenge_endpoints = [x for x in st.human_challenge_endpoints if x != ep_key]
+                if not st.human_challenge_endpoints and st.last_reason == "human_challenge_required":
+                    st.last_reason = ""
+                    if st.rate_limit_trips == 0 and st.waf_hits == 0:
+                        st.throttled_single_slot = False
+                removed = True
+        if removed:
+            self.save_state()
+        return removed
+
+    def list_human_challenge_endpoints(self) -> list[str]:
+        """返回全部处于人机挑战合规暂停态的端点清单（去重有序）。"""
+        out: list[str] = []
+        with self._lock:
+            for st in self._origins.values():
+                for ep in (st.human_challenge_endpoints or ()):
+                    if ep not in out:
+                        out.append(ep)
+        return out
+
     def record_response(self, url: str, status: int, headers=None, body: str = "") -> str | None:
         origin = self._origin_of(url)
         with self._lock:
@@ -1093,9 +1246,29 @@ class BlackboxSurvivalGuard:
             st = self._get_state(origin)
             now = self._clock()
             st.conn_errors = 0
-            if sig["kind"] == "rate_limit" or sig.get("rule") == "cf-mitigated:challenge":
+            if sig.get("human_challenge_required") is True or sig["kind"] == "human_challenge":
+                ep_key = str(url or "").split("?", 1)[0].split("#", 1)[0]
+                if ep_key and ep_key not in st.human_challenge_endpoints:
+                    st.human_challenge_endpoints.append(ep_key)
+                    if len(st.human_challenge_endpoints) > 64:
+                        del st.human_challenge_endpoints[:-64]
+                st.last_reason = "human_challenge_required"
+                st.throttled_single_slot = True
+                action = "human_challenge"
+                state_dirty = True
+                audit_payload = {
+                    "origin": origin, "kind": "human_challenge",
+                    "reason": "human_challenge_required", "endpoint": ep_key,
+                    "retry_allowed": False,
+                }
+            elif sig["kind"] == "rate_limit" or sig.get("rule") == "cf-mitigated:challenge":
                 st.clean_streak = 0
                 st.rate_limit_trips += 1
+                rb = _route_bucket_of(url)
+                if rb and rb not in st.rate_limited_routes:
+                    st.rate_limited_routes.append(rb)
+                    if len(st.rate_limited_routes) > 64:
+                        del st.rate_limited_routes[:-64]
                 st.throttled_single_slot = True
                 st.last_reason = str(sig["rule"] or f"http_{status}")
                 if sig["kind"] == "waf_block":
@@ -1163,6 +1336,7 @@ class BlackboxSurvivalGuard:
                 st.clean_streak += 1
                 if not unified_on:
                     st.rate_limit_trips = 0
+                    st.rate_limited_routes.clear()
                     if st.clean_streak >= 5:
                         st.throttled_single_slot = False
                         st.min_interval_sec = 0.0
@@ -1174,6 +1348,8 @@ class BlackboxSurvivalGuard:
                         st.clean_streak = 0
                         if st.rate_limit_trips > 0:
                             st.rate_limit_trips = max(0, st.rate_limit_trips - 1)
+                            if st.rate_limit_trips == 0:
+                                st.rate_limited_routes.clear()
                         elif st.waf_hits > 0:
                             st.waf_hits = max(0, st.waf_hits - self._waf_after)
                         self._recompute_pacing_locked(st)
@@ -1187,6 +1363,8 @@ class BlackboxSurvivalGuard:
             self.save_state()
         if tripped_payload is not None:
             self._emit_audit("rate_guard_tripped", **tripped_payload)
+        elif audit_payload is not None and audit_payload.get("kind") == "human_challenge":
+            self._emit_audit("rate_guard_human_challenge_paused", **audit_payload)
         elif audit_payload is not None:
             self._emit_audit("rate_guard_backoff", **audit_payload)
         if need_ip_ban_probe:
@@ -1237,6 +1415,8 @@ class BlackboxSurvivalGuard:
             self.save_state()
         if tripped_payload is not None:
             self._emit_audit("rate_guard_tripped", **tripped_payload)
+        elif audit_payload is not None and audit_payload.get("kind") == "human_challenge":
+            self._emit_audit("rate_guard_human_challenge_paused", **audit_payload)
         elif audit_payload is not None:
             self._emit_audit("rate_guard_backoff", **audit_payload)
 
@@ -1474,3 +1654,11 @@ def read_origin_guard_state(url: str, *, log_path: str | None = None, rundir: st
                 "last_reason": str(item.get("last_reason") or ""),
             }
     return {}
+
+
+def is_url_globally_throttled(url: str) -> bool:
+    """查询当前活跃生存护栏是否处于源站级全局限流/硬封禁态。"""
+    live = current_run_guard()
+    if live is None:
+        return False
+    return bool(live.is_origin_globally_throttled(url))

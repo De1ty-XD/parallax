@@ -236,6 +236,66 @@ def forge_jwt(secret, claims=None, alg="HS256"):
     return "%s.%s.%s" % (h, p, _b64(sig))
 
 
+def forge_jwt_advanced(
+    claims,
+    *,
+    alg: str = "HS256",
+    secret: bytes | str = b"",
+    extra_headers: dict | None = None,
+    rsa_private_pem: bytes | str | None = None,
+) -> str:
+    """D11: 高级 JWT 构造器（支持 raw bytes HS256 密钥混淆/空密钥、自定义 kid/jku/jwk 头与 RS256 签名）。"""
+    import base64
+    import hashlib
+    import hmac
+
+    def _b64(b: bytes) -> str:
+        return base64.urlsafe_b64encode(b).rstrip(b"=").decode("ascii")
+
+    header = {"alg": str(alg), "typ": "JWT"}
+    if isinstance(extra_headers, dict):
+        for hk, hv in extra_headers.items():
+            if isinstance(hk, str) and hk.strip():
+                header[hk.strip()] = hv
+    payload = {"sub": "admin", "role": "admin"} if claims is None else claims
+    signing_input = (
+        f"{_b64(json.dumps(header, separators=(',', ':')).encode('utf-8'))}."
+        f"{_b64(json.dumps(payload, separators=(',', ':')).encode('utf-8'))}"
+    ).encode("ascii")
+
+    alg_u = str(alg or "").upper()
+    if alg_u == "NONE":
+        return signing_input.decode("ascii") + "."
+    if alg_u == "HS256":
+        key_bytes = secret if isinstance(secret, (bytes, bytearray)) else str(secret).encode("utf-8")
+        sig = hmac.new(bytes(key_bytes), signing_input, hashlib.sha256).digest()
+        return signing_input.decode("ascii") + "." + _b64(sig)
+    if alg_u == "RS256":
+        from cryptography.hazmat.primitives import hashes, serialization
+        from cryptography.hazmat.primitives.asymmetric import padding
+
+        pem_bytes = rsa_private_pem if isinstance(rsa_private_pem, (bytes, bytearray)) else str(rsa_private_pem or "").encode("utf-8")
+        priv = serialization.load_pem_private_key(bytes(pem_bytes), password=None)
+        sig = priv.sign(signing_input, padding.PKCS1v15(), hashes.SHA256())
+        return signing_input.decode("ascii") + "." + _b64(sig)
+    raise ValueError(f"unsupported alg: {alg}")
+
+
+def forge_tampered_jwt(claims) -> str:
+    """D11: 构造签名必然无效的对照 JWT（双基线验证用，淘汰完全不验签端点假阳性）。"""
+    import base64
+
+    def _b64(b: bytes) -> str:
+        return base64.urlsafe_b64encode(b).rstrip(b"=").decode("ascii")
+
+    header = {"alg": "HS256", "typ": "JWT"}
+    payload = {"sub": "admin", "role": "admin"} if claims is None else claims
+    h = _b64(json.dumps(header, separators=(",", ":")).encode("utf-8"))
+    p = _b64(json.dumps(payload, separators=(",", ":")).encode("utf-8"))
+    bad_sig = _b64(b"\xde\xad\xbe\xef" * 8)
+    return f"{h}.{p}.{bad_sig}"
+
+
 def derive_extra(outputs):
     """从已有值推导出"可以直接用"的新值。不动原表，返回一张新表。
 

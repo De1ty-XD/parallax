@@ -1565,6 +1565,28 @@ JS_ANALYSIS_LOADED = _register_tool_plugin("js_analysis")
 CLIENT_SEC_LOADED = _register_tool_plugin("client_sec")
 SERVER_SEC_LOADED = _register_tool_plugin("server_sec")
 
+
+def set_known_dead_roots(origins) -> None:
+    """透传登记已知 404/非 HTML 根路径源站至 js_analysis（未加载时安全空操作）。"""
+    if not JS_ANALYSIS_LOADED:
+        return
+    try:
+        import js_analysis as _ja
+        _ja.set_known_dead_roots(origins)
+    except Exception:                                             # noqa: BLE001
+        pass
+
+
+def clear_known_dead_roots() -> None:
+    """透传清空 js_analysis 死根缓存（未加载时安全空操作）。"""
+    if not JS_ANALYSIS_LOADED:
+        return
+    try:
+        import js_analysis as _ja
+        _ja.clear_known_dead_roots()
+    except Exception:                                             # noqa: BLE001
+        pass
+
 try:
     import compute as _compute
 

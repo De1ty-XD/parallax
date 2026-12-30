@@ -9,6 +9,7 @@ import json
 import os
 import re
 import subprocess
+import threading
 import urllib.parse
 import urllib.request
 
@@ -53,6 +54,49 @@ def get_max_js_bytes() -> int:
 def js_tpl_base_strip_enabled() -> bool:
     """回滚开关：FX_JS_TPL_BASE_STRIP=0 关闭模板字面量基址前缀剥离。"""
     return os.environ.get("FX_JS_TPL_BASE_STRIP", "1").strip() != "0"
+
+
+_SITE_OPENAPI_WRAPPER_JS_RE = re.compile(
+    r"(?:^|/)(?:swagger-ui-init|swagger-initializer)(?:[-._][A-Za-z0-9_.-]*)?\.m?js$",
+    re.I,
+)
+VENDOR_JS_ASSET_RE = re.compile(
+    r"(?:^|/)(?:vendor|vendors|polyfill|polyfills|chunk-vendors|jquery|react(?:-dom)?|"
+    r"vue(?:\.runtime)?|angular|lodash|bootstrap|"
+    r"swagger-ui(?:-bundle|-standalone-preset)?|redoc(?:\.standalone)?|graphiql)"
+    r"(?:[-._][A-Za-z0-9_.-]*)?\.(?:m?js|js\.map|map)$"
+    r"|(?:^|/)(?:swagger-ui|graphiql|redoc)/[^/]+\.(?:m?js|js\.map|map)$",
+    re.I,
+)
+_VENDOR_BANNER_HEAD_RE = re.compile(
+    r"(?:redoc\.standalone\.js\.LICENSE|swagger-ui-(?:bundle|standalone-preset)\.js\.LICENSE|"
+    r"@license\s+React\b|jQuery\s+JavaScript\s+Library\s+v\d)",
+    re.I,
+)
+_OPENAPI_EMBED_MARK_RE = re.compile(
+    r"__redoc_state\s*=|SwaggerUIBundle\s*\(",
+)
+
+
+def is_vendor_js_asset(url_or_path: str = "", body_head: str = "") -> bool:
+    """判断脚本资源是否为第三方框架或 API 文档 UI 库（排除携带站点 OpenAPI 的 init 包装脚本）。"""
+    raw_u = url_or_path if isinstance(url_or_path, str) else ""
+    raw_b = body_head if isinstance(body_head, str) else ""
+    path = ""
+    if raw_u.strip():
+        try:
+            path = urllib.parse.urlsplit(raw_u.strip()).path or ""
+        except ValueError:
+            path = raw_u.strip().split("#", 1)[0].split("?", 1)[0]
+    if path and _SITE_OPENAPI_WRAPPER_JS_RE.search(path):
+        return False
+    if path and VENDOR_JS_ASSET_RE.search(path):
+        return True
+    if raw_b:
+        head = raw_b[:2048]
+        if _VENDOR_BANNER_HEAD_RE.search(head) and not _OPENAPI_EMBED_MARK_RE.search(raw_b[-4096:]):
+            return True
+    return False
 MAX_HTML_BYTES = 2 * 1024 * 1024
 WORKERS = 4                # 抓取并发上限
 FETCH_TIMEOUT = 10
@@ -945,6 +989,95 @@ def extract_js_routes(text):
     return list(merged.values())
 
 
+def graphql_js_extract_enabled() -> bool:
+    """回滚开关：FX_GRAPHQL_JS_EXTRACT=0 关闭 JS Bundle 中的 GraphQL 操作提取。"""
+    return os.environ.get("FX_GRAPHQL_JS_EXTRACT", "1").strip() != "0"
+
+
+_GQL_TAG_RE = re.compile(
+    r"""(?:gql|graphql)\s*(?:\(\s*)?`((?:query|mutation)\b[\s\S]{1,2000}?)`""",
+    re.I,
+)
+_GQL_JSON_QUERY_RE = re.compile(
+    r"""["']query["']\s*:\s*["']((?:query|mutation)\s+[A-Za-z_][A-Za-z0-9_]*[\s\S]{1,1200}?)["']""",
+    re.I,
+)
+_GQL_OP_HEAD_RE = re.compile(
+    r"""\b(query|mutation)\s+([A-Za-z_][A-Za-z0-9_]{0,63})(?:\s*\(([^)]{0,500})\))?\s*\{""",
+    re.I,
+)
+_GQL_VAR_DECL_RE = re.compile(
+    r"""\$([A-Za-z_][A-Za-z0-9_]{0,47})\s*:\s*([\[\]!A-Za-z_][\[\]!A-Za-z0-9_]{0,47})"""
+)
+
+
+def _gql_decl_to_contract_type(raw_type: str) -> tuple[str, object]:
+    t = re.sub(r"[!\s]", "", str(raw_type or ""))
+    if t.startswith("["):
+        return "array", ["1"]
+    tl = t.lower()
+    if tl in ("int",):
+        return "integer", 1
+    if tl in ("float",):
+        return "number", 1.0
+    if tl in ("boolean", "bool"):
+        return "boolean", True
+    if tl in ("string", "id"):
+        return "string", "1"
+    return "object", {}
+
+
+def extract_graphql_operations_from_js(js_text: str, *, max_ops: int = 32) -> list[dict]:
+    """D09: 从前端 JS 静态提取 gql / graphql 模板字面量及 JSON query 操作契约（不执行 JS）。"""
+    if not graphql_js_extract_enabled() or not isinstance(js_text, str) or not js_text:
+        return []
+    ops: list[dict] = []
+    seen: set[tuple[str, str]] = set()
+    candidates: list[str] = []
+    for m in _GQL_TAG_RE.finditer(js_text):
+        candidates.append(m.group(1))
+    for m in _GQL_JSON_QUERY_RE.finditer(js_text):
+        candidates.append(m.group(1).replace("\\n", "\n").replace('\\"', '"'))
+
+    for raw_q in candidates:
+        if len(ops) >= max_ops:
+            break
+        q_clean = re.sub(r"\s+", " ", raw_q).strip()
+        if not q_clean or len(q_clean) > 1500:
+            continue
+        hm = _GQL_OP_HEAD_RE.search(q_clean)
+        if not hm:
+            continue
+        op_kind = hm.group(1).lower()
+        op_name = hm.group(2)
+        key = (op_kind, op_name)
+        if key in seen:
+            continue
+        seen.add(key)
+        var_block = hm.group(3) or ""
+        param_types: dict[str, str] = {}
+        variables: dict = {}
+        for vm in _GQL_VAR_DECL_RE.finditer(var_block):
+            vname, vtype = vm.group(1), vm.group(2)
+            ctype, sample_val = _gql_decl_to_contract_type(vtype)
+            param_types[vname] = ctype
+            variables[vname] = sample_val
+        body_skeleton: dict = {"query": q_clean}
+        if variables:
+            body_skeleton["variables"] = variables
+        ops.append({
+            "kind": op_kind,
+            "name": op_name,
+            "query": q_clean,
+            "args": param_types,
+            "param_types": {"query": "string", "variables": "object", **param_types},
+            "variables_skeleton": variables,
+            "body_skeleton": body_skeleton,
+            "source": "js_graphql",
+        })
+    return ops
+
+
 def _analyze_js(text, file_hint=""):
     """对单段 JS 文本做静态提取（纯函数，便于单测）。"""
     if not isinstance(text, str) or not text:
@@ -981,6 +1114,7 @@ def _analyze_js(text, file_hint=""):
 
     creds = _extract_credentials(text, file_hint)
     source_maps = extract_source_maps(text)
+    graphql_ops = extract_graphql_operations_from_js(text)
 
     def dedupe(seq):
         seen, out = set(), []
@@ -993,7 +1127,7 @@ def _analyze_js(text, file_hint=""):
     return {"endpoints": dedupe(endpoints), "credentials": creds,
             "localStorage": sorted(local), "sessionStorage": sorted(sess),
             "comments": dedupe(comments), "routes": routes,
-            "source_maps": source_maps}
+            "source_maps": source_maps, "graphql_ops": graphql_ops}
 
 
 # 3. jsluice（-j 从 stdin 读取）
@@ -1053,6 +1187,8 @@ def _fit(result):
     result["truncated"] = True
 
     steps = []
+    if result.get("graphql_ops"):
+        steps.append(lambda: result.pop("graphql_ops", None))
     if result.get("comments"):
         steps.append(lambda: result.__setitem__("comments", result["comments"][:6]))
     if len(result.get("endpoints") or []) > 30:
@@ -1130,6 +1266,40 @@ def _parse_scripts(html, page_url):
     return out
 
 
+_DEAD_ROOT_LOCK = threading.Lock()
+_DEAD_ROOT_ORIGINS: set[str] = set()
+
+
+def _norm_root_origin(url: str) -> str:
+    from urllib.parse import urlsplit as _urlsplit
+    try:
+        sp = _urlsplit(str(url or "").strip())
+    except ValueError:
+        return ""
+    if sp.scheme.lower() not in ("http", "https") or not sp.netloc:
+        return ""
+    return f"{sp.scheme.lower()}://{sp.netloc.lower()}"
+
+
+def set_known_dead_roots(origins) -> None:
+    """登记 L0 已确认根路径 / 返回 404/405/410 非 HTML 的纯 API 源站，供 run_js_scan 短路。"""
+    cleaned = set()
+    for o in (origins or ()):
+        if isinstance(o, str):
+            norm = _norm_root_origin(o)
+            if norm:
+                cleaned.add(norm)
+    with _DEAD_ROOT_LOCK:
+        _DEAD_ROOT_ORIGINS.clear()
+        _DEAD_ROOT_ORIGINS.update(cleaned)
+
+
+def clear_known_dead_roots() -> None:
+    """清空已知死根路径缓存，避免跨 run 污染。"""
+    with _DEAD_ROOT_LOCK:
+        _DEAD_ROOT_ORIGINS.clear()
+
+
 def _run_js_scan(args):
     from tools import check_scope, BadArg
 
@@ -1158,12 +1328,42 @@ def _run_js_scan(args):
         except Exception as e:
             return {"error": "作用域拒绝: %s" % str(e)[:140], "blocked": True}
 
+    _dead_root_orig = ""
+    if os.environ.get("FX_SHORTCIRCUIT_ROOT_404", "1").strip() != "0" and page and not js_url:
+        from urllib.parse import urlsplit as _urlsplit
+        try:
+            _sp_p = _urlsplit(page)
+        except ValueError:
+            _sp_p = None
+        if (
+            _sp_p is not None
+            and _sp_p.scheme.lower() in ("http", "https")
+            and _sp_p.netloc
+            and (_sp_p.path or "/") == "/"
+            and not _sp_p.query
+        ):
+            _dead_root_orig = f"{_sp_p.scheme.lower()}://{_sp_p.netloc.lower()}"
+            with _DEAD_ROOT_LOCK:
+                _is_dead = _dead_root_orig in _DEAD_ROOT_ORIGINS
+            if _is_dead:
+                return {
+                    "target": page, "js_count": 0, "js_files": [],
+                    "endpoint_count": 0, "endpoints": [],
+                    "credential_count": 0, "credentials": [],
+                    "cached_dead_root": True,
+                    "note": "L0 已确认站点根路径 / 返回 404/非 HTML 响应（纯 API 后端），跳过重复首页 JS 扫描",
+                }
+
     opener = _make_opener()
     scripts, skipped, notes = [], [], []
 
     if page:
         fr = _fetch(page, opener, limit=MAX_HTML_BYTES)
         if "error" in fr:
+            err_s = str(fr["error"])
+            if _dead_root_orig and "http" in err_s.lower() and re.search(r"\b(?:404|405|410)\b", err_s):
+                with _DEAD_ROOT_LOCK:
+                    _DEAD_ROOT_ORIGINS.add(_dead_root_orig)
             if not js_url:
                 return {"error": "抓取页面失败: %s" % fr["error"][:140], "target": page}
             notes.append("页面抓取失败，仅分析 js_url")
@@ -1243,6 +1443,7 @@ def _run_js_scan(args):
         analyzed = list(pool.map(analyze, fetched))
 
     endpoints, creds, comments = [], [], []
+    graphql_ops_all = []
     local, sess = set(), set()
     js_files = []
     for res, u in zip(analyzed, scripts):
@@ -1252,6 +1453,7 @@ def _run_js_scan(args):
         endpoints.extend(res.get("endpoints") or [])
         creds.extend(res.get("credentials") or [])
         comments.extend(res.get("comments") or [])
+        graphql_ops_all.extend(res.get("graphql_ops") or [])
         local.update(res.get("localStorage") or [])
         sess.update(res.get("sessionStorage") or [])
         js_files.append({"url": u, "status": res.get("status"), "bytes": res.get("bytes"),
@@ -1300,6 +1502,8 @@ def _run_js_scan(args):
     if local or sess:
         result["storage"] = {"localStorage": sorted(local)[:20],
                              "sessionStorage": sorted(sess)[:20]}
+    if graphql_ops_all:
+        result["graphql_ops"] = uniq(graphql_ops_all, 16)
     if comments:
         com_all = uniq(comments, 10 ** 6)
         result["comments"] = com_all[:MAX_COMMENTS]

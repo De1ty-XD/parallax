@@ -34,6 +34,10 @@ import confidentiality
 import entities
 import ownership
 import slot_asserts
+try:
+    import js_analysis as _jsa
+except ImportError:
+    _jsa = None
 
 
 def build_assertion_context(
@@ -1176,6 +1180,50 @@ def _assert_sqli(ev, args, status, context=None):
                             % (p_name, len(str(inj.get("body") or "")), len(str(ctl.get("body") or ""))),
                         )
                     _dual_fail_triple = (False, _anchor_err, False)
+
+    # ── ④d 同关键字双代数 OR 对非 2xx 等价类布尔差分判据 ──────────────
+    qt1 = diff["quad_t1"] if isinstance(diff.get("quad_t1"), dict) else {}
+    qf1 = diff["quad_f1"] if isinstance(diff.get("quad_f1"), dict) else {}
+    qt2 = diff["quad_t2"] if isinstance(diff.get("quad_t2"), dict) else {}
+    qf2 = diff["quad_f2"] if isinstance(diff.get("quad_f2"), dict) else {}
+    if base and qt1 and qf1 and qt2 and qf2 and diff.get("same_sibling_fields") is not False:
+        _q_bad_statuses = (None, 405, 406, 429, 501, 502, 503, 504)
+        _q_entries = (base, qt1, qf1, qt2, qf2)
+        _q_st_ok = all(_status_of(e.get("status")) not in _q_bad_statuses for e in _q_entries)
+        _q_no_waf = all(not _SSRF_WAF_BLOCK_RE.search(str(e.get("body") or "")) for e in _q_entries)
+        t1_qv = str(qt1.get("value") or "")
+        f1_qv = str(qf1.get("value") or "")
+        t2_qv = str(qt2.get("value") or "")
+        f2_qv = str(qf2.get("value") or "")
+        _q_vals = (t1_qv, f1_qv, t2_qv, f2_qv)
+        _q_distinct = all(_q_vals) and len(set(_q_vals)) == 4
+        _q_same_or = all(re.search(r"\bOR\b|\|\|", v, re.I) for v in _q_vals)
+        _q_preds_ok = (
+            _q_distinct
+            and _q_same_or
+            and bool(_SQLI_BOOL_TAUTOLOGY_RE.search(t1_qv))
+            and bool(_SQLI_BOOL_TAUTOLOGY_RE.search(t2_qv))
+            and bool(_SQLI_BOOL_CONTRADICTION_RE.search(f1_qv))
+            and bool(_SQLI_BOOL_CONTRADICTION_RE.search(f2_qv))
+        )
+        if _q_st_ok and _q_no_waf and _q_preds_ok:
+            def _quad_eq_sig(entry):
+                return (
+                    _status_of(entry.get("status")) or 0,
+                    _norm_bool_template(str(entry.get("body") or ""), str(entry.get("value") or "")),
+                )
+            _sig_b = _quad_eq_sig(base)
+            _sig_t1 = _quad_eq_sig(qt1)
+            _sig_f1 = _quad_eq_sig(qf1)
+            _sig_t2 = _quad_eq_sig(qt2)
+            _sig_f2 = _quad_eq_sig(qf2)
+            if _sig_t1 == _sig_t2 and _sig_f1 == _sig_f2 == _sig_b and _sig_t1 != _sig_f1:
+                p_name = str(diff.get("param") or "").strip() or "注入参数"
+                return (
+                    True,
+                    "布尔差分成立：参数 %s 同关键字双代数 OR 对严格等价类翻转（真值 HTTP %s vs 假值/基线 HTTP %s）"
+                    % (p_name, _status_of(qt1.get("status")), _status_of(qf1.get("status"))),
+                )
 
     _vol_fail_triple = None
     if v_base is not None and v_inj is not None and v_ctl is not None:
@@ -2536,6 +2584,24 @@ def _invariant_owner(body):
 
 _CREDENTIAL_PLACEHOLDERS = ("<ref>", "changeme", "example", "placeholder", "xxxx",
                              "your-", "todo", "replace-me")
+VENDOR_PREFIX_TOKEN_RE = re.compile(
+    r"(?:"
+    r"\bAIza[0-9A-Za-z_\-]{24,39}\b"
+    r"|\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"
+    r"|\b(?:gh[pousr]_[A-Za-z0-9_]{30,255}|github_pat_[A-Za-z0-9_]{40,255})\b"
+    r"|\bsk-(?:proj-|live-|test-)?[A-Za-z0-9_\-]{24,200}\b"
+    r"|\bxox[baprs]-[0-9A-Za-z\-]{20,160}\b"
+    r"|\bglpat-[A-Za-z0-9_\-]{20,100}\b"
+    r"|\bSG\.[A-Za-z0-9_\-]{16,80}\.[A-Za-z0-9_\-]{20,120}\b"
+    r")"
+)
+
+
+def redact_prefix_keys_enabled() -> bool:
+    """回滚开关：FX_REDACT_PREFIX_KEYS=0 时停用云服务/平台特征前缀密钥识别与脱敏。"""
+    return os.environ.get("FX_REDACT_PREFIX_KEYS", "1").strip() != "0"
+
+
 _CREDENTIAL_PATTERNS = [
     (r'"(?:key|secret|token|password|passwd|api[_-]?key|access[_-]?key)"'
      r'\s*:\s*"([^"]{8,128})"', "JSON 字段"),
@@ -2563,6 +2629,14 @@ def credential_candidates(text):
                 continue
             if (kind, value) not in out:
                 out.append((kind, value))
+    if redact_prefix_keys_enabled():
+        for match in VENDOR_PREFIX_TOKEN_RE.finditer(str(text)):
+            value = match.group(0)
+            low = value.lower()
+            if any(word in low for word in _CREDENTIAL_PLACEHOLDERS):
+                continue
+            if all(existing_v != value for _k, existing_v in out):
+                out.append(("云服务/平台特征密钥", value))
     return out
 
 
@@ -3713,14 +3787,27 @@ def _assert_ssrf(ev, args, status, context=None):
     return False, "响应里没有内网/元数据特征（可能只是取到了自己的响应）"
 
 
-# 目录列表断言：须检查响应体是否真实包含目录条目，避免把普通 200 或 SPA 兜底页误判通过
-_DIR_LISTING_MARKERS = re.compile(
-    r"(?i)(<title>\s*index\s+of\s|^index\s+of\s|listing\s+directory|"
-    r"directory\s+listing\s+for|\bautoindex\b|<a\s+href=\"[^\"]+/\">)")
+# 目录列表断言：须检查响应体是否真实包含服务端目录列表结构，避免普通页面/超链接/SPA 兜底页误判通过
+_DIR_LISTING_STRONG_RE = re.compile(
+    r"(?im)("
+    r"<title>\s*(?:index\s+of|directory\s+listing\s+for|listing\s+directory)\s+/?|"
+    r"<h1[^>]*>\s*(?:index\s+of|directory\s+listing\s+for)\s+/?|"
+    r"^index\s+of\s+/|"
+    r"listing\s+directory\s+/|"
+    r"directory\s+listing\s+for\s+/|"
+    r"\[to\s+parent\s+directory\]|"
+    r">\s*parent\s+directory\s*</a>|"
+    r"<a\s+href=\"\.\./\">\.\./</a>"
+    r")"
+)
+_DIR_LISTING_PRE_REL_RE = re.compile(
+    r"(?is)<pre[^>]*>\s*(?:<a\s+href=\"(?!(?:https?:|mailto:|javascript:|tel:|//|#))[^\"?#]+\">[^<]+</a>[\s\S]{0,160}?){2,}</pre>"
+)
+_DIR_LISTING_MARKERS = _DIR_LISTING_STRONG_RE
 
 
 def _assert_dir_listing(ev, args, status):
-    """目录列表：响应体里必须真的有文件清单，不能只是 200。"""
+    """目录列表：响应体里必须真的有文件清单，不能只是 200 或普通超链接。"""
     if status is None:
         return False, "无状态码"
     if status in _REJECT_STATUS:
@@ -3730,10 +3817,11 @@ def _assert_dir_listing(ev, args, status):
     body = str(ev or "")
     if not body or len(body.strip()) < 16:
         return False, "200 但响应内容过少"
-    if not _DIR_LISTING_MARKERS.search(body):
-        return False, ("200 但响应里没有目录列表特征（Index of / listing directory / "
-                       "autoindex / 相对链接列表）—— 这不像目录列表，可能只是普通页面或 SPA 兜底")
-    return True, "响应含目录列表特征（Index of / listing directory / autoindex）"
+    if not (_DIR_LISTING_STRONG_RE.search(body) or _DIR_LISTING_PRE_REL_RE.search(body)):
+        return False, ("200 但响应里没有目录列表结构特征（Index of / listing directory / "
+                       "Directory listing for / Parent Directory / <pre> 相对文件链接清单）"
+                       "—— 这不像目录列表，可能只是普通页面或 SPA 兜底")
+    return True, "响应含目录列表结构特征（Index of / listing directory / Directory listing）"
 
 
 _UNAUTH_PRIV_ROLES = frozenset({"admin", "superadmin", "root", "staff", "owner"})
@@ -3982,9 +4070,9 @@ _REDACTED_CRED_RE = re.compile(
     r"^(?:<redacted>|\[redacted\]|\*{3,}|<secret>|<masked>|redacted)$", re.I,
 )
 _LOGIN_FAILURE_BODY_RE = re.compile(
-    r"\b(?:invalid\s+(?:credentials?|username|password|login|user)"
-    r"|wrong\s+(?:username|password|credentials?)"
-    r"|incorrect\s+(?:username|password|credentials?)"
+    r"\b(?:invalid\s+(?:credentials?|username|password|login|user|mobile|phone|email|account|otp|code|token)"
+    r"|wrong\s+(?:username|password|credentials?|mobile|phone|email|otp|code)"
+    r"|incorrect\s+(?:username|password|credentials?|mobile|phone|email|otp|code)"
     r"|bad\s+credentials?"
     r"|login\s+failed|auth(?:entication)?\s+failed"
     r"|sign[\s-]?in\s+failed|access\s+denied|unauthorized"
@@ -4433,8 +4521,27 @@ def _assert_cors(ev, args, status, rh="", context=None):
     return False, "工具结果里没有可用的 CORS 观测（不判定）", False
 
 
-def _assert_config(ev, args, status, rh=""):
-    """配置类断言：须在 evidence_body 或 result_head 中提供具体配置观测（缺头清单/版本号/CVE 等）。"""
+def _assert_config(ev, args, status, rh="", *, context=None):
+    """配置类断言：须提供具体配置观测（缺头清单/版本号/CVE）或未授权运行时敏感凭据/连接串。"""
+    st_i = _status_of(status)
+    ctx_d = context if isinstance(context, dict) else {}
+    actor_d = ctx_d.get("actor") if isinstance(ctx_d.get("actor"), dict) else {}
+    if st_i == 200 and actor_d.get("is_anonymous") is not False and _has_sensitive_unauth_body(ev):
+        reason_s = "配置端点未授权暴露敏感连接串、密钥或运行时凭据"
+        return (
+            True,
+            reason_s,
+            True,
+            {
+                "proposition": {
+                    "expected": _config_expected(
+                        ["runtime_config_secrets"],
+                        ["运行时配置端点不得向未授权主体暴露数据库连接串、私钥或服务密钥"],
+                    )
+                },
+                "observed": reason_s,
+            },
+        )
     if not rh:
         return False, "没有工具结果可核对（不判定）", False
     m = _CONFIG_EVIDENCE_RE.search(rh)
@@ -5066,6 +5173,22 @@ def _assert_jwt_alg_none(ev, args, status, result_head="", *, context=None):
         return (False, "alg:none 令牌命中但响应为非受保护内容（%s），不构成认证绕过" % skip_why,
                 True, _explained_hint(skip_why))
 
+    jwt_kc = ctx.get("jwt_keychain") if isinstance(ctx.get("jwt_keychain"), dict) else None
+    if jwt_kc is not None:
+        vec = str(jwt_kc.get("vector") or "").strip().lower()
+        bad_sig_st = _status_of(jwt_kc.get("bad_sig_status"))
+        if bad_sig_st not in (401, 403):
+            return (False,
+                    f"篡改签名对照响应 HTTP {bad_sig_st!r}（需 401/403 确认服务端启用了签名校验）",
+                    True)
+        if jwt_kc.get("forged") is not True or not vec:
+            return False, "缺少 JWT 高级密钥链伪造证据", True
+        if vec == "jku_oob" and jwt_kc.get("oob_hit") is not True:
+            return False, "jku_oob 向量未收到本地 OOB JWKS 拉取回连确认", True
+        return (True,
+                f"匿名 HTTP {base_st}、篡改签名 HTTP {bad_sig_st}，JWT 密钥链向量 {vec} 返回 HTTP {c_st} 且取得受保护内容",
+                True)
+
     jwt_meta = ctx.get("jwt_alg_none") if isinstance(ctx.get("jwt_alg_none"), dict) else {}
     forged_proof = (str(jwt_meta.get("alg") or "").strip().lower() == "none"
                     and jwt_meta.get("forged") is True)
@@ -5157,8 +5280,39 @@ _JS_UI_PREF_STORAGE_KEYS = frozenset(slot_asserts._NON_SESSION_COOKIES) | frozen
 })
 
 
+_VERBOSE_SQL_DML_PATTERNS = (
+    (
+        re.compile(r"\binsert\s+into\s+[\"'`\[]?[A-Za-z_][\w.]*[\"'`\]]?\s*\([^)\r\n]{1,300}\)", re.I),
+        "5xx 响应回显内部 SQL INSERT 语句与表列结构",
+    ),
+    (
+        re.compile(r"\bupdate\s+[\"'`\[]?[A-Za-z_][\w.]*[\"'`\]]?\s+set\s+[\"'`\[]?[A-Za-z_][\w.]*[\"'`\]]?\s*=", re.I),
+        "5xx 响应回显内部 SQL UPDATE 语句与字段结构",
+    ),
+    (
+        re.compile(r"\bdelete\s+from\s+[\"'`\[]?[A-Za-z_][\w.]*[\"'`\]]?\s+where\s+", re.I),
+        "5xx 响应回显内部 SQL DELETE 语句与条件结构",
+    ),
+    (
+        re.compile(
+            r"\bselect\s+(?:\*|[\"'`\[]?[A-Za-z_][\w.,\s\"'`\[\]]{1,200})\s+from\s+[\"'`\[]?[A-Za-z_][\w.]*[\"'`\]]?\s+"
+            r"(?:where|join|limit|order\s+by|group\s+by)\b",
+            re.I,
+        ),
+        "5xx 响应回显内部 SQL SELECT 语句与表结构",
+    ),
+)
+
+_VERBOSE_JSON_PHYS_PATH_RE = re.compile(
+    r"""["'](?:location|file|filepath|filename|script|source|path)["']\s*:\s*["']"""
+    r"""((?:/(?:var|usr|opt|app|srv|home|root|etc|www|mnt|workspace)/|[A-Za-z]:\\)"""
+    r"""[^"'\r\n]{2,220}\.(?:js|mjs|cjs|ts|tsx|py|php|go|rb|java|kt|cs|rs|sql))["']""",
+    re.I,
+)
+
+
 def _assert_verbose_error(ev, args, status, result_head="", *, context=None):
-    """详细报错/堆栈信息泄露断言：要求真实语言运行时堆栈帧或驱动级 SQL+物理路径泄露；业务型 500 JSON 严判 explained。"""
+    """详细报错/堆栈信息泄露断言：要求真实语言运行时堆栈帧、驱动级 SQL/DML 回显或 4xx/5xx JSON 物理源码路径泄露；业务型 500 JSON 严判 explained。"""
     raw_text = str(ev or "")
     if not raw_text.strip():
         return False, "无响应正文，无法评估详细报错泄露", True
@@ -5188,6 +5342,32 @@ def _assert_verbose_error(ev, args, status, result_head="", *, context=None):
             "响应泄露%s（%s）" % (label, snippet),
             True,
         )
+
+    if st is not None and st >= 500:
+        dml_text = text.replace('\\"', '"')
+        base_dml_body = base_body.replace('\\"', '"') if base_body else ""
+        for rx, label in _VERBOSE_SQL_DML_PATTERNS:
+            m = rx.search(dml_text)
+            if not m:
+                continue
+            if base_st is not None and 200 <= base_st < 300 and base_dml_body and rx.search(base_dml_body):
+                continue
+            snippet = re.sub(r"\s+", " ", m.group(0)).strip()[:96]
+            return (
+                True,
+                "响应泄露%s（%s）" % (label, snippet),
+                True,
+            )
+
+    if st is not None and st >= 400:
+        m_path = _VERBOSE_JSON_PHYS_PATH_RE.search(text)
+        if m_path and not (base_st is not None and 200 <= base_st < 300 and base_body and _VERBOSE_JSON_PHYS_PATH_RE.search(base_body)):
+            snippet = re.sub(r"\s+", " ", m_path.group(1)).strip()[:96]
+            return (
+                True,
+                "HTTP %d JSON 错误响应泄露服务端物理源码路径（%s）" % (st, snippet),
+                True,
+            )
 
     if st is not None and st >= 500:
         return (
@@ -5387,6 +5567,14 @@ def _assert_token_storage(ev, args, status, result_head="", *, context=None):
     text = str(ev or "")
     if not text.strip():
         return False, "无脚本正文可审计", True
+    req_url = slot_asserts._req_url_from(args, context) or _extract_request_path(args, context=context)
+    if _jsa is not None and _jsa.is_vendor_js_asset(req_url, text[:2048]):
+        return (
+            False,
+            "目标脚本为第三方框架或 API 文档 UI 库，排除站点业务会话存储误报",
+            True,
+            _explained_hint("第三方 UI 库自带存储逻辑"),
+        )
 
     const_map = {
         cm.group(1): cm.group(2).strip()
@@ -5482,8 +5670,38 @@ _DESER_EXCEPTION_RE = re.compile(
 
 
 def _assert_graphql(ev, args, status, result_head="", *, context=None):
-    """GraphQL 未授权内省断言：必须 HTTP 200 且返回非内置业务 Schema 类型定义。"""
+    """GraphQL 暴露断言：支持 ① 未授权 __schema 业务类型内省；② 内省禁用时 'Did you mean' 泄漏 >=2 个业务字段建议。"""
     st = _status_of(status)
+    ctx = context if isinstance(context, dict) else {}
+    ginfo = ctx.get("graphql_probe") if isinstance(ctx.get("graphql_probe"), dict) else {}
+    probe_kind = str(ginfo.get("probe_kind") or "introspection").strip().lower()
+
+    if probe_kind == "field_suggestions":
+        if st is None or not (200 <= st < 500):
+            return False, f"HTTP {st}：GraphQL 建议探针响应异常", True
+        try:
+            doc = json.loads(str(ev or ""))
+        except (ValueError, TypeError):
+            return False, "响应非合法 JSON，排除 GraphQL 字段建议泄露结论", True
+        if not isinstance(doc, dict) or not isinstance(doc.get("errors"), list):
+            return False, "响应不含 GraphQL errors 数组，不构成字段建议泄露", True
+        joined_msgs = " ".join(
+            str(e.get("message") or "") for e in doc["errors"] if isinstance(e, dict)
+        )
+        sugs_ctx = ginfo.get("suggested_fields") if isinstance(ginfo.get("suggested_fields"), list) else []
+        verified_sugs = [
+            str(s).strip() for s in dict.fromkeys(sugs_ctx)
+            if isinstance(s, str) and s.strip() and not s.startswith("__") and f'"{s.strip()}"' in joined_msgs
+        ]
+        if len(verified_sugs) < 2 or "did you mean" not in joined_msgs.lower():
+            return False, "GraphQL errors 未证实泄露 >=2 个 Did you mean 业务字段建议", True
+        alias_note = "（同时允许 Alias 批量查询）" if ginfo.get("alias_batch_supported") else ""
+        return (
+            True,
+            f"GraphQL 字段建议未关闭，Did you mean 泄露 {len(verified_sugs)} 个业务字段（如 {', '.join(verified_sugs[:4])}）{alias_note}",
+            True,
+        )
+
     if st is None or not (200 <= st < 300):
         return False, f"HTTP {st}：GraphQL 内省请求未成功返回", True
     try:
@@ -5506,8 +5724,6 @@ def _assert_graphql(ev, args, status, result_head="", *, context=None):
             custom_types.append(tname)
     if not custom_types:
         return False, "GraphQL __schema 仅含内置标量/元类型，未暴露业务 Schema", True
-    ctx = context if isinstance(context, dict) else {}
-    ginfo = ctx.get("graphql_probe") if isinstance(ctx.get("graphql_probe"), dict) else {}
     batch_note = "（同时允许数组批量查询）" if ginfo.get("batch_supported") else ""
     return (
         True,
@@ -5517,10 +5733,47 @@ def _assert_graphql(ev, args, status, result_head="", *, context=None):
 
 
 def _assert_type_confusion(ev, args, status, result_head="", *, context=None):
-    """JSON 类型混淆/参数污染断言：必须具备 4xx 负向字符串基线且非字符串类型请求返回有效 2xx 业务响应。"""
+    """JSON 类型混淆/参数污染与 NoSQL 运算符三向+正交差分断言。"""
     st = _status_of(status)
     ctx = context if isinstance(context, dict) else {}
     pinfo = ctx.get("type_confusion_probe") if isinstance(ctx.get("type_confusion_probe"), dict) else {}
+
+    # D08: NoSQL 运算符三向对照 + 强制正交第二验证（防「忽略未知 dict 返回默认列表」假阳性）
+    if str(pinfo.get("probe_kind") or "").strip().lower() == "nosql_operator_diff":
+        true_st = _status_of(pinfo.get("true_status") if pinfo.get("true_status") is not None else st)
+        false_st = _status_of(pinfo.get("false_status"))
+        if true_st is None or not (200 <= true_st < 300):
+            return False, f"NoSQL 恒真运算符未返回 2xx（HTTP {true_st}）", True
+        body_s = str(ev or "").strip()
+        if not body_s or re.search(r"<form\b[^>]*login|invalid\s+(?:credentials|password|token)", body_s, re.I):
+            return False, "NoSQL 恒真运算符响应为登录壳页或认证失败提示", True
+        try:
+            jdoc = json.loads(body_s)
+        except (ValueError, TypeError):
+            jdoc = None
+        if isinstance(jdoc, dict):
+            if jdoc.get("ok") is False or jdoc.get("success") is False or jdoc.get("authenticated") is False:
+                return False, "NoSQL 恒真运算符响应 JSON 显式标记失败", True
+            err_v = jdoc.get("error")
+            if err_v and err_v is not False:
+                return False, "NoSQL 恒真运算符响应含 error 字段", True
+        diff_mode = str(pinfo.get("diff_mode") or "").strip().lower()
+        if diff_mode not in ("auth_flip", "cardinality_flip"):
+            return False, "NoSQL 三向对照未观测到确定性认证或集合基数翻转", True
+        if pinfo.get("orthogonal_verified") is not True:
+            return False, "缺少 NoSQL 正交第二验证（非法运算符报错对照或 $regex 前缀翻转），排除忽略未知对象假阳性", True
+        if false_st is None:
+            return False, "缺少 NoSQL 恒假运算符对照状态", True
+        param_n = str(pinfo.get("param") or "field")
+        ortho_kind = str(pinfo.get("orthogonal_kind") or "orthogonal")
+        true_op = str(pinfo.get("true_operator") or "$ne")
+        return (
+            True,
+            f"NoSQL 运算符注入（字段 {param_n}，{true_op} 恒真 HTTP {true_st} vs 恒假 HTTP {false_st}，"
+            f"{diff_mode}，正交第二证 {ortho_kind} 通过）",
+            True,
+        )
+
     neg_st = _status_of(pinfo.get("negative_baseline_status"))
     if neg_st not in (400, 401, 403, 422):
         return False, "缺少 400/401/403/422 负向字符串基线对照，无法确认类型混淆绕过", True
@@ -5549,13 +5802,12 @@ def _assert_type_confusion(ev, args, status, result_head="", *, context=None):
 
 
 def _assert_oauth_redirect(ev, args, status, result_head="", *, context=None):
-    """OAuth redirect_uri 校验缺陷断言：必须为 3xx 重定向且 Location 目标主机确实指向外部受控测试域。"""
+    """OAuth2/OIDC 断言：支持 ① redirect_uri 外部跳转绕过；② missing_state 签发 code；③ pkce_downgrade 签发 code。"""
     st = _status_of(status)
     if st not in (301, 302, 303, 307, 308):
-        return False, f"HTTP {st}：未发生 3xx 跳转（错误页文本回显 redirect_uri 不构成跳转漏洞）", True
+        return False, f"HTTP {st}：未发生 3xx 跳转（错误页文本回显 redirect_uri 或登录页 HTML 不构成漏洞）", True
     ctx = context if isinstance(context, dict) else {}
     oinfo = ctx.get("oauth_redirect_probe") if isinstance(ctx.get("oauth_redirect_probe"), dict) else {}
-    canary = str(oinfo.get("canary_host") or "parallax-canary.invalid").strip().lower()
     resp_ctx = ctx.get("response") if isinstance(ctx.get("response"), dict) else {}
     hdrs = resp_ctx.get("headers") if isinstance(resp_ctx.get("headers"), dict) else {}
     loc = str(oinfo.get("location") or hdrs.get("location") or hdrs.get("Location") or "").strip()
@@ -5563,9 +5815,26 @@ def _assert_oauth_redirect(ev, args, status, result_head="", *, context=None):
         return False, "3xx 响应缺少 Location 头", True
     try:
         sp = urllib.parse.urlsplit(loc)
-        loc_host = (sp.hostname or "").strip().lower()
     except ValueError:
         return False, "Location URL 语法非法", True
+
+    probe_kind = str(oinfo.get("probe_kind") or "redirect_uri_bypass").strip().lower()
+    if probe_kind in ("missing_state_code_issued", "pkce_downgrade"):
+        q_map = urllib.parse.parse_qs(sp.query)
+        f_map = urllib.parse.parse_qs(sp.fragment)
+        has_code = bool(q_map.get("code") or f_map.get("code"))
+        has_err = bool(q_map.get("error") or f_map.get("error"))
+        if has_code and not has_err:
+            label = "缺失 state 参数" if probe_kind == "missing_state_code_issued" else "缺失/降级 PKCE code_challenge"
+            return (
+                True,
+                f"OAuth2/OIDC 授权端点在{label}时仍通过 HTTP {st} 直接签发授权码 code（CSRF/拦截风险）",
+                True,
+            )
+        return False, f"HTTP {st} 跳转未在无 error 条件下签发授权码 code", True
+
+    canary = str(oinfo.get("canary_host") or "parallax-canary.invalid").strip().lower()
+    loc_host = (sp.hostname or "").strip().lower()
     if not loc_host or not (loc_host == canary or loc_host.endswith("." + canary)):
         return False, f"Location 目标主机 {loc_host or '(相对路径)'} 未指向测试域 {canary}", True
     return (

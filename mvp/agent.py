@@ -125,13 +125,21 @@ def _default_llm_timeout() -> int:
     return 180
 
 
-def _post(path, body, timeout=None):
+def _post(path, body, timeout=None, *, max_attempts=None):
     """POST 到模型服务；瞬时故障自动重试（默认超时由 FX_LLM_TIMEOUT 控制，重试阶段收紧超时）。"""
     if timeout is None:
         timeout = _default_llm_timeout()
+    hard_cap = (
+        max(1, int(max_attempts))
+        if (isinstance(max_attempts, int) and not isinstance(max_attempts, bool) and max_attempts >= 1)
+        else None
+    )
+    loop_upper = max(MAX_ATTEMPTS, 1 + len(RATE_LIMIT_BACKOFF))
+    if hard_cap is not None:
+        loop_upper = min(loop_upper, hard_cap)
     data = json.dumps(body).encode()
     last_exc = None
-    for attempt in range(1, max(MAX_ATTEMPTS, 1 + len(RATE_LIMIT_BACKOFF)) + 1):
+    for attempt in range(1, loop_upper + 1):
         per_attempt_timeout = timeout if attempt == 1 else min(timeout, max(60, timeout // 2))
         _hdrs = {"Content-Type": "application/json"}
         if _EXTERNAL_API:
@@ -164,6 +172,8 @@ def _post(path, body, timeout=None):
 
         _sched = RATE_LIMIT_BACKOFF if "transient" in str(reason) else BACKOFF_SCHEDULE
         _max = 1 + len(_sched)
+        if hard_cap is not None:
+            _max = min(_max, hard_cap)
         if not retry or attempt >= _max:
             audit.log("model_retry", attempt=attempt, status=status,
                       reason=reason, wait_s=None)
@@ -210,7 +220,7 @@ def _looks_like_finding(obj):
     )
 
 
-def call_model(messages, tools_spec):
+def call_model(messages, tools_spec, *, timeout=None, max_attempts=None):
     _max_out = _MODEL_MAX_OUTPUT.get()
     if _max_out is None:
         _max_out = MAX_OUTPUT
@@ -224,10 +234,11 @@ def call_model(messages, tools_spec):
     if not _EXTERNAL_API:
         body["cache_prompt"] = True
         body["chat_template_kwargs"] = {"enable_thinking": False}
+    defect_limit = 1 if (isinstance(max_attempts, int) and not isinstance(max_attempts, bool) and max_attempts == 1) else 2
     t0 = time.time()
-    for defect_count in range(1, 3):
+    for defect_count in range(1, defect_limit + 1):
         try:
-            d = _post("/v1/chat/completions", body)
+            d = _post("/v1/chat/completions", body, timeout=timeout, max_attempts=max_attempts)
             for tc in d["choices"][0]["message"].get("tool_calls") or []:
                 if not isinstance(tc, dict) or not isinstance(tc.get("function"), dict):
                     continue
@@ -245,8 +256,8 @@ def call_model(messages, tools_spec):
             audit.log("generation_defect", round=_MODEL_ROUND.get(),
                       status=exc.status, signal=exc.signal,
                       output_limit=body["max_tokens"], tool=exc.tool)
-            if defect_count == 2:
-                audit.log("generation_defect_abandoned", round=_MODEL_ROUND.get(), count=2)
+            if defect_count >= defect_limit:
+                audit.log("generation_defect_abandoned", round=_MODEL_ROUND.get(), count=defect_count)
                 raise
             body = dict(body, max_tokens=max(GENERATION_MAX_OUTPUT, MAX_OUTPUT + 1),
                         messages=list(messages) + [{"role": "user", "content":

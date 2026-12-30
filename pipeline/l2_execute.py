@@ -33,6 +33,7 @@ import checklist as _checklist  # noqa: E402
 import confidentiality          # noqa: E402
 import evidence_assert          # noqa: E402
 import parsers as _parsers      # noqa: E402
+import pathscan                 # noqa: E402
 import rate_breaker as _rate_breaker  # noqa: E402
 import validate as _validate    # noqa: E402
 
@@ -223,6 +224,58 @@ _HARNESS_AUDIT_LOCK = threading.Lock()
 def pre_agent_primitive_enabled() -> bool:
     """回滚开关：是否在技术任务进入 LLM 前于 worker 内先行确定性原语快筛（FX_L2_PRE_AGENT_PRIMITIVE=0 关闭）。"""
     return os.environ.get("FX_L2_PRE_AGENT_PRIMITIVE", "1").strip() != "0"
+
+
+def zero_signal_fast_close_enabled() -> bool:
+    """回滚开关：前置确定性差分探针零信号时是否跳过 LLM 直接结案（FX_L2_ZERO_SIGNAL_FAST_CLOSE=0 关闭）。"""
+    return os.environ.get("FX_L2_ZERO_SIGNAL_FAST_CLOSE", "1").strip() != "0"
+
+
+def anon_authz_403_block_enabled() -> bool:
+    """回滚开关：零认证身份下对匿名 403 的强身份越权任务是否预检挂起（FX_PREFLIGHT_ANON_AUTHZ_403_BLOCK=0 关闭）。"""
+    return os.environ.get("FX_PREFLIGHT_ANON_AUTHZ_403_BLOCK", "1").strip() != "0"
+
+
+_STRICT_ACTOR_REQUIRED_ATTACKS = frozenset({"idor", "func_authz", "stale_session"})
+
+
+_ZERO_SIGNAL_FAST_CLOSE_ATTACKS = frozenset({
+    "sqli", "ssti", "cmdi", "xxe", "path_traversal", "lfi",
+    "type_confusion", "proto_pollution", "graphql", "oauth_redirect",
+})
+_ZERO_SIGNAL_ERR_HINT_RE = re.compile(
+    r"(?i)(?:sql|syntax|exception|traceback|stack|root:x:0:0|uid=\d+)"
+)
+
+
+def _pre_attempts_have_followup_signal(task: dict, pre_attempts: list[dict], pre_finding, profile: str) -> bool:
+    if not zero_signal_fast_close_enabled() or profile == "ctf" or isinstance(pre_finding, dict):
+        return True
+    atk = str((task or {}).get("attack") or "").strip().lower()
+    if atk not in _ZERO_SIGNAL_FAST_CLOSE_ATTACKS:
+        return True
+    http_atts = [a for a in (pre_attempts or ()) if isinstance(a, dict) and isinstance(a.get("status"), int)]
+    if len(http_atts) < 2:
+        return True
+    for a in http_atts:
+        if (
+            a.get("assert_passed") is True
+            or a.get("assert_tier") == evidence_assert.TIER_T2
+            or int(a["status"]) >= 500
+        ):
+            return True
+    sts = {int(a["status"]) for a in http_atts}
+    if sts <= {401, 403, 404, 405}:
+        return False
+    if len(sts) > 1:
+        return True
+    bodies = [str(a.get("response_short") or "") for a in http_atts]
+    lens = [len(b) for b in bodies]
+    if max(lens) - min(lens) > 12:
+        return True
+    if _ZERO_SIGNAL_ERR_HINT_RE.search(" ".join(bodies)):
+        return True
+    return False
 
 
 _READ_SAFE_POST_TECH_ATTACKS = frozenset({
@@ -1293,12 +1346,16 @@ def _begin_task_auth(task):
             copy.deepcopy(i) for i in _AUTH_CONTEXT["identities"]
             if isinstance(i, dict) and auth._origin(i.get("origin") or "") == origin
         ]
-        candidates = [
+        all_candidates = [
             i for i in raw_origin_ids
             if isinstance(i.get("identity_id"), str) and i["identity_id"].strip()
         ]
-        if has_invalid_origin_identities or len(candidates) < len(raw_origin_ids):
+        if has_invalid_origin_identities or len(all_candidates) < len(raw_origin_ids):
             errors.append("invalid identity record in auth context")
+        candidates = [
+            i for i in all_candidates
+            if not auth.is_dead_auto_discovered_identity(i)
+        ]
         verified = [i for i in candidates if auth._is_verified_record(i.get("verified"))]
         usable = verified if len(verified) >= 2 else candidates
         raw_requested = task.get("identity_id")
@@ -1332,7 +1389,7 @@ def _begin_task_auth(task):
             selected = []
             pair = None
         elif requested is not None:
-            req_matches = [i for i in candidates if i.get("identity_id") == requested]
+            req_matches = [i for i in all_candidates if i.get("identity_id") == requested]
             if not req_matches:
                 errors.append("requested identity not found in origin auth context: %s" % requested)
                 selected = []
@@ -1704,10 +1761,22 @@ def _preflight(task, endpoints, cache, audit_path):
             (task.get("attack") in ("auth_bypass", "unauth_access") or anonymous)
             and not explicit_auth
         )
+        atk_norm = str(task.get("attack") or "").strip().lower()
+        anon_403_auth_block = (
+            anon_authz_403_block_enabled()
+            and atk_norm in _STRICT_ACTOR_REQUIRED_ATTACKS
+            and identity == "anonymous"
+            and not auth_cap.get("configured_identities")
+            and base_status == 403
+            and not _rate_breaker.classify_defense_signal(
+                403, baseline.get("headers") or {}, baseline.get("body") or ""
+            ).get("blocked")
+        )
         stateless_ok = (
             (auth_cap["mode"] == "stateless_or_none" or context.get("stateless_degraded"))
             and not auth_cap.get("configured_identities")
             and base_status != 401
+            and not anon_403_auth_block
             and not explicit_auth
             and not context.get("errors")
             and not _AUTH_LOAD_ERROR
@@ -1723,6 +1792,9 @@ def _preflight(task, endpoints, cache, audit_path):
                        and (i.get("verified") or i.get("human_provided_session"))
                        and auth._origin(i.get("origin") or "") == origin_u
                        for i in context.get("identities", []))
+        if not auth_test and anon_403_auth_block:
+            return blocked("auth_unavailable", 2, "Anonymous 403 on AuthZ task with zero configured identities",
+                           bare_control=bare_control)
         if not auth_test and not stateless_ok and (base_status == 401 or expected and not verified):
             return blocked("auth_unavailable", 2, "Authentication unavailable for this origin and identity",
                            bare_control=bare_control)
@@ -4867,7 +4939,8 @@ def _run_identity_task(rundir, task, rounds, known_findings=None, available_valu
             if scope_ports:
                 job_kw["scope_ports"] = scope_ports
             job_kw["max_rounds"] = eff_rounds
-            return agent.run_job(**job_kw)
+            with pathscan.l2_pathscan_budget_scope(True):
+                return agent.run_job(**job_kw)
 
         if _allow_vs:
             import deep_verify as _deep_verify
@@ -5391,6 +5464,15 @@ def _run_one_task(rundir, task, rounds, known_findings=None, available_values=No
     _pre_wm_sig_before = None
     _pre_cookies_before = 0
     _rt_factory = getattr(_TASK_LOCAL, "primitive_runtime_factory", None)
+    # 在进入单/双身份分支与 Agent 循环前，确保占位符/需绑定 Consumer 任务已解析真实对象 ID
+    if (
+        callable(_rt_factory)
+        and (bool(t_dict.get("needs_resource_binding")) or contracts.has_placeholders(str(t_dict.get("endpoint") or "")))
+    ):
+        try:
+            _maybe_bind_stateful_task(rundir, t_dict, _rt_factory(rundir, t_dict))
+        except Exception:                                         # noqa: BLE001
+            pass
     if (
         len(identities) == 1
         and callable(_rt_factory)
@@ -5423,6 +5505,10 @@ def _run_one_task(rundir, task, rounds, known_findings=None, available_values=No
             t_dict["_last_rounds_used"] = 0
             t_dict["_pre_primitive_short_circuited"] = True
             return "proven", _pre_attempts, _pre_finding, None, ""
+        if not _pre_attempts_have_followup_signal(t_dict, _pre_attempts, _pre_finding, _prof_pre):
+            t_dict["_last_rounds_used"] = 0
+            t_dict["_pre_primitive_zero_signal_closed"] = True
+            return "exhausted", _pre_attempts, None, None, ""
         t_dict["_pre_primitive_ran"] = True
         t_dict["_pre_primitive_was_t3"] = _pre_is_t3
         if _pre_attempts:
@@ -5570,6 +5656,11 @@ def _run_submitted_task(rundir, task, rounds, known, available, task_auth,
         _TASK_LOCAL.oob_endpoint = None
         _TASK_LOCAL.allow_state_probe = None
         _TASK_LOCAL.primitive_runtime_factory = None
+        try:
+            if hasattr(tools, "clear_known_dead_roots"):
+                tools.clear_known_dead_roots()
+        except Exception:                                         # noqa: BLE001
+            pass
         tools.set_task_attack("")
         _TASK_LOCAL.rundir = prev_rundir
         if prev_rt_prof is None:
@@ -5834,6 +5925,78 @@ def recover_single_var_secret_bypass(task, attempts, *, runtime=None):
     return None
 
 
+def _maybe_bind_stateful_task(rundir, task, rt):
+    """为包含占位符或需有状态对象绑定的 Consumer 任务绑定真实 ID（必要时按安全配额触发 1 次低权 Producer 自建）。"""
+    if not isinstance(task, dict) or not isinstance(rt, dict) or not rundir:
+        return task
+    ep = str(task.get("endpoint") or "")
+    if not ep:
+        return task
+    need_bind = bool(task.get("needs_resource_binding")) or contracts.has_placeholders(ep)
+    if not need_bind:
+        return task
+    try:
+        import resource_graph as _rg_mod
+        meta = state.read(rundir, "meta") or {}
+        meta_cfg = meta.get("config") if isinstance(meta, dict) and isinstance(meta.get("config"), dict) else {}
+        rg = _rg_mod.load_resource_graph(rundir)
+        auth_ctx = rt.get("auth_context") if isinstance(rt.get("auth_context"), dict) else {}
+        idents = [i for i in (auth_ctx.get("identities") or ()) if isinstance(i, dict) and i.get("identity_id")]
+        # 优先选取低权已认证测试身份作为自建属主
+        low_actor = None
+        if idents:
+            idents_sorted = sorted(idents, key=lambda x: _identity_rank(x))
+            low_actor = idents_sorted[0]
+        pref_owner = str(low_actor.get("identity_id")) if isinstance(low_actor, dict) else None
+        bound = _rg_mod.resolve_consumer_binding(rg, task, preferred_owner=pref_owner)
+        if not bound and low_actor and _rg_mod.stateful_create_enabled(meta_cfg):
+            iso_fn = rt.get("isolated_request_fn")
+            req_fn = rt.get("request_fn")
+            actor_req_fn = req_fn
+            if callable(iso_fn):
+                sess_src = low_actor.get("session") if isinstance(low_actor.get("session"), dict) else low_actor
+                try:
+                    a_hdrs, a_cookies = auth.materialise(sess_src)
+                except Exception:                                 # noqa: BLE001
+                    a_hdrs, a_cookies = {}, []
+                if a_hdrs or a_cookies:
+                    def _actor_bound_req(method, url, _iso=iso_fn, _hdrs=a_hdrs, _cks=a_cookies, **kw):
+                        merged_h = dict(_hdrs) if isinstance(_hdrs, dict) else {}
+                        extra_h = kw.pop("headers", None)
+                        if isinstance(extra_h, dict):
+                            merged_h.update(extra_h)
+                        if _cks:
+                            ck_pairs = [
+                                f"{c['name']}={c['value']}"
+                                for c in _cks
+                                if isinstance(c, dict) and c.get("name") and c.get("value") is not None
+                            ]
+                            if ck_pairs and not any(str(k).lower() == "cookie" for k in merged_h):
+                                merged_h["Cookie"] = "; ".join(ck_pairs)
+                        return _iso(method, url, headers=merged_h, **kw)
+                    actor_req_fn = _actor_bound_req
+            if callable(actor_req_fn):
+                bound = _rg_mod.try_self_create_for_consumer(
+                    rundir, task,
+                    request_fn=actor_req_fn,
+                    actor=low_actor,
+                    meta_cfg=meta_cfg,
+                    audit_fn=rt.get("audit_fn"),
+                )
+        if bound and bound.get("object_id"):
+            bound_url = _rg_mod.bind_url_placeholder(ep, str(bound["object_id"]))
+            if bound_url and not contracts.has_placeholders(bound_url):
+                task["endpoint"] = bound_url
+                task["bound_object_id"] = str(bound["object_id"])
+                task["resource_family"] = str(bound.get("resource") or "")
+                if bound.get("owner_identity"):
+                    task["bound_owner_identity"] = str(bound["owner_identity"])
+                task.pop("needs_resource_binding", None)
+    except Exception:                                             # noqa: BLE001
+        pass
+    return task
+
+
 def _run_post_primitive(rundir, task, attempts, *, runtime=None, runtime_factory=None):
     """在生产调度入口原子执行后置原语：runtime 构造与原语执行均在隔离内，校验 finding 完整性后再提交 attempts。"""
     pending = []
@@ -5846,6 +6009,7 @@ def _run_post_primitive(rundir, task, attempts, *, runtime=None, runtime_factory
             why="后置原语运行时构造异常：%s: %s" % (type(exc).__name__, str(exc)[:160]),
         )
         return None
+    task = _maybe_bind_stateful_task(rundir, task, rt)
     try:
         prim_finding = l2_primitives.run_primitive(task, attempts, rt, attempts_out=pending)
     except Exception as exc:                                      # noqa: BLE001
@@ -6439,6 +6603,238 @@ def _derived_probe_accepts(url, headers, *, request_fn=None, timeout=8, baseline
     if not usable:
         return None, base
     return resp, base
+
+
+def opportunistic_passive_enabled() -> bool:
+    """开关：是否在任意 L2 任务落盘后顺手对同源 4xx/5xx 响应执行零发包详细报错被动捕获。"""
+    return os.environ.get("FX_L2_OPPORTUNISTIC_PASSIVE", "1").strip() != "0"
+
+
+def _strip_url_query_fragment(url: str) -> str:
+    try:
+        sp = urllib.parse.urlsplit(str(url or "").strip())
+        if sp.scheme and sp.netloc:
+            return urllib.parse.urlunsplit((sp.scheme, sp.netloc, sp.path, "", ""))
+    except ValueError:
+        pass
+    return str(url or "").strip()
+
+
+def _harvest_opportunistic_verbose_errors(
+    rundir,
+    task,
+    log_path,
+    attempts=None,
+    *,
+    target_origin: str = "",
+) -> list[dict]:
+    """零额外发包：扫描任务审计日志（最多 16 条 http_request）与 attempts，捕获同源 >=400 响应的详细报错/堆栈/SQL DML/源码路径泄露。"""
+    if not opportunistic_passive_enabled() or not rundir or not isinstance(task, dict):
+        return []
+    src_attack = str(task.get("attack") or "").strip().lower()
+    if src_attack == "verbose_error":
+        return []
+    base_url = str(target_origin or task.get("endpoint") or "").strip()
+    norm_origin = contracts.url_origin(base_url)
+    if not norm_origin:
+        return []
+
+    candidates: list[tuple[str, str, int, str, str, str]] = []
+    seen_log_url = 0
+    if isinstance(log_path, str) and log_path and os.path.isfile(log_path):
+        try:
+            records = state.read_jsonl_with_lineno(log_path)
+        except Exception:                                         # noqa: BLE001
+            records = []
+        for lineno, rec in records:
+            if seen_log_url >= 16:
+                break
+            if not isinstance(rec, dict) or rec.get("event") != "tool_call" or rec.get("tool") != "http_request":
+                continue
+            seen_log_url += 1
+            rh_raw = rec.get("result_head")
+            if isinstance(rh_raw, dict):
+                rh_d = rh_raw
+            elif isinstance(rh_raw, str) and rh_raw:
+                rh_d = _checklist._decode_result_head(rh_raw) or _checklist._partial_head_fields(rh_raw)
+            else:
+                rh_d = {}
+            if not isinstance(rh_d, dict):
+                rh_d = {}
+            st = rh_d.get("status")
+            if not isinstance(st, int) or isinstance(st, bool) or st < 400:
+                continue
+            req_url = str(rec.get("url") or rh_d.get("final_url") or "").strip()
+            if not req_url or contracts.url_origin(req_url) != norm_origin:
+                continue
+            req_method = str(rec.get("method") or "GET").strip().upper() or "GET"
+            body_text = ""
+            if isinstance(rec.get("evidence_body"), str) and rec["evidence_body"].strip():
+                body_text = rec["evidence_body"]
+            elif isinstance(rh_d.get("body_head"), str) and rh_d["body_head"].strip():
+                body_text = rh_d["body_head"]
+            if not body_text:
+                continue
+            ev_ref = state.normalize_evidence_ref(rundir, log_path, lineno)
+            actor_id = str(rec.get("identity_used") or rh_d.get("identity_used") or "anonymous")
+            candidates.append((req_method, req_url, st, body_text, ev_ref, actor_id))
+
+    if not candidates and isinstance(attempts, list):
+        for att in attempts[:16]:
+            if not isinstance(att, dict):
+                continue
+            st = att.get("status")
+            if not isinstance(st, int) or isinstance(st, bool) or st < 400:
+                continue
+            req_d = att.get("request") if isinstance(att.get("request"), dict) else {}
+            req_url = str(req_d.get("url") or att.get("url") or task.get("endpoint") or "").strip()
+            if not req_url or contracts.url_origin(req_url) != norm_origin:
+                continue
+            req_method = str(req_d.get("method") or att.get("method") or task.get("method") or "GET").strip().upper() or "GET"
+            body_text = str(att.get("response_short") or "")
+            if not body_text.strip():
+                continue
+            ev_ref = str(att.get("evidence_ref") or "")
+            actor_id = str(att.get("identity_used") or "anonymous")
+            candidates.append((req_method, req_url, st, body_text, ev_ref, actor_id))
+
+    harvested: list[dict] = []
+    seen_ep_key: set[tuple[str, str]] = set()
+    for req_method, req_url, st, body_text, ev_ref, actor_id in candidates:
+        clean_ep = _strip_url_query_fragment(req_url) or req_url
+        ep_key = (req_method, clean_ep)
+        if ep_key in seen_ep_key:
+            continue
+        try:
+            verdict = evidence_assert.assess_evidence(
+                "verbose_error",
+                body_text,
+                json.dumps({"method": req_method, "url": req_url}, ensure_ascii=False),
+                st,
+                "",
+            )
+        except Exception:                                         # noqa: BLE001
+            continue
+        if not isinstance(verdict, dict):
+            continue
+        if not (verdict.get("passed") and verdict.get("supported") and verdict.get("tier") == evidence_assert.TIER_T3):
+            continue
+        seen_ep_key.add(ep_key)
+        reason = str(verdict.get("reason") or "").strip()
+        fnd = {
+            "task_id": str(task.get("task_id") or ""),
+            "endpoint": clean_ep,
+            "attack": "verbose_error",
+            "source_task_attack": src_attack,
+            "title": f"详细报错信息泄露：{clean_ep}"[:220],
+            "model_evidence": body_text[:600],
+            "request": {"method": req_method, "url": req_url},
+            "identity_used": actor_id,
+            "response_short": f"{st} · {body_text[:400]}",
+            "evidence_ref": ev_ref,
+            "assert_passed": True,
+            "assert_supported": True,
+            "assert_reason": reason,
+            "tier": evidence_assert.TIER_T3,
+            "confidence": "confirmed",
+            "proposition": dict(verdict.get("proposition") or {}),
+            "missing": [],
+            "outputs": {},
+        }
+        try:
+            redacted_f = auth.redact(fnd)
+            with _STATE_LOCK:
+                state.update(
+                    rundir,
+                    "l2_findings",
+                    lambda cur, _f=redacted_f: _apply_l2_finding_dedup(list(cur or []), _f),
+                    default=[],
+                )
+            harvested.append(redacted_f)
+        except Exception:                                         # noqa: BLE001
+            continue
+    return harvested
+
+
+def _sweep_late_oob_hits(rundir, listener) -> list[dict]:
+    """在 L2 任务循环结束、停止监听器前回收延迟到达的异步 OOB 回调命中，确认 T3 finding。"""
+    if os.environ.get("FX_OOB_LATE_SWEEP", "1").strip() == "0":
+        return []
+    if not rundir or listener is None or not hasattr(listener, "list_unclaimed_hits"):
+        return []
+    try:
+        items = listener.list_unclaimed_hits()
+    except Exception:                                             # noqa: BLE001
+        return []
+    recovered: list[dict] = []
+    for item in items or ():
+        if not isinstance(item, dict):
+            continue
+        p_meta = item.get("probe_meta") if isinstance(item.get("probe_meta"), dict) else {}
+        ev_refs_hit = [str(r) for r in (item.get("evidence_refs") or ()) if isinstance(r, str) and r.strip()]
+        if not ev_refs_hit or not p_meta.get("endpoint"):
+            continue
+        oob_ref = ev_refs_hit[0]
+        probe_ref = str(p_meta.get("probe_ref") or "").strip()
+        all_refs = [r for r in dict.fromkeys((oob_ref, probe_ref)) if r]
+        atk = str(p_meta.get("attack") or "ssrf").strip().lower() or "ssrf"
+        ep = str(p_meta.get("endpoint") or "").strip()
+        meth = str(p_meta.get("method") or "GET").strip().upper() or "GET"
+        tid = str(p_meta.get("task_id") or item.get("task_id") or "").strip()
+        req_meta = p_meta.get("request") if isinstance(p_meta.get("request"), dict) else {"method": meth, "url": ep}
+        oob_obs = {
+            "hit": True,
+            "hit_count": int(item.get("hit_count") or len(ev_refs_hit)),
+            "token": str(item.get("token") or ""),
+            "task_id": tid,
+            "evidence_ref": oob_ref,
+        }
+        try:
+            verdict = evidence_assert.assess_evidence(
+                "ssrf", "", json.dumps(req_meta, ensure_ascii=False), 200, "",
+                context={"oob_observation": oob_obs},
+            )
+        except Exception:                                         # noqa: BLE001
+            continue
+        if not (isinstance(verdict, dict) and verdict.get("passed") and verdict.get("supported") and verdict.get("tier") == evidence_assert.TIER_T3):
+            continue
+        fnd = {
+            "task_id": tid,
+            "endpoint": ep,
+            "method": meth,
+            "attack": atk,
+            "title": f"{atk.upper()} 延迟带外回调确认：{ep}"[:220],
+            "model_evidence": f"延迟异步 OOB 回调命中 {oob_obs['hit_count']} 次（{oob_ref}）",
+            "request": req_meta,
+            "identity_used": "anonymous",
+            "response_short": f"OOB callback hit_count={oob_obs['hit_count']}",
+            "evidence_ref": oob_ref,
+            "evidence_refs": all_refs,
+            "assert_passed": True,
+            "assert_supported": True,
+            "assert_reason": str(verdict.get("reason") or "延迟带外回调确认"),
+            "tier": evidence_assert.TIER_T3,
+            "confidence": "confirmed",
+            "source": "harness:oob_late_sweep",
+            "proposition": dict(verdict.get("proposition") or {}),
+            "missing": [],
+            "outputs": {},
+        }
+        try:
+            redacted_f = auth.redact(fnd)
+            with _STATE_LOCK:
+                state.update(
+                    rundir,
+                    "l2_findings",
+                    lambda cur, _f=redacted_f: _apply_l2_finding_dedup(list(cur or []), _f),
+                    default=[],
+                )
+            if hasattr(listener, "mark_token_claimed"):
+                listener.mark_token_claimed(str(item.get("token") or ""))
+            recovered.append(redacted_f)
+        except Exception:                                         # noqa: BLE001
+            continue
+    return recovered
 
 
 def _harvest_check_jwt_weak_secrets(rundir, log_path, target_origin, *, source_task_id: str = "") -> int:
@@ -8352,6 +8748,27 @@ def run(rundir, *, rounds=DEFAULT_ROUNDS, max_tasks=None, only=None,
     scope = meta.get("scope") or []
     scope_ports = meta_cfg.get("scope_ports") or None
     tools.set_scope(scope, ports=scope_ports, wildcard=False)
+    try:
+        _dead_roots = set()
+        for _ep_r in (state.read(rundir, "l0") or ()):
+            if not isinstance(_ep_r, dict):
+                continue
+            if str(_ep_r.get("method") or "GET").upper() != "GET":
+                continue
+            _eu = str(_ep_r.get("url") or "").strip()
+            if not _eu:
+                continue
+            _sp_r = urllib.parse.urlsplit(_eu)
+            if (_sp_r.path or "/") != "/" or _sp_r.query:
+                continue
+            if _ep_r.get("status") in (404, 405, 410) and _ep_r.get("html_like") is not True:
+                _ro = contracts.url_origin(_eu)
+                if _ro:
+                    _dead_roots.add(_ro)
+        if hasattr(tools, "set_known_dead_roots"):
+            tools.set_known_dead_roots(_dead_roots)
+    except Exception:                                             # noqa: BLE001
+        pass
     initial_min_role_rank, initial_high_priv_principals = _initial_recon_baseline(
         _AUTH_CONTEXT, str(meta.get("target") or "")
     )
@@ -8377,6 +8794,45 @@ def run(rundir, *, rounds=DEFAULT_ROUNDS, max_tasks=None, only=None,
     except Exception as exc:                                      # noqa: BLE001
         derived_auto = {"registered_ids": [], "probed": 0,
                         "errors": ["auto_verify:%s" % type(exc).__name__]}
+
+    try:
+        _boot_res = auth.auto_bootstrap_self_registered_identities(
+            rundir,
+            str(meta.get("target") or ""),
+            list(state.read(rundir, "l0") or []),
+        )
+        if isinstance(_boot_res, dict) and _boot_res.get("registered_ids"):
+            _AUTH_CONTEXT = auth.load(rundir)
+            tasks = state.read(rundir, "l1") or tasks
+            if (
+                os.environ.get("FX_AUTH_SELF_BOOTSTRAP_REPRIORITIZE", "1").strip() != "0"
+                and len(_boot_res["registered_ids"]) >= 2
+                and isinstance(tasks, list)
+            ):
+                _promo_cnt = 0
+                for _bt in tasks:
+                    if _promo_cnt >= 6:
+                        break
+                    if not isinstance(_bt, dict):
+                        continue
+                    if (
+                        str(_bt.get("status") or "") == "pending"
+                        and str(_bt.get("attack") or "").strip().lower() in ("idor", "func_authz", "mass_assignment")
+                        and int(_bt.get("order_phase") or 2) >= 3
+                    ):
+                        _bt["order_phase"] = 1
+                        _bt["tier"] = 1
+                        _promo_cnt += 1
+                if _promo_cnt > 0:
+                    state.write(rundir, "l1", tasks)
+                    tasks = state.read(rundir, "l1") or tasks
+            print("  🔑 无种子黑盒自注册会话自举：登记身份 %d 个（%s，发包 %d 次）" % (
+                len(_boot_res["registered_ids"]),
+                ",".join(_boot_res["registered_ids"]),
+                int(_boot_res.get("requests_made") or 0),
+            ))
+    except Exception as exc:                                      # noqa: BLE001
+        print("  ⚠️ 自注册会话自举跳过（已隔离）：%s" % type(exc).__name__)
 
     # 主线程协作式 SIGINT 暂停处理（首击等待在途任务落盘，次击立即中断）
     ie = interrupt_event if interrupt_event is not None else threading.Event()
@@ -8423,6 +8879,11 @@ def run(rundir, *, rounds=DEFAULT_ROUNDS, max_tasks=None, only=None,
         _TASK_LOCAL.oob_endpoint = None
         _TASK_LOCAL.allow_state_probe = None
         _TASK_LOCAL.primitive_runtime_factory = None
+        try:
+            if hasattr(tools, "clear_known_dead_roots"):
+                tools.clear_known_dead_roots()
+        except Exception:                                         # noqa: BLE001
+            pass
 
     try:
         preflight_enabled = os.environ.get("FX_L2_PREFLIGHT", "1") != "0"
@@ -8936,6 +9397,45 @@ def run(rundir, *, rounds=DEFAULT_ROUNDS, max_tasks=None, only=None,
         )
 
     deferred_records = []
+    # D02: 同族只读任务无差分退火折叠跟踪（连续 3 次同状态零发现后折叠剩余 tier>=2 同簇任务）
+    _family_no_diff_streak: dict[tuple, list] = {}
+
+    def _anneal_family_key(t_obj: dict):
+        if not isinstance(t_obj, dict) or not budget.closure_prune_enabled():
+            return None
+        if str(t_obj.get("method") or "GET").upper() not in ("GET", "HEAD"):
+            return None
+        if t_obj.get("focus_escalation") is True or t_obj.get("bound_object_id"):
+            return None
+        ep_u = str(t_obj.get("endpoint") or "")
+        orig = contracts.url_origin(ep_u)
+        if not orig:
+            return None
+        try:
+            import resource_graph as _rg_mod
+            tpl = _rg_mod._template_path(ep_u)
+        except Exception:                                         # noqa: BLE001
+            tpl = contracts.url_path(ep_u)
+        return (orig, tpl, str(t_obj.get("attack") or "").strip().lower())
+
+    def _should_skip_before_dispatch(t_obj: dict) -> str | None:
+        if not isinstance(t_obj, dict):
+            return None
+        cur_guard = _rate_breaker.current_run_guard()
+        if cur_guard is not None and hasattr(cur_guard, "is_human_challenge_paused"):
+            if cur_guard.is_human_challenge_paused(str(t_obj.get("endpoint") or "")):
+                return "human_challenge_required"
+        if budget.closure_prune_enabled():
+            try:
+                t_tier = int(t_obj.get("tier", 2))
+            except (TypeError, ValueError):
+                t_tier = 2
+            if t_tier >= 2:
+                fk = _anneal_family_key(t_obj)
+                st_rec = _family_no_diff_streak.get(fk) if fk is not None else None
+                if st_rec is not None and st_rec[1] >= 3:
+                    return "family_no_diff_annealed"
+        return None
 
     def _defer_task(task, reason):
         tid = task.get("task_id")
@@ -8987,6 +9487,10 @@ def run(rundir, *, rounds=DEFAULT_ROUNDS, max_tasks=None, only=None,
                     break
                 idx += 1
                 current_consumed_watermark = idx
+                _pre_skip_rsn = _should_skip_before_dispatch(task)
+                if _pre_skip_rsn:
+                    _defer_task(task, _pre_skip_rsn)
+                    continue
                 allowed, defer_reason = budget_policy.check_dispatch(task)
                 if not allowed:
                     _defer_task(task, defer_reason)
@@ -9039,6 +9543,12 @@ def run(rundir, *, rounds=DEFAULT_ROUNDS, max_tasks=None, only=None,
                     if queue and any((t_keys & q_keys) and (t_mut or q_mut)
                                      for _qt, _qf, _qa, _qsb, q_keys, q_mut in queue):
                         break
+                    _pre_skip_rsn = _should_skip_before_dispatch(task)
+                    if _pre_skip_rsn:
+                        index += 1
+                        current_consumed_watermark = index - 1
+                        _defer_task(task, _pre_skip_rsn)
+                        continue
                     allowed, defer_reason = budget_policy.check_dispatch(task)
                     if not allowed:
                         index += 1
@@ -9117,11 +9627,32 @@ def run(rundir, *, rounds=DEFAULT_ROUNDS, max_tasks=None, only=None,
             _oast_provider = meta_cfg.get("oast_provider")
             if not _oast_provider:
                 _oast_provider = os.environ.get("FX_OAST_PROVIDER") or os.environ.get("FX_OAST_POLL_URL") or ""
-            _oob_listener = oob_listener.OOBListener(
-                rundir=rundir, profile=eff_profile, flag_regex=eff_flag_regex,
-                provider_url=_oast_provider,
+            _use_bridge = (
+                os.environ.get("FX_OOB_CONTAINER_BRIDGE", "1").strip() != "0"
+                and not os.environ.get("FX_OOB_BIND_HOST")
+                and not _oast_provider
             )
-            _oob_endpoint = _oob_listener.start()
+            if _use_bridge:
+                try:
+                    _oob_listener = oob_listener.OOBListener(
+                        rundir=rundir, profile=eff_profile, flag_regex=eff_flag_regex,
+                        bind_host="0.0.0.0", callback_host="127.0.0.1", provider_url="",
+                    )
+                    _oob_endpoint = _oob_listener.start()
+                except OSError:
+                    if _oob_listener is not None:
+                        _oob_listener.stop()
+                    _oob_listener = oob_listener.OOBListener(
+                        rundir=rundir, profile=eff_profile, flag_regex=eff_flag_regex,
+                        provider_url=_oast_provider,
+                    )
+                    _oob_endpoint = _oob_listener.start()
+            else:
+                _oob_listener = oob_listener.OOBListener(
+                    rundir=rundir, profile=eff_profile, flag_regex=eff_flag_regex,
+                    provider_url=_oast_provider,
+                )
+                _oob_endpoint = _oob_listener.start()
             _TASK_LOCAL.oob_endpoint = _oob_endpoint
         except Exception as exc:                                  # noqa: BLE001
             print(f"  ⚠️ OOB 回调监听器启动失败（已降级关闭）：{type(exc).__name__}: {exc}")
@@ -9257,6 +9788,18 @@ def run(rundir, *, rounds=DEFAULT_ROUNDS, max_tasks=None, only=None,
                 task_status = "error"
                 err = ("%s; %s" % (err, _persist_err)) if err else _persist_err
                 finding = None
+            else:
+                try:
+                    _opp_fnds = _harvest_opportunistic_verbose_errors(
+                        rundir, task, log_path, attempts=attempts,
+                        target_origin=str(meta.get("target") or task.get("endpoint") or ""),
+                    )
+                    for _of in _opp_fnds:
+                        known.append("%s %s —— %s" % (
+                            _of.get("attack"), _of.get("endpoint"), _of.get("assert_reason"),
+                        ))
+                except Exception as _opp_exc:                     # noqa: BLE001
+                    print("  ⚠️ 被动详细报错捕获失败（已隔离）：%s" % type(_opp_exc).__name__)
 
             # 在落盘收敛后统一计数与输出，保证与 l1 状态一致
             n_attempts += len(attempts) if _persist_ok else 0
@@ -9348,6 +9891,22 @@ def run(rundir, *, rounds=DEFAULT_ROUNDS, max_tasks=None, only=None,
                 and finding.get("assert_passed") is True
             ):
                 _sync_derived_auth_mid_run()
+            # D02: 更新同族无差分退火计数器
+            _fk_done = _anneal_family_key(task)
+            if _fk_done is not None:
+                _last_st = None
+                for _att_d in reversed(attempts or ()):
+                    if isinstance(_att_d, dict) and _att_d.get("status") is not None:
+                        _last_st = _att_d.get("status")
+                        break
+                if finding is not None or err or _last_st is None:
+                    _family_no_diff_streak.pop(_fk_done, None)
+                else:
+                    _cur_s = _family_no_diff_streak.get(_fk_done)
+                    if _cur_s is not None and _cur_s[0] == _last_st:
+                        _cur_s[1] += 1
+                    else:
+                        _family_no_diff_streak[_fk_done] = [_last_st, 1]
             if (
                 eff_profile == "ctf"
                 and _persist_ok
@@ -9360,6 +9919,13 @@ def run(rundir, *, rounds=DEFAULT_ROUNDS, max_tasks=None, only=None,
                     ctf_flag_hit = True
                     print("  🚩 CTF 档命中旗帜正则，立即早停收尾")
                     break
+        if _oob_listener is not None:
+            try:
+                _late_oob = _sweep_late_oob_hits(rundir, _oob_listener)
+                for _lf in _late_oob:
+                    known.append("%s %s —— %s" % (_lf.get("attack"), _lf.get("endpoint"), _lf.get("assert_reason")))
+            except Exception as _oob_exc:                         # noqa: BLE001
+                print("  ⚠️ 延迟 OOB 回收跳过（已隔离）：%s" % type(_oob_exc).__name__)
     finally:
         if _oob_listener is not None:
             try:
@@ -9369,6 +9935,17 @@ def run(rundir, *, rounds=DEFAULT_ROUNDS, max_tasks=None, only=None,
         _cleanup_run_locals()
 
     _flush_deferred()
+
+    # D03: 将人机挑战暂停端点清单同步至检查点供 CLI/副驾驶提示人工处理
+    _end_guard = _rate_breaker.current_run_guard()
+    _hc_eps = _end_guard.list_human_challenge_endpoints() if (
+        _end_guard is not None and hasattr(_end_guard, "list_human_challenge_endpoints")
+    ) else []
+    if _hc_eps:
+        try:
+            state.update_checkpoint(rundir, human_challenge_endpoints=_hc_eps)
+        except Exception:                                         # noqa: BLE001
+            pass
 
     # 无论是否产出 l2_findings 或被中断，同步越权观察队列
     authz_queue_count = 0

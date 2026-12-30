@@ -1285,6 +1285,13 @@ def _run_report_inner(rundir, *, meta, profile, include_info=None):
             parts.append(f"- {name} {status} {group['task_count']} 个任务（{why}）。")
             if group["endpoints"]:
                 parts.append("  人工复核目标：" + "、".join(f"`{ep}`" for ep in group["endpoints"]))
+    try:
+        import resource_graph as _rg_mod
+        _to_appendix = _rg_mod.format_test_objects_appendix(rundir)
+    except Exception:                                             # noqa: BLE001
+        _to_appendix = ""
+    if _to_appendix:
+        parts.extend(["", _to_appendix])
     text = "\n".join(parts)
     state.write_report(rundir, text)
 

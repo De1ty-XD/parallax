@@ -12,6 +12,8 @@ import time
 import urllib.parse
 import uuid
 from collections import Counter
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from threading import Lock
 from concurrent.futures import ThreadPoolExecutor
@@ -49,6 +51,21 @@ PRIORITY = [
 ]
 
 _UA = {"User-Agent": "pathscan/1.0"}
+_L2_PATHSCAN_SCOPE: ContextVar[bool] = ContextVar("l2_pathscan_scope", default=False)
+_L2_PATHSCAN_MAX_PATHS = 32
+_L2_PATHSCAN_MAX_WORKERS = 4
+_L2_PATHSCAN_DEADLINE_SEC = 10.0
+
+
+@contextmanager
+def l2_pathscan_budget_scope(active: bool = True):
+    """在 L2 任务执行内收敛 run_pathscan 预算，避免单次全表扫描吞噬时间预算。"""
+    enabled = bool(active) and (os.environ.get("FX_L2_BOUND_PATHSCAN", "1").strip() != "0")
+    tok = _L2_PATHSCAN_SCOPE.set(enabled)
+    try:
+        yield
+    finally:
+        _L2_PATHSCAN_SCOPE.reset(tok)
 
 
 def _load_wordlist() -> list[str]:
@@ -311,6 +328,21 @@ def run_pathscan(args: dict) -> dict:
     except Exception as e:
         return {"error": f"作用域拒绝: {e}", "blocked": True}
 
+    l2_scoped = bool(_L2_PATHSCAN_SCOPE.get())
+    if l2_scoped:
+        if rate_breaker.is_url_globally_throttled(base):
+            return {
+                "scanned": 0,
+                "elapsed_ms": 0,
+                "hits_total": 0,
+                "hits": {},
+                "noise_total": 0,
+                "skipped_by_rate_guard": True,
+                "note": "目标处于全局限流保护态，L2 跳过词表扫描",
+            }
+        max_paths = min(max_paths, _L2_PATHSCAN_MAX_PATHS)
+        args = {**args, "_skip_write_confirm": True}
+
     try:
         words = _ordered(_load_wordlist())
     except OSError as e:
@@ -370,8 +402,17 @@ def run_pathscan(args: dict) -> dict:
     not_found: list = []
     paths_override = bool(args.get("paths"))
     errors = 0
-    with ThreadPoolExecutor(max_workers=WORKERS) as ex:
-        for path, status, length in ex.map(probe, urls):
+    over_deadline = False
+    eff_workers = min(WORKERS, _L2_PATHSCAN_MAX_WORKERS) if l2_scoped else WORKERS
+    with ThreadPoolExecutor(max_workers=eff_workers) as ex:
+        futs = [ex.submit(probe, u) for u in urls]
+        for idx_f, fut in enumerate(futs):
+            if l2_scoped and (time.time() - t0) > _L2_PATHSCAN_DEADLINE_SEC:
+                over_deadline = True
+                for rem_fut in futs[idx_f:]:
+                    rem_fut.cancel()
+                break
+            path, status, length = fut.result()
             if isinstance(status, str):
                 continue
             if status is None:
@@ -387,7 +428,9 @@ def run_pathscan(args: dict) -> dict:
         g.sort()
 
     # 软 404 基线比对：按前缀采集随机不存在路径以过滤兜底页噪声。
-    if paths_override:
+    if over_deadline:
+        bl = []
+    elif paths_override:
         _dirs = []
         for _c in cands:
             _head = _c.rsplit("/", 1)[0] if _c.startswith("/") else ""

@@ -18,11 +18,14 @@ Parallax 是一个面向**授权黑盒 Web 安全评估**与 **CTF 验证**的�
 | 能力维度 | 说明 |
 | --- | --- |
 | **混合侦查与 SPA 测绘** | 并发静态爬取、超大前端 JS Bundle 分析与路由提取、按需 Playwright 只读动态流量捕获、支持导入离线 Burp XML / W3C HAR / JSON 与 Burp MCP 历史。 |
-| **多角色认证与热补录** | 支持表单登录、JSON 登录、Cookie 与 Bearer Token 四类配方；支持评估中途 `parallax auth` 热补同源新账号会话并重开鉴权受阻任务。 |
-| **确定性验证原语** | 内置结构保真参数变异、SQLi 布尔/报错/UNION 差分、XSS 浏览器执行证明、XXE 无害内部实体差分、SSTI 算术回显、命令注入、文件上传与路径穿越等确定性探测。 |
+| **多角色认证与热补录** | 支持表单登录、JSON 登录、Cookie 与 Bearer Token 四类配方，支持无种子场景下基于 OpenAPI/Swagger 契约安全自注册最多 2 个隔离测试身份（受 `--strict-readonly` 约束）；支持中途 `parallax auth` 热补同源新账号并重开鉴权受阻任务。 |
+| **确定性验证原语** | 内置结构保真参数变异、SQLi 布尔/报错/UNION 差分、XSS 浏览器执行证明、XXE 无害内部实体差分、算术与跨端点二阶存储型 SSTI/SQLi 验证、命令注入、文件上传与路径穿越等确定性探测。 |
 | **A/B 双轨证据分流** | 高置信技术漏洞（B 档）自动确认；缺乏公开业务规格的对象/功能级越权（A 档）强制沉淀为双身份对照复核卡，杜绝把正常业务共享误判为高危。 |
 | **断点续跑与方向接力** | 全状态以 `rundir` JSON 文件落盘并经 `fcntl.flock` 互斥；支持 `resume --add-time` 增量追加预算，以及 `parallax hint` 注入测试方向或同源原始 HTTP 抓包。 |
-| **生存护栏与脚本沙箱** | 跨层共享限流/WAF 自适应退避与熔断器；验证脚本经 AST 白名单校验、作用域与平滑速率限制在隔离沙箱内执行。 |
+| **生存护栏与脚本沙箱** | 跨层共享限流/WAF 自适应退避（支持单路由前缀 `429` 隔离）与熔断器；验证脚本经 AST 白名单校验、作用域与平滑速率限制在隔离沙箱内执行。 |
+| **有状态黑盒资源图谱** | 构建 `resource_graph.json`（`Producer -> Consumer`），支持受控安全自建（每族 `<= 2` 个对象；`--strict-readonly` 彻底禁写）、依赖闭包保活预算裁剪、`refresh_token` 续票与 CAPTCHA 合规暂停（`human_challenge_required`）。 |
+| **红队副驾驶（`parallax copilot`）** | 仅绑定回环的本地 HTTP/CONNECT 伴随代理、Burp MCP 增量拉取与 `.har` 目录监听，支持 JWT/Cookie 多角色自动聚类（`0600 l0_auth.json`）、低速影子越权对账与写探针单次人工放行（`review --approve-probe`）。 |
+| **现代 Web 深度验证（D08–D12）** | JSON/NoSQL 三向正交差分（禁用 `$where`）、GraphQL 盲 Schema 重构（`<= 10` 次探测、`<= 3` Alias）与前端 `gql` 提取、读写 Schema 差分 Mass Assignment、JWT 密钥链（`kid`/`jku` OOB JWKS/`jwk`/HS256 混淆，双基线门槛）及 OAuth2/OIDC 状态机（`state`/安全 `redirect_uri`/PKCE）。 |
 | **纯黑盒与 CTF 双档位** | `--blackbox`（默认）全链路脱敏且严守只读/非破坏边界；`--ctf` 启用独立只读 CTF 提取器（`ctf_extract.py`）、自定义旗标匹配与命旗早停。 |
 
 ---
@@ -172,6 +175,9 @@ sequenceDiagram
 ├── l0_headers.json            L0 响应头基线审计
 ├── l0_auth.json        [0600] 已建立的多角色会话上下文与脱敏 claims
 ├── l0_auth_seed.json   [0600] 外部传入的原始账号/凭据种子
+├── resource_graph.json [0600] 有状态 Producer->Consumer 资源依赖图与安全自建台账
+├── copilot_state.json  [0600] 副驾驶游标、去重键与待放行写探针模板
+├── live_traffic.jsonl  [0600] 脱敏后的同源伴随代理 / Burp MCP / HAR 实时事件流
 ├── derived_artifacts.json [0600] 同源派生制品（配置泄露、接口清单、签名线索等）
 ├── site_blackboard.json [0600] 跨任务共享的同源探测记忆黑板
 ├── hot_hints.json      [0600] 热注入测试方向与同源原始 HTTP 抓包契约
@@ -268,6 +274,9 @@ MODEL_PATH=/path/to/model.gguf ./parallax serve
 # 默认纯黑盒模式：自动推导 scope 与端口，输出目录为 runs/<host>-<YYYYmmdd-HHMMSS>
 ./parallax scan http://127.0.0.1:8080 --auto
 
+# 严格只读模式（禁用受控资源自建与无种子自注册）
+./parallax scan http://127.0.0.1:8080 --strict-readonly --auto
+
 # 显式指定作用域、多端口与总时间预算（秒或分钟）
 ./parallax scan https://app.example.com \
   --scope app.example.com,api.example.com \
@@ -363,11 +372,24 @@ chmod 600 accounts.json
 ./parallax review --decide az-001 confirm --severity high --note "跨租户读取私密账单"
 ./parallax review --decide az-002 legitimate --note "公开公告接口预期可读"
 
+# 放行副驾驶停放的单次受控写探针重放
+./parallax review --approve-probe wp-001
+
 # 导出人工裁决为 legitimate 的反例样本
 ./parallax review --export-fp fp_samples.json
 ```
 
-### 5. CTF 夺旗模式
+### 5. 红队副驾驶（`parallax copilot`）
+
+在人工浏览测试期间并行运行回环伴随代理、Burp MCP 增量拉取或 HAR 目录监听。Parallax 会自动聚类 JWT/Cookie 多角色会话写入 `l0_auth.json`（`0600`），低速执行三向影子越权对账，并将写操作停放至人工通过 `parallax review --approve-probe` 单次放行：
+
+```bash
+# 启动本地回环伴随代理（可选级联上游代理或监听 HAR 目录）
+./parallax copilot https://app.example.com --listen 127.0.0.1:8088 --duration 1800
+./parallax copilot https://app.example.com --burp-mcp --watch-har ./captures
+```
+
+### 6. CTF 夺旗模式
 
 ```bash
 ./parallax scan http://127.0.0.1:9001 --ctf --time-budget 600 --auto
@@ -376,7 +398,7 @@ chmod 600 accounts.json
 
 `--ctf` 与 `--blackbox` 互斥；默认 `--blackbox` 模式下严禁豁免形似 `flag{...}` 的敏感字段脱敏，且不会输出任何 CTF 旗标字段或触发命旗早停。
 
-### 6. 分层精细控制
+### 7. 分层精细控制
 
 ```bash
 # 逐层执行与重跑
@@ -395,10 +417,11 @@ chmod 600 accounts.json
 
 | 命令 | 用途 | 常用参数 |
 | --- | --- | --- |
-| `parallax scan <URL>` | 一键初始化并运行完整流水线 | `--auth`、`--scope`、`--scope-ports`、`--blackbox` / `--ctf`、`--flag-regex`、`--time-budget`、`--burp-file`、`--browser-recon` / `--no-browser-recon`、`--include-info`、`--allow-state-probe`、`--oast-provider`、`--proxy-pool`、`--auto` |
+| `parallax scan <URL>` | 一键初始化并运行完整流水线 | `--auth`、`--scope`、`--scope-ports`、`--blackbox` / `--ctf`、`--flag-regex`、`--strict-readonly`、`--time-budget`、`--burp-file`、`--browser-recon` / `--no-browser-recon`、`--include-info`、`--allow-state-probe`、`--oast-provider`、`--proxy-pool`、`--auto` |
+| `parallax copilot <URL>` | 实时伴随式红队副驾（代理/MCP/HAR 摄取与影子越权） | `--rundir`、`--listen`、`--upstream-proxy`、`--burp-mcp`、`--watch-har`、`--duration` |
 | `parallax run <URL\|子命令>` | 快捷扫描或单层调用 | `new`、`l0`、`l1`、`l2`、`l25`、`l4`、`l5`、`all`、`resume`、`inject-auth`、`inject-hint`、`export-fp`、`status` |
 | `parallax status [RUNDIR]` | 运行进度看板 | 省略目录时自动定位最近一次 `rundir` |
-| `parallax review [RUNDIR]` | 查看/裁决越权复核卡并刷新报告 | `--decide <CARD_ID> <confirm\|legitimate\|insufficient>`、`--severity`、`--note`、`--export-fp [OUT]`、`--include-info` |
+| `parallax review [RUNDIR]` | 查看/裁决越权卡、放行副驾写探针并刷新报告 | `--decide <CARD_ID> <confirm\|legitimate\|insufficient>`、`--approve-probe <CARD_ID>`、`--severity`、`--note`、`--export-fp [OUT]`、`--include-info` |
 | `parallax resume [RUNDIR]` | 断点无损续跑 | `--add-time <600\|300s\|10m\|1h>`、`--inject-auth`、`--reopen-auth-blocked`、`--hint-file`、`--escalate-model`、`--auto` |
 | `parallax auth [RUNDIR]` | 热注入同源账号/会话 | `--auth`、`--identity`、`--bearer`、`--cookie`、`--role`、`--team`、`--verify`、`--reopen-auth-blocked` |
 | `parallax hint [RUNDIR]` | 注入方向提示或同源 HTTP 抓包 | `--task`、`--text`、`--raw-http` |
@@ -412,6 +435,7 @@ chmod 600 accounts.json
 ```text
 parallax/
 ├── parallax                  统一 CLI 入口（支持虚拟环境自动切换与快捷命令）
+├── CHANGELOG.md              版本演进变更日志（Keep a Changelog）
 ├── requirements.txt          Python 运行依赖清单
 ├── examples/
 │   └── accounts.example.json 多角色认证配置示例模板
@@ -434,6 +458,9 @@ parallax/
 │   ├── authz_queue.py        A 档越权复核卡队列与反例导出
 │   ├── artifact_ingest.py    派生制品与敏感配置线索入库
 │   ├── burp_mcp.py           Burp MCP / 离线抓包导入
+│   ├── copilot_ingest.py     本地回环 HTTP/CONNECT 伴随代理、Burp MCP 拉取与 HAR 监听
+│   ├── copilot_worker.py     多角色会话自动聚类、影子越权对账与写探针停放调度
+│   ├── resource_graph.py     有状态 Producer->Consumer 资源依赖图与安全自建台账
 │   ├── contracts.py          结构化请求/响应契约与保真变异骨架
 │   ├── d0_fingerprint.py     无害载体反射与解析上下文指纹
 │   ├── budget.py             统一任务排序键与墙钟预算守卫
@@ -475,9 +502,9 @@ parallax/
 ## 安全与授权边界
 
 - **严格作用域闭环**：所有发包（含认证登录、动态测绘与验证脚本）均经 `--scope` 与 `--scope-ports` 校验；重定向逐跳复核同源，严禁跨源携带凭据。
-- **破坏性操作默认关闭**：状态变更写探针与破坏性动作默认拦截，仅在隔离环境中显式传入 `--allow-state-probe` 后开放。
+- **破坏性操作默认关闭**：状态变更写探针与破坏性动作默认拦截，仅在隔离环境中显式传入 `--allow-state-probe`（或在副驾驶模式下显式执行 `parallax review --approve-probe <card_id>` 单次放行）后开放；传入 `--strict-readonly` 时进一步禁止一切受控资源自建与无种子自注册。
 - **人工越权兜底**：缺乏公开业务规则的对象/功能级越权默认进入 `authz_review_queue.json`，不自动作为高危漏洞定案。
-- **最小权限与全链路脱敏**：`l0_auth.json`、`l0_auth_seed.json`、`derived_artifacts.json`、`site_blackboard.json`、`l25_working_memory.json`、`hot_hints.json` 与 `fp_regression_samples.json` 强制 `0600` 权限落盘，并在日志、卡片与报告中自动脱敏凭据。
+- **最小权限与全链路脱敏**：`l0_auth.json`、`l0_auth_seed.json`、`resource_graph.json`、`copilot_state.json`、`live_traffic.jsonl`、`derived_artifacts.json`、`site_blackboard.json`、`l25_working_memory.json`、`hot_hints.json` 与 `fp_regression_samples.json` 强制 `0600` 权限落盘，并在日志、卡片与报告中自动脱敏凭据及常见云/平台密钥前缀；副驾驶伴随代理仅绑定回环并屏蔽本地推理端口（`11434`/`11435`）。
 - **可选外部增强默认关闭**：外部 OAST（`--oast-provider`）、代理池（`--proxy-pool`）、Burp MCP（`--import-burp`）与强模型假设分流（`--escalate-model`）均默认关闭，未显式配置时不产生任何外部连接。
 
 ---

@@ -230,10 +230,16 @@ class OOBListener:
                 parsed = urllib.parse.urlsplit(self.path or "/")
                 path = parsed.path or "/"
                 tok = ""
+                is_jwks_req = False
                 if path.startswith("/oob/"):
                     rest = path[len("/oob/"):]
                     if rest and "/" not in rest:
                         tok = rest.strip()
+                elif path.startswith("/.well-known/jwks-") and path.endswith(".json"):
+                    rest = path[len("/.well-known/jwks-"):-len(".json")]
+                    if rest and "/" not in rest:
+                        tok = rest.strip()
+                        is_jwks_req = True
 
                 raw_cl = self.headers.get("Content-Length") if self.headers else None
                 try:
@@ -286,9 +292,10 @@ class OOBListener:
                         known = False
                     else:
                         known = True
+                        jwks_doc = meta.get("jwks_doc") if is_jwks_req else None
                         ev_to_store = {
                             "ts": state.now(),
-                            "event": "oob_callback",
+                            "event": ("oob_jwks_fetch" if is_jwks_req else "oob_callback"),
                             "token": tok,
                             "task_id": meta["task_id"],
                             "kind": meta["kind"],
@@ -319,7 +326,10 @@ class OOBListener:
                         listener._total_valid_hits += 1
                     listener._cond.notify_all()
 
-                self._send_json(200, {"ok": True, "token": tok}, send_body=send_body)
+                if is_jwks_req and isinstance(jwks_doc, dict):
+                    self._send_json(200, jwks_doc, send_body=send_body)
+                else:
+                    self._send_json(200, {"ok": True, "token": tok}, send_body=send_body)
 
             def _send_json(self, code: int, payload: dict, *, send_body: bool = True):
                 raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -728,6 +738,7 @@ class OOBListener:
                     "task_id": tid,
                     "kind": self._tokens[tok]["kind"],
                     "callback_url": cb_url,
+                    "alt_callback_urls": [],
                     "created_at": created_at,
                     "hit_count": 0,
                 }
@@ -741,11 +752,84 @@ class OOBListener:
             host_fmt = _format_url_host(self._callback_host)
             cb_url = f"http://{host_fmt}:{self._actual_port}/oob/{tok}"
             created_at = state.now()
+            alt_cb_urls = (
+                [f"http://host.docker.internal:{self._actual_port}/oob/{tok}"]
+                if self._bind_host in ("0.0.0.0", "::", "[::]")
+                and self._callback_host in ("127.0.0.1", "localhost")
+                else []
+            )
             self._tokens[tok] = {
                 "token": tok,
                 "task_id": tid,
                 "kind": str(kind or "generic").strip() or "generic",
                 "callback_url": cb_url,
+                "alt_callback_urls": alt_cb_urls,
+                "created_at": created_at,
+                "hit_count": 0,
+                "events": [],
+                "claimed": False,
+                "probe_meta": None,
+            }
+            self._token_order.append(tok)
+            return {
+                "token": tok,
+                "task_id": tid,
+                "kind": self._tokens[tok]["kind"],
+                "callback_url": cb_url,
+                "alt_callback_urls": list(alt_cb_urls),
+                "created_at": created_at,
+                "hit_count": 0,
+            }
+
+    def issue_jwks_token(self, task_id: str, *, alg: str = "RS256", kid: str | None = None) -> dict:
+        """D11: 生成临时 RSA-2048 密钥对并在本地 OOB 监听器托管 /.well-known/jwks-<tok>.json。"""
+        import base64
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric import rsa
+
+        tid = str(task_id or "").strip()
+        if not tid:
+            raise ValueError("issue_jwks_token requires non-empty task_id")
+        if self._provider_base:
+            raise RuntimeError("issue_jwks_token requires local OOB listener")
+
+        def _b64u_int(n: int) -> str:
+            raw = n.to_bytes((n.bit_length() + 7) // 8, "big")
+            return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+
+        priv = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        pub_nums = priv.public_key().public_numbers()
+        priv_pem = priv.private_bytes(
+            encoding=serialization.Encoding.PEM,
+            format=serialization.PrivateFormat.PKCS8,
+            encryption_algorithm=serialization.NoEncryption(),
+        )
+        tok = "jwk_" + secrets.token_urlsafe(14)
+        kid_val = str(kid or f"parallax-{tok[-8:]}")
+        pub_jwk = {
+            "kty": "RSA",
+            "use": "sig",
+            "alg": "RS256",
+            "kid": kid_val,
+            "n": _b64u_int(pub_nums.n),
+            "e": _b64u_int(pub_nums.e),
+        }
+        jwks_doc = {"keys": [pub_jwk]}
+        with self._lock:
+            if self._server is None or self._actual_port is None:
+                raise RuntimeError("OOBListener is not running")
+            if len(self._tokens) >= self._max_tokens and self._token_order:
+                oldest = self._token_order.pop(0)
+                self._tokens.pop(oldest, None)
+            host_fmt = _format_url_host(self._callback_host)
+            jwks_url = f"http://{host_fmt}:{self._actual_port}/.well-known/jwks-{tok}.json"
+            created_at = state.now()
+            self._tokens[tok] = {
+                "token": tok,
+                "task_id": tid,
+                "kind": "jwt_jku_jwks",
+                "callback_url": jwks_url,
+                "jwks_doc": jwks_doc,
                 "created_at": created_at,
                 "hit_count": 0,
                 "events": [],
@@ -754,10 +838,12 @@ class OOBListener:
             return {
                 "token": tok,
                 "task_id": tid,
-                "kind": self._tokens[tok]["kind"],
-                "callback_url": cb_url,
+                "kid": kid_val,
+                "jwks_url": jwks_url,
+                "callback_url": jwks_url,
+                "public_jwk": pub_jwk,
+                "private_pem": priv_pem,
                 "created_at": created_at,
-                "hit_count": 0,
             }
 
     def poll_hits(self, token: str, *, task_id: str | None = None, wait_sec: float = 0.0) -> list[dict]:
@@ -871,6 +957,52 @@ class OOBListener:
                 "hit_count": meta["hit_count"],
                 "evidence_refs": [e["evidence_ref"] for e in meta["events"] if e.get("evidence_ref")],
             }
+
+    def record_probe_context(self, token: str, meta: dict) -> None:
+        """关联已发 OOB 探针上下文，供延迟异步回调在 run 结束前通过 sweep 回收成 T3 finding。"""
+        tok = str(token or "").strip()
+        if not tok or not isinstance(meta, dict):
+            return
+        with self._lock:
+            entry = self._tokens.get(tok)
+            if entry is not None:
+                entry["probe_meta"] = dict(meta)
+
+    def mark_token_claimed(self, token: str) -> None:
+        """标记 token 命中已被同步轮询或晚到回收处理，防止重复登记。"""
+        tok = str(token or "").strip()
+        if not tok:
+            return
+        with self._lock:
+            entry = self._tokens.get(tok)
+            if entry is not None:
+                entry["claimed"] = True
+
+    def list_unclaimed_hits(self) -> list[dict]:
+        """列出已收到回调、尚未被消费且带有探针上下文的 token 命中记录。"""
+        out: list[dict] = []
+        with self._lock:
+            for tok in self._token_order:
+                entry = self._tokens.get(tok)
+                if not isinstance(entry, dict):
+                    continue
+                if entry.get("claimed") or int(entry.get("hit_count") or 0) <= 0:
+                    continue
+                events = [dict(ev) for ev in (entry.get("events") or ()) if isinstance(ev, dict)]
+                p_meta = entry.get("probe_meta")
+                if not events or not isinstance(p_meta, dict):
+                    continue
+                out.append({
+                    "token": tok,
+                    "task_id": entry.get("task_id") or "",
+                    "kind": entry.get("kind") or "generic",
+                    "callback_url": entry.get("callback_url") or "",
+                    "hit_count": len(events),
+                    "events": events,
+                    "evidence_refs": [e["evidence_ref"] for e in events if e.get("evidence_ref")],
+                    "probe_meta": dict(p_meta),
+                })
+        return out
 
     def snapshot(self) -> dict:
         """返回监听器状态快照。"""

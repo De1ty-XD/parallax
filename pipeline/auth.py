@@ -1474,6 +1474,19 @@ def redact(context, *, preserve_identity=True, profile=None, flag_regex=None):
         )
         context = re.sub(r"(?i)(shared\s+password\s*[:=]?\s*)[^\s<>]+", r"\1<redacted>", context)
         context = re.sub(r"\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*", "<redacted>", context)
+        if os.environ.get("FX_REDACT_PREFIX_KEYS", "1").strip() != "0":
+            import evidence_assert as _ea
+            context = _ea.VENDOR_PREFIX_TOKEN_RE.sub(
+                lambda m: (
+                    m.group(0)
+                    if (
+                        _has_ctf_flag_shape(m.group(0), profile=profile, flag_regex=flag_regex)
+                        or any(w in m.group(0).lower() for w in ("example", "placeholder", "xxxx", "changeme"))
+                    )
+                    else "<redacted>"
+                ),
+                context,
+            )
         return re.sub(r"(?i)Bearer\s+[A-Za-z0-9._~+/-]+=*", "Bearer <redacted>", context)
     return copy.deepcopy(context)
 
@@ -1503,6 +1516,23 @@ def _usable_cookies(cookies):
         if name and isinstance(val, str) and val and val != "<redacted>":
             out.append(c)
     return out
+
+
+def is_dead_auto_discovered_identity(item) -> bool:
+    """判定是否为 L0 自动从 JS/页面提取但登录探活已证实无任何会话产物的无效身份。
+    用户显式传入的 seed / human-hot-inject / derived-artifact 身份绝不在此列。
+    """
+    if not isinstance(item, dict):
+        return False
+    if str(item.get("source") or "").strip() not in ("js-discovered", "page-documented"):
+        return False
+    if _is_verified_record(item.get("verified")):
+        return False
+    sess = item.get("session") if isinstance(item.get("session"), dict) else {}
+    hdrs_m, cookies_m = materialise(sess)
+    if hdrs_m or cookies_m:
+        return False
+    return bool(item.get("login_failure_reason") or not sess)
 
 
 def auth_capability_summary(auth_ctx, origin=None):
@@ -1538,6 +1568,8 @@ def auth_capability_summary(auth_ctx, origin=None):
         ident_iter = raw_idents if isinstance(raw_idents, (list, tuple)) else ()
         for item in ident_iter:
             if not isinstance(item, dict):
+                continue
+            if is_dead_auto_discovered_identity(item):
                 continue
             iid = str(item.get("identity_id") or "").strip()
             if not iid or iid.lower() == "anonymous":
@@ -2158,20 +2190,24 @@ def _load_identity_record_for_refresh(origin, identity_id, rundir, material):
                     merged_login = dict(rec_login)
                     merged_login.update(mat_login)
                     rec["login"] = merged_login
-                for k in ("password", "password_ref", "username", "claims", "verification_urls"):
+                for k in ("password", "password_ref", "username", "claims", "verification_urls", "refresh_token", "refresh_url"):
                     if mat.get(k) is not None and rec.get(k) is None:
                         rec[k] = copy.deepcopy(mat.get(k))
                 return rec, ctx
     login_cfg = mat.get("login") if isinstance(mat.get("login"), dict) else {}
-    if not login_cfg.get("url"):
+    has_refresh_tok = bool(
+        str(mat.get("refresh_token") or ((mat.get("session") or {}).get("refresh_token") if isinstance(mat.get("session"), dict) else "") or "").strip()
+    )
+    if not login_cfg.get("url") and not has_refresh_tok:
         return None, ctx
-    login_url_raw = str(login_cfg.get("url") or "").strip()
-    if "://" in login_url_raw and _origin(login_url_raw) != norm_origin:
-        return None, ctx
+    if login_cfg.get("url"):
+        login_url_raw = str(login_cfg.get("url") or "").strip()
+        if "://" in login_url_raw and _origin(login_url_raw) != norm_origin:
+            return None, ctx
     if mat.get("verified") is False:
         return None, ctx
     rec = {"identity_id": identity_id, "origin": norm_origin, "login": copy.deepcopy(login_cfg)}
-    for k in ("password", "password_ref", "username", "claims", "verification_urls"):
+    for k in ("password", "password_ref", "username", "claims", "verification_urls", "refresh_token", "refresh_url", "session"):
         if mat.get(k) is not None:
             rec[k] = copy.deepcopy(mat.get(k))
     return rec, ctx
@@ -2293,6 +2329,80 @@ def is_auth_credential_endpoint(url, *, material=None, auth_ctx=None, payload=No
     return False
 
 
+def _refresh_via_token_grant(origin: str, rec: dict) -> dict | None:
+    """在仅持有 refresh_token（无明文密码）时，向同源 token 端点执行 grant_type=refresh_token 换票。"""
+    if not isinstance(rec, dict):
+        return None
+    sess = rec.get("session") if isinstance(rec.get("session"), dict) else {}
+    rtok = str(
+        rec.get("refresh_token")
+        or sess.get("refresh_token")
+        or ""
+    ).strip()
+    if not rtok:
+        return None
+    raw_url = str(rec.get("refresh_url") or sess.get("refresh_url") or "").strip()
+    candidates = [raw_url] if raw_url else ["/oauth/token", "/api/auth/refresh", "/auth/refresh"]
+    norm_orig = _origin(origin)
+    if not norm_orig:
+        return None
+    for cand in candidates:
+        full_url = cand if "://" in cand else urljoin(norm_orig + "/", cand)
+        if _origin(full_url) != norm_orig:
+            continue
+        client = _client(norm_orig, rec)
+        try:
+            resp = _send_auth_request(
+                client,
+                norm_orig,
+                "POST",
+                full_url,
+                data={"grant_type": "refresh_token", "refresh_token": rtok},
+                timeout=10,
+            )
+        except Exception:                                         # noqa: BLE001
+            continue
+        finally:
+            try:
+                client.close()
+            except Exception:                                     # noqa: BLE001
+                pass
+        st = getattr(resp, "status_code", None)
+        if not isinstance(st, int) or not (200 <= st < 300):
+            continue
+        try:
+            data = resp.json()
+        except (ValueError, TypeError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        new_access = str(data.get("access_token") or data.get("token") or data.get("jwt") or "").strip()
+        if not new_access:
+            continue
+        new_refresh = str(data.get("refresh_token") or rtok).strip()
+        _remember(new_access)
+        _remember(new_refresh)
+        return {
+            "bearer": new_access,
+            "headers": {"Authorization": f"Bearer {new_access}"},
+            "refresh_token": new_refresh,
+            "refresh_url": full_url,
+            "cookies": copy.deepcopy(sess.get("cookies") or []),
+            "token_source": "refresh_token_grant",
+        }
+    return None
+
+
+def ensure_fresh_idempotency_headers(headers: dict | None) -> dict:
+    """为包含单次幂等/Nonce 头的写重放生成新鲜 UUIDv4，避免 409 重复键冲突。"""
+    import uuid
+    out = dict(headers) if isinstance(headers, dict) else {}
+    for hk in list(out.keys()):
+        if isinstance(hk, str) and hk.lower() in ("idempotency-key", "x-idempotency-key", "x-request-nonce"):
+            out[hk] = str(uuid.uuid4())
+    return out
+
+
 def observe_identity_response(
     origin,
     identity_id,
@@ -2408,7 +2518,15 @@ def observe_identity_response(
                 "reason": "identity_not_refreshable",
             }
         ref_state["attempts"] = int(ref_state.get("attempts") or 0) + 1
-        fresh = login(norm_origin, rec)
+        refresh_reason = "relogin_ok"
+        fresh = None
+        if isinstance(rec.get("login"), dict) and rec["login"].get("url"):
+            fresh = login(norm_origin, rec)
+        if not isinstance(fresh, dict):
+            fresh_rt = _refresh_via_token_grant(norm_origin, rec)
+            if isinstance(fresh_rt, dict):
+                fresh = fresh_rt
+                refresh_reason = "refresh_token_ok"
         if not isinstance(fresh, dict):
             ref_state["last_error"] = str(rec.get("login_failure_reason") or "login_failed")
             ref_state["consecutive_401"] = 0
@@ -2479,5 +2597,570 @@ def observe_identity_response(
             "session": copy.deepcopy(fresh),
             "single_flight": False,
             "attempts": int(ref_state.get("attempts") or 0),
-            "reason": "relogin_ok",
+            "reason": refresh_reason,
         }
+
+
+# 零种子黑盒安全双账号自注册与登录会话自举（FX_AUTH_SELF_BOOTSTRAP=0 关闭）
+
+def self_bootstrap_enabled() -> bool:
+    """回滚开关：FX_AUTH_SELF_BOOTSTRAP=0 时关闭无种子黑盒双账号自注册会话自举。"""
+    return os.environ.get("FX_AUTH_SELF_BOOTSTRAP", "1").strip() != "0"
+
+
+_BOOT_REG_PATH_RE = re.compile(
+    r"/(?:register|signup|sign-up|users?/basic|users?/create|create[-_]?user)(?:/|$)",
+    re.I,
+)
+_BOOT_GENERIC_REG_PATH_RE = re.compile(
+    r"/(?:users?|accounts?|members?|customers?)/?\Z",
+    re.I,
+)
+_BOOT_REG_EXCLUDE_RE = re.compile(
+    r"/(?:login|signin|sign-in|logout|token|otp|verify|reset|forgot|delete|remove|admin|oidc|oauth|jwt|search)(?:/|$)",
+    re.I,
+)
+_BOOT_LOGIN_PATH_RE = re.compile(
+    r"/(?:login|signin|sign-in|token|sessions?)(?:/|$)",
+    re.I,
+)
+_BOOT_LOGIN_EXCLUDE_RE = re.compile(
+    r"/(?:logout|admin|oidc|oauth|jku|x5u|jwk|kid|weak-key|hmac|otp)(?:/|$)",
+    re.I,
+)
+_BOOT_GLOBAL_AUTH_LOGIN_RE = re.compile(
+    r"\A/(?:api/)?(?:v\d+/)?(?:auth/)?(?:login|signin|token|sessions?)/?\Z",
+    re.I,
+)
+_BOOT_VERIFY_PATH_RE = re.compile(
+    r"/(?:user|users|me|profile|details|account)(?:/|$)",
+    re.I,
+)
+_BOOT_NON_AUTH_HEADERS = frozenset({
+    "content-type", "accept", "user-agent", "origin", "referer", "host",
+    "cookie", "content-length", "cache-control", "if-none-match",
+    "if-modified-since", "x-requested-with", "accept-encoding", "connection",
+})
+_BOOT_PRIV_KEYS = frozenset({
+    "admin", "is_admin", "isadmin", "role", "roles", "permissions",
+    "superuser", "is_superuser", "staff", "is_staff",
+})
+_BOOT_USER_KEYS = ("email", "username", "user", "login")
+_BOOT_PASS_KEYS = ("password", "passwd", "pwd", "pass", "pin")
+_BOOT_TOKEN_KEYS = (
+    "token", "access_token", "accesstoken", "jwt", "auth_token", "authtoken",
+    "id_token", "bearer", "api_key", "apikey", "session_token",
+)
+
+
+def _boot_api_prefix(path: str) -> str:
+    segs = [s for s in str(path or "").split("/") if s]
+    return "/" + "/".join(segs[:2]).lower() if len(segs) >= 2 else ("/" + segs[0].lower() if segs else "/")
+
+
+def _boot_extract_json_token(body_text: str) -> str:
+    try:
+        obj = json.loads(body_text or "")
+    except (ValueError, TypeError):
+        return ""
+    if not isinstance(obj, dict):
+        return ""
+    for holder in (obj, obj.get("data"), obj.get("result")):
+        if not isinstance(holder, dict):
+            continue
+        for k, v in holder.items():
+            if isinstance(k, str) and k.strip().lower() in _BOOT_TOKEN_KEYS and isinstance(v, str):
+                tok = v.strip()
+                if len(tok) > 12 and tok.lower() not in ("null", "none", "false", "true"):
+                    return tok
+    return ""
+
+
+def _boot_is_explicit_fail_json(body_text: str) -> bool:
+    import evidence_assert as _ea
+    s = str(body_text or "").strip()
+    if not s:
+        return False
+    if _ea._LOGIN_FAILURE_BODY_RE.search(s):
+        return True
+    try:
+        obj = json.loads(s)
+    except (ValueError, TypeError):
+        return False
+    if isinstance(obj, dict):
+        for flag_k in ("success", "ok"):
+            if flag_k in obj and str(obj[flag_k]).strip().lower() == "false":
+                return True
+    return False
+
+
+def _boot_extract_cookies(resp, host: str) -> list[dict]:
+    out: list[dict] = []
+    seen: set[str] = set()
+    jar = getattr(resp, "cookies", None)
+    if jar is not None:
+        try:
+            for c in jar:
+                cname = getattr(c, "name", "")
+                cval = getattr(c, "value", "")
+                if cname and cval is not None and cname not in seen:
+                    seen.add(cname)
+                    out.append({
+                        "name": str(cname),
+                        "value": str(cval),
+                        "domain": str(getattr(c, "domain", "") or host),
+                        "path": str(getattr(c, "path", "") or "/"),
+                    })
+        except TypeError:
+            pass
+    if not out:
+        hdrs = getattr(resp, "headers", None) or {}
+        raw_sc = ""
+        if hasattr(hdrs, "get"):
+            raw_sc = hdrs.get("Set-Cookie") or hdrs.get("set-cookie") or ""
+        if isinstance(raw_sc, str) and raw_sc.strip():
+            parts = raw_sc.split(";", 1)[0].strip()
+            if "=" in parts:
+                cname, cval = parts.split("=", 1)
+                cname = cname.strip()
+                if cname and cname not in seen:
+                    out.append({"name": cname, "value": cval.strip(), "domain": host, "path": "/"})
+    return out
+
+
+def _boot_build_safe_payload(ep: dict, idx: int, rand_tag: str, *, uname: str, email: str, pw: str, digits: str) -> dict:
+    sk = ep.get("body_skeleton") if isinstance(ep.get("body_skeleton"), dict) else {}
+    bparams = [str(p) for p in (ep.get("body_params") or ()) if isinstance(p, str) and p.strip()]
+    ptypes = ep.get("param_types") if isinstance(ep.get("param_types"), dict) else {}
+    keys = list(dict.fromkeys(list(sk.keys()) + bparams))
+    payload: dict = {}
+    for k in keys:
+        kl = k.strip().lower()
+        if kl == "id":
+            continue
+        pt = str(ptypes.get(k) or "").strip().lower()
+        if kl in _BOOT_PRIV_KEYS:
+            if kl == "role":
+                payload[k] = "user"
+            elif kl in ("roles", "permissions"):
+                payload[k] = []
+            else:
+                payload[k] = False
+        elif kl == "email":
+            payload[k] = email
+        elif kl in ("username", "user", "login"):
+            payload[k] = uname
+        elif kl in ("password", "passwd", "pwd", "pass"):
+            payload[k] = pw
+        elif kl == "pin":
+            payload[k] = "4829"
+        elif kl in ("mobileno", "phone", "mobile", "tel", "phonenumber"):
+            payload[k] = f"98765{digits}"
+        elif pt == "boolean" or isinstance(sk.get(k), bool):
+            payload[k] = False
+        elif pt == "integer":
+            payload[k] = 1
+        elif pt == "number":
+            payload[k] = 1.0
+        elif pt == "array" or isinstance(sk.get(k), list):
+            payload[k] = []
+        elif pt == "object" or isinstance(sk.get(k), dict):
+            payload[k] = {}
+        else:
+            payload[k] = f"px_{re.sub(r'[^a-z0-9_]', '', kl)[:12] or 'val'}_{idx}"
+    return payload
+
+
+def _boot_match_login_payload(login_ep: dict, *, uname: str, email: str, pw: str, eff_handle: str | None = None) -> dict:
+    bparams = [str(p) for p in (login_ep.get("body_params") or ()) if isinstance(p, str) and p.strip()]
+    sk = login_ep.get("body_skeleton") if isinstance(login_ep.get("body_skeleton"), dict) else {}
+    fdefs = login_ep.get("form_defaults") if isinstance(login_ep.get("form_defaults"), dict) else {}
+    keys = list(dict.fromkeys(list(sk.keys()) + bparams))
+    handle = eff_handle if (isinstance(eff_handle, str) and eff_handle.strip()) else uname
+    out: dict = {}
+    for k in keys:
+        kl = k.strip().lower()
+        if kl == "email":
+            out[k] = email
+        elif kl in ("username", "user", "login"):
+            out[k] = handle
+        elif kl in ("password", "passwd", "pwd", "pass"):
+            out[k] = pw
+        elif kl == "pin":
+            out[k] = "4829"
+    for dk, dv in fdefs.items():
+        if not isinstance(dk, str) or not dk.strip() or dk in out:
+            continue
+        if dk.strip().lower() in (_BOOT_USER_KEYS + _BOOT_PASS_KEYS):
+            continue
+        if isinstance(dv, (str, int, float, bool)):
+            out[dk] = dv
+    if not any(k.lower() in _BOOT_USER_KEYS for k in out):
+        out["username"] = handle
+    if not any(k.lower() in _BOOT_PASS_KEYS for k in out):
+        out["password"] = pw
+    return out
+
+
+def auto_bootstrap_self_registered_identities(
+    rundir: str,
+    target_origin: str,
+    endpoints: list[dict] | None = None,
+    *,
+    request_fn=None,
+    max_requests: int = 16,
+) -> dict:
+    """无种子黑盒模式下基于 OpenAPI/L0 契约安全自注册最多 2 个非特权测试账号并尝试登录提票注入身份池。"""
+    import uuid
+    import contracts as _contracts
+    import evidence_assert as _ea
+    import resource_graph as _rg
+
+    out = {"registered_ids": [], "requests_made": 0, "skipped_reason": "", "errors": []}
+    if not self_bootstrap_enabled():
+        out["skipped_reason"] = "disabled_by_env"
+        return out
+    if os.environ.get("FX_STATEFUL_CREATE", "1").strip() == "0":
+        out["skipped_reason"] = "stateful_create_disabled"
+        return out
+    meta = state.read(rundir, "meta") if rundir else None
+    meta = meta if isinstance(meta, dict) else {}
+    meta_cfg = meta.get("config") if isinstance(meta.get("config"), dict) else {}
+    if str(meta_cfg.get("profile") or "blackbox").strip().lower() == "ctf":
+        out["skipped_reason"] = "ctf_profile"
+        return out
+    if meta_cfg.get("strict_readonly") is True:
+        out["skipped_reason"] = "strict_readonly"
+        return out
+    want_origin = _origin(target_origin or meta.get("target") or "")
+    if not want_origin or "://" not in want_origin:
+        out["skipped_reason"] = "invalid_origin"
+        return out
+    try:
+        cur_cap = auth_capability_summary(load(rundir), want_origin)
+    except Exception:                                             # noqa: BLE001
+        cur_cap = {"mode": "stateless_or_none"}
+    if cur_cap.get("mode") != "stateless_or_none":
+        out["skipped_reason"] = f"auth_mode:{cur_cap.get('mode')}"
+        return out
+
+    eff_max_reqs = max(1, min(16, int(max_requests or 16)))
+    raw_eps = list(endpoints) if isinstance(endpoints, list) and endpoints else list(state.read(rundir, "l0") or [])
+    bb = state.get_origin_blackboard(rundir, want_origin) if rundir else {}
+    bb = bb if isinstance(bb, dict) else {}
+    for bkey in ("endpoints", "routes"):
+        bval = bb.get(bkey)
+        if isinstance(bval, list):
+            for bep in bval:
+                if isinstance(bep, dict):
+                    raw_eps.append(bep)
+
+    merged_posts: dict[str, dict] = {}
+    get_eps: list[dict] = []
+    custom_hdrs: list[str] = []
+    seen_hdrs_low: set[str] = set()
+
+    for h in (bb.get("auth_headers") or ()):
+        if isinstance(h, str) and h.strip():
+            hl = h.strip().lower()
+            if hl not in _BOOT_NON_AUTH_HEADERS and hl not in seen_hdrs_low:
+                seen_hdrs_low.add(hl)
+                custom_hdrs.append(h.strip())
+
+    for ep in raw_eps:
+        if not isinstance(ep, dict):
+            continue
+        raw_u = str(ep.get("url") or "").strip()
+        if not raw_u:
+            continue
+        if _origin(raw_u) != want_origin:
+            continue
+        ep_m = str(ep.get("method") or "GET").strip().upper()
+        ep_p = _contracts.url_path(raw_u)
+        for h in (ep.get("header_params") or ()):
+            if isinstance(h, str) and h.strip():
+                hl = h.strip().lower()
+                if hl not in _BOOT_NON_AUTH_HEADERS and hl not in seen_hdrs_low and hl != "authorization":
+                    seen_hdrs_low.add(hl)
+                    custom_hdrs.append(h.strip())
+        if ep_m == "POST":
+            prev = merged_posts.get(ep_p)
+            ep_has_b = bool(ep.get("body_params") or isinstance(ep.get("body_skeleton"), dict))
+            prev_has_b = bool(prev and (prev.get("body_params") or isinstance(prev.get("body_skeleton"), dict)))
+            if prev is None or (ep_has_b and not prev_has_b):
+                merged_posts[ep_p] = ep
+        elif ep_m == "GET":
+            get_eps.append(ep)
+
+    reg_cands: list[tuple[int, str, dict]] = []
+    login_cands: list[tuple[str, dict]] = []
+    for ep_p, ep in merged_posts.items():
+        if _BOOT_LOGIN_PATH_RE.search(ep_p) and not _BOOT_LOGIN_EXCLUDE_RE.search(ep_p):
+            login_cands.append((ep_p, ep))
+        if _BOOT_REG_EXCLUDE_RE.search(ep_p):
+            continue
+        bkeys = {
+            str(k).strip().lower()
+            for k in (list(ep.get("body_params") or ()) + list((ep.get("body_skeleton") or {}).keys() if isinstance(ep.get("body_skeleton"), dict) else ()))
+            if isinstance(k, str)
+        }
+        has_user_f = any(k in _BOOT_USER_KEYS for k in bkeys)
+        has_pass_f = any(k in _BOOT_PASS_KEYS for k in bkeys)
+        if not (has_user_f and has_pass_f):
+            continue
+        if _BOOT_REG_PATH_RE.search(ep_p):
+            reg_cands.append((0, ep_p, ep))
+        elif _BOOT_GENERIC_REG_PATH_RE.search(ep_p):
+            reg_cands.append((1, ep_p, ep))
+
+    if not reg_cands:
+        out["skipped_reason"] = "no_registration_endpoint"
+        return out
+    reg_cands.sort(key=lambda x: (x[0], len(x[1]), x[1]))
+    reg_cands = reg_cands[:3]
+
+    if request_fn is None:
+        import tools as _tools
+        scope_hosts = meta.get("scope") if isinstance(meta.get("scope"), list) else []
+        if scope_hosts:
+            _tools.set_scope(
+                scope_hosts,
+                ports=meta_cfg.get("scope_ports") or None,
+                wildcard=bool(meta_cfg.get("scope_wildcard")),
+            )
+
+        def _default_req(method, url, *, headers=None, json_body=None):
+            return _tools._request_for(
+                method, url, anonymous=True,
+                headers=headers or {},
+                data=(json.dumps(json_body).encode("utf-8") if json_body is not None else None),
+                timeout=8, allow_redirects=False,
+            )
+        req_fn = _default_req
+
+    reqs_used = 0
+    host = urlsplit(want_origin).hostname or ""
+
+    def _safe_call(method: str, url: str, *, headers=None, json_body=None):
+        nonlocal reqs_used
+        if reqs_used >= eff_max_reqs:
+            return None
+        if _origin(url) != want_origin:
+            return None
+        reqs_used += 1
+        out["requests_made"] = reqs_used
+        try:
+            hdrs = dict(headers or {})
+            if json_body is not None:
+                hdrs.setdefault("Content-Type", "application/json")
+            return req_fn(method, url, headers=hdrs, json_body=json_body)
+        except Exception as exc:                                  # noqa: BLE001
+            out["errors"].append(f"{method}:{type(exc).__name__}")
+            return None
+
+    for _rank, reg_p, reg_ep in reg_cands:
+        if len(out["registered_ids"]) >= 2 or reqs_used >= eff_max_reqs:
+            break
+        reg_url = str(reg_ep.get("url") or "").strip()
+        reg_prefix = _boot_api_prefix(reg_p)
+        same_prefix_logins = sorted(
+            [x for x in login_cands if _boot_api_prefix(x[0]) == reg_prefix],
+            key=lambda x: (len(x[0]), x[0]),
+        )[:2]
+        if same_prefix_logins:
+            ordered_logins = same_prefix_logins
+        else:
+            ordered_logins = sorted(
+                [x for x in login_cands if _BOOT_GLOBAL_AUTH_LOGIN_RE.fullmatch(x[0])],
+                key=lambda x: (len(x[0]), x[0]),
+            )[:1]
+        vurls_meta: list[tuple[int, str]] = []
+        tpl_vurls_meta: list[tuple[int, str]] = []
+        local_hdrs: list[str] = []
+        seen_local_hdrs: set[str] = set()
+        seen_vurls: set[str] = set()
+        seen_tpl_vurls: set[str] = set()
+        for gep in get_eps:
+            gu = str(gep.get("url") or "").strip()
+            gp = _contracts.url_path(gu)
+            if _contracts.STATIC_EXT_RE.search(gp) or _boot_api_prefix(gp) != reg_prefix:
+                continue
+            for gh in (gep.get("header_params") or ()):
+                if isinstance(gh, str) and gh.strip():
+                    ghl = gh.strip().lower()
+                    if ghl not in _BOOT_NON_AUTH_HEADERS and ghl != "authorization" and ghl not in seen_local_hdrs:
+                        seen_local_hdrs.add(ghl)
+                        local_hdrs.append(gh.strip())
+            if not (gep.get("status") in (401, 403) or _BOOT_VERIFY_PATH_RE.search(gp)):
+                continue
+            prio = 0 if gep.get("status") in (401, 403) else 1
+            if "{" in gu or "}" in gu:
+                if gu not in seen_tpl_vurls:
+                    seen_tpl_vurls.add(gu)
+                    tpl_vurls_meta.append((prio, gu))
+            elif gu not in seen_vurls:
+                seen_vurls.add(gu)
+                vurls_meta.append((prio, gu))
+        vurls_meta.sort(key=lambda x: (x[0], len(x[1]), x[1]))
+        tpl_vurls_meta.sort(key=lambda x: (x[0], len(x[1]), x[1]))
+        static_vurls = [u for _p, u in vurls_meta[:3]]
+        tpl_vurls = [u for _p, u in tpl_vurls_meta[:3]]
+        eff_custom_hdrs = list(dict.fromkeys(local_hdrs + custom_hdrs))
+        anon_status_cache: dict[str, int] = {}
+
+        prefix_reg_ok = 0
+        for idx in (1, 2):
+            if reqs_used >= eff_max_reqs:
+                break
+            rand_hex = uuid.uuid4().hex[:6]
+            digits = str(int(rand_hex, 16) % 90000 + 10000)
+            uname = f"pxu{idx}_{rand_hex}"
+            email = f"pxu{idx}_{rand_hex}@example.com"
+            pw = f"PxBoot#{rand_hex}9a"
+            reg_payload = _boot_build_safe_payload(
+                reg_ep, idx, rand_hex, uname=uname, email=email, pw=pw, digits=digits,
+            )
+            reg_keys_low = {k.strip().lower() for k in reg_payload if isinstance(k, str)}
+            if "email" in reg_keys_low and not (reg_keys_low & {"username", "user", "login"}):
+                eff_handle = email
+            else:
+                eff_handle = uname
+            r_reg = _safe_call("POST", reg_url, json_body=reg_payload)
+            if r_reg is None:
+                break
+            r_st = getattr(r_reg, "status_code", 0)
+            r_txt = str(getattr(r_reg, "text", "") or "")
+            if r_st not in (200, 201, 202) or _boot_is_explicit_fail_json(r_txt):
+                break
+            prefix_reg_ok += 1
+            oid, _oid_ptr = _rg.extract_object_id_from_response(
+                r_txt, headers=getattr(r_reg, "headers", None), resource=_rg._resource_family_from_path(reg_p),
+            )
+            if oid:
+                try:
+                    _rg.register_live_binding(
+                        rundir,
+                        resource=_rg._resource_family_from_path(reg_p),
+                        object_id=oid,
+                        owner_identity=f"derived-selfreg-{idx}",
+                        created_by_test=True,
+                        source_ref=f"self_bootstrap:{reg_p}",
+                        endpoint=reg_url,
+                    )
+                except Exception:                                 # noqa: BLE001
+                    pass
+
+            vurls_eff = list(static_vurls)
+            for tpl_u in tpl_vurls:
+                if len(vurls_eff) >= 3:
+                    break
+                bind_val = email if "email" in tpl_u.lower() else oid
+                if not bind_val:
+                    continue
+                bound = _rg.bind_url_placeholder(tpl_u, bind_val)
+                if bound and "{" not in bound and "}" not in bound and bound not in vurls_eff:
+                    vurls_eff.append(bound)
+
+            cookies = _boot_extract_cookies(r_reg, host)
+            token = _boot_extract_json_token(r_txt)
+            from_login_ok = False
+            login_url_used = ""
+            if not cookies and not token:
+                for lp, lep in ordered_logins:
+                    if reqs_used >= eff_max_reqs:
+                        break
+                    lu = str(lep.get("url") or "").strip()
+                    l_payload = _boot_match_login_payload(
+                        lep, uname=uname, email=email, pw=pw, eff_handle=eff_handle,
+                    )
+                    r_log = _safe_call("POST", lu, json_body=l_payload)
+                    if r_log is None:
+                        continue
+                    l_st = getattr(r_log, "status_code", 0)
+                    l_txt = str(getattr(r_log, "text", "") or "")
+                    if l_st in (200, 201) and not _boot_is_explicit_fail_json(l_txt):
+                        cookies = _boot_extract_cookies(r_log, host)
+                        token = _boot_extract_json_token(l_txt)
+                        if cookies or token:
+                            from_login_ok = True
+                            login_url_used = lu
+                            break
+
+            spec: dict = {
+                "identity_id": f"derived-selfreg-{idx}",
+                "role": "user",
+                "team": f"selfreg_{idx}",
+            }
+            verified_proof = None
+            if cookies:
+                spec["cookies"] = cookies
+                verified_proof = {"ok": True, "url": login_url_used or reg_url, "status": r_st, "method": "POST", "via": "self_bootstrap_cookie"}
+            elif token:
+                if vurls_eff and reqs_used < eff_max_reqs:
+                    r_vb = _safe_call("GET", vurls_eff[0], headers={"Authorization": f"Bearer {token}"})
+                    if r_vb is not None and getattr(r_vb, "status_code", 0) == 200:
+                        vb_ct = str((getattr(r_vb, "headers", None) or {}).get("Content-Type") or "")
+                        if _ea.auth_content_usable(str(getattr(r_vb, "text", "") or ""), vb_ct)[0]:
+                            verified_proof = {"ok": True, "url": vurls_eff[0], "status": 200, "method": "GET"}
+                            spec["bearer"] = token
+                            spec["verification_urls"] = [vurls_eff[0]]
+                    if verified_proof is None and eff_custom_hdrs and reqs_used < eff_max_reqs:
+                        ch = eff_custom_hdrs[0]
+                        r_vc = _safe_call("GET", vurls_eff[0], headers={ch: token})
+                        if r_vc is not None and getattr(r_vc, "status_code", 0) == 200:
+                            vc_ct = str((getattr(r_vc, "headers", None) or {}).get("Content-Type") or "")
+                            if _ea.auth_content_usable(str(getattr(r_vc, "text", "") or ""), vc_ct)[0]:
+                                verified_proof = {"ok": True, "url": vurls_eff[0], "status": 200, "method": "GET"}
+                                spec["headers"] = {ch: token}
+                                spec["verification_urls"] = [vurls_eff[0]]
+                if "bearer" not in spec and "headers" not in spec:
+                    if from_login_ok and len(token) > 12:
+                        spec["bearer"] = token
+                        verified_proof = {"ok": True, "url": login_url_used or reg_url, "status": 200, "method": "POST", "via": "self_bootstrap_login_token"}
+            elif eff_custom_hdrs and vurls_eff and reqs_used < eff_max_reqs:
+                anon_st = anon_status_cache.get(vurls_eff[0])
+                if anon_st is None and reqs_used < eff_max_reqs:
+                    r_an = _safe_call("GET", vurls_eff[0])
+                    anon_st = int(getattr(r_an, "status_code", 0) or 0) if r_an is not None else 0
+                    anon_status_cache[vurls_eff[0]] = anon_st
+                if anon_st in (401, 403):
+                    b64_tok = base64.b64encode(f"{eff_handle}:{pw}".encode("utf-8")).decode("ascii")
+                    for ch in eff_custom_hdrs[:2]:
+                        if reqs_used >= eff_max_reqs:
+                            break
+                        r_vc = _safe_call("GET", vurls_eff[0], headers={ch: b64_tok})
+                        if r_vc is not None and getattr(r_vc, "status_code", 0) == 200:
+                            vc_ct = str((getattr(r_vc, "headers", None) or {}).get("Content-Type") or "")
+                            if _ea.auth_content_usable(str(getattr(r_vc, "text", "") or ""), vc_ct)[0]:
+                                spec["headers"] = {ch: b64_tok}
+                                spec["verification_urls"] = [vurls_eff[0]]
+                                verified_proof = {"ok": True, "url": vurls_eff[0], "status": 200, "method": "GET"}
+                                break
+
+            if not verified_proof or not any(k in spec for k in ("cookies", "bearer", "headers")):
+                continue
+            try:
+                reg_res = register_derived_identity(
+                    rundir, spec, target_origin=want_origin, reopen_blocked=True,
+                )
+                rids = list((reg_res or {}).get("registered_ids") or ())
+                if rids:
+                    ctx_after = load(rundir)
+                    if isinstance(ctx_after, dict):
+                        changed = False
+                        for ident in ctx_after.get("identities") or ():
+                            if isinstance(ident, dict) and ident.get("identity_id") in rids:
+                                ident["verified"] = verified_proof
+                                changed = True
+                        if changed:
+                            save(rundir, ctx_after)
+                    for rid in rids:
+                        if rid not in out["registered_ids"]:
+                            out["registered_ids"].append(rid)
+            except Exception as exc:                              # noqa: BLE001
+                out["errors"].append(f"register:{type(exc).__name__}")
+        if prefix_reg_ok == 0:
+            continue
+    if not out["registered_ids"] and not out["skipped_reason"]:
+        out["skipped_reason"] = "no_verified_session_obtained"
+    return out

@@ -22,6 +22,8 @@ import auth           # noqa: E402
 import authz_queue    # noqa: E402
 import budget         # noqa: E402
 import cli_ui         # noqa: E402
+import copilot_ingest # noqa: E402
+import copilot_worker # noqa: E402
 import parsers as _parsers  # noqa: E402
 import rate_breaker as _rate_breaker  # noqa: E402
 import state          # noqa: E402
@@ -314,6 +316,8 @@ def cmd_new(args):
         extra_cfg["flag_regex"] = args.flag_regex
     if getattr(args, "allow_state_probe", False):
         extra_cfg["allow_state_probe"] = True
+    if getattr(args, "strict_readonly", False):
+        extra_cfg["strict_readonly"] = True
     if bsec is not None:
         extra_cfg["time_budget_sec"] = bsec
     scope_ports = getattr(args, "scope_ports", None)
@@ -411,6 +415,8 @@ def cmd_l2(args):
         state.update_meta_config(args.rundir, include_info=True)
     if getattr(args, "allow_state_probe", False):
         state.update_meta_config(args.rundir, allow_state_probe=True)
+    if getattr(args, "strict_readonly", False):
+        state.update_meta_config(args.rundir, strict_readonly=True)
     pp_path = _resolve_proxy_pool_arg(getattr(args, "proxy_pool", None))
     if pp_path is not None and state.read(args.rundir, "meta") is not None:
         state.update_meta_config(args.rundir, proxy_pool=pp_path)
@@ -481,6 +487,10 @@ def cmd_inject_hint(args):
 
 
 def cmd_l4(args):
+    if getattr(args, "approve_probe", None):
+        res = copilot_worker.approve_write_probe(args.rundir, args.approve_probe)
+        print(f"✔ 已执行单次人工授权重放：card={res['card_id']} {res['method']} {res['url']} → HTTP {res['status']}（配额已消耗）")
+        sys.exit(0)
     if getattr(args, "decide", None):
         card_id, verdict = args.decide
         res = l4_review.record_human_decision(
@@ -915,7 +925,14 @@ def _execute_pipeline_flow(
             skipped_layers.append(layer_name)
             continue
         _touch_checkpoint(layer_name)
-        layer_kw = {"budget_policy": global_budget} if (layer_name == "l0" and global_budget is not None) else {}
+        if layer_name == "l0":
+            layer_kw = {"budget_policy": global_budget} if global_budget is not None else {}
+        elif global_budget is not None:
+            layer_kw = {"budget_policy": global_budget}
+        elif eff_budget_arg is not None:
+            layer_kw = {"time_budget_sec": eff_budget_arg}
+        else:
+            layer_kw = {}
         if _run_layer(layer_name, layer_fn, rundir, **layer_kw) is None:
             return _fail(layer_name)
         ran_layers.append(layer_name)
@@ -1505,6 +1522,116 @@ def cmd_all(args):
         print(f"\n全部五层跑完。报告：{os.path.join(args.rundir, 'report.md')}")
 
 
+def cmd_copilot(args):
+    """启动实时伴随式红队副驾驶（本地代理 / Burp MCP / HAR 目录监听 + 后台影子越权与 safe_proof）。"""
+    import signal as _sig
+    import threading as _th
+    from urllib.parse import urlsplit as _usplit
+
+    rd = args.rundir
+    meta = state.read(rd, "meta")
+    if meta is None:
+        if not getattr(args, "target", None):
+            raise state.LayerError("rundir 尚未初始化，请同时传入 --target <URL>")
+        sp = _usplit(args.target)
+        scope_raw = getattr(args, "scope", None)
+        scope = [h.strip() for h in scope_raw.split(",") if h.strip()] if scope_raw else ([sp.hostname] if sp.hostname else ["127.0.0.1"])
+        scope_ports = getattr(args, "scope_ports", None)
+        if not scope_ports and sp.port:
+            scope_ports = [sp.port]
+        extra = {"profile": "blackbox", "scope_ports": list(scope_ports) if scope_ports else None}
+        state.new_run(rd, args.target, scope, **{k: v for k, v in extra.items() if v is not None})
+        if getattr(args, "auth", None):
+            seed = auth.parse_accounts_file(args.auth, args.target)
+            auth.save_seed(rd, seed)
+        record_last_run(rd)
+        meta = state.read(rd, "meta") or {}
+
+    target = str(meta.get("target") or getattr(args, "target", "") or "")
+    scope_hosts = list(meta.get("scope") or [])
+    mcfg = meta.get("config") if isinstance(meta.get("config"), dict) else {}
+    scope_ports = mcfg.get("scope_ports") or None
+
+    listen_raw = str(getattr(args, "listen", None) or "127.0.0.1:8088").strip()
+    if ":" in listen_raw:
+        lh, lp_s = listen_raw.rsplit(":", 1)
+        lp = int(lp_s)
+    else:
+        lh, lp = "127.0.0.1", int(listen_raw)
+    if lh.strip("[]").lower() not in ("127.0.0.1", "localhost", "::1"):
+        raise state.LayerError(f"副驾驶代理仅允许绑定本地回环地址，拒绝：{lh}")
+
+    sink = copilot_ingest.CopilotEventSink(rd, target, scope_hosts, scope_ports=scope_ports)
+    worker = copilot_worker.CopilotWorker(rd, target, scope_hosts, scope_ports=scope_ports)
+    proxy = copilot_ingest.LocalCopilotProxy(
+        sink, host=lh, port=lp, upstream_proxy=getattr(args, "upstream_proxy", None),
+    )
+    burp_ing = copilot_ingest.BurpMcpIngestor(sink, url=getattr(args, "burp_url", None)) if getattr(args, "burp_mcp", False) else None
+    har_ing = copilot_ingest.HarDirectoryWatcher(sink, args.watch_har) if getattr(args, "watch_har", None) else None
+
+    stop_ev = _th.Event()
+    if _th.current_thread() is _th.main_thread():
+        def _on_sig(_s, _f):
+            stop_ev.set()
+        for sig_name in ("SIGINT", "SIGTERM"):
+            sig_v = getattr(_sig, sig_name, None)
+            if sig_v is not None:
+                try:
+                    _sig.signal(sig_v, _on_sig)
+                except (ValueError, OSError):
+                    pass
+
+    duration = getattr(args, "duration", None)
+    deadline = (time.monotonic() + float(duration)) if (duration and float(duration) > 0) else None
+    ph, pp = proxy.start()
+    listen_disp = f"http://{ph}:{pp}"
+    totals = {"processed": 0, "cards_pushed": 0, "t3_found": 0}
+    try:
+        with _rate_breaker.open_rundir_guard(rd) as guard_obj:
+            last_render = 0.0
+            while not stop_ev.is_set():
+                if burp_ing is not None:
+                    burp_ing.poll_once()
+                if har_ing is not None:
+                    har_ing.poll_once()
+                res = worker.process_pending(max_events=50)
+                totals["processed"] += int(res.get("processed") or 0)
+                totals["cards_pushed"] += int(res.get("cards_pushed") or 0)
+                totals["t3_found"] += int(res.get("t3_found") or 0)
+                now_m = time.monotonic()
+                if now_m - last_render >= 2.0 or res.get("processed"):
+                    q_rows = state.read(rd, "authz_queue") or []
+                    pending_c = sum(1 for c in q_rows if isinstance(c, dict) and not (isinstance(c.get("human_decision"), dict) and c["human_decision"].get("verdict")))
+                    cli_ui.render_copilot_dashboard(rd, {
+                        "listen": listen_disp,
+                        "scope": scope_hosts,
+                        "actors": sink.known_actors(),
+                        "captured": sink.captured_count,
+                        "processed": totals["processed"],
+                        "t3_found": totals["t3_found"],
+                        "cards_pending": pending_c,
+                        "human_challenge_endpoints": guard_obj.list_human_challenge_endpoints() if hasattr(guard_obj, "list_human_challenge_endpoints") else [],
+                    })
+                    last_render = now_m
+                if deadline is not None and time.monotonic() >= deadline:
+                    break
+                stop_ev.wait(0.25)
+            # 退出前排空最后一批事件
+            res_tail = worker.process_pending(max_events=200)
+            totals["processed"] += int(res_tail.get("processed") or 0)
+            totals["cards_pushed"] += int(res_tail.get("cards_pushed") or 0)
+            totals["t3_found"] += int(res_tail.get("t3_found") or 0)
+            try:
+                l4_review.run(rd, interactive=False)
+                l5_report.run(rd)
+            except Exception:                                     # noqa: BLE001
+                pass
+    finally:
+        proxy.stop()
+    print(f"✔ copilot 会话结束：listen={listen_disp} captured={sink.captured_count} processed={totals['processed']} cards={totals['cards_pushed']} t3={totals['t3_found']} skipped_oob={sink.skipped_out_of_scope}")
+    sys.exit(0)
+
+
 def cmd_status(args):
     s = state.summarize(args.rundir)
     ckpt = state.read(args.rundir, "checkpoint")
@@ -1549,6 +1676,7 @@ def main():
     p.add_argument("--escalate-model-name", default=None, help="可选：配合 --escalate-model 指定模型名称")
     p.add_argument("--include-info", action="store_true", help="默认关闭：将低危安全响应头配置项纳入结构化报告主块")
     p.add_argument("--allow-state-probe", action="store_true", help="默认关闭：仅针对独立隔离靶机显式允许状态变更写探针")
+    p.add_argument("--strict-readonly", action="store_true", help="默认关闭：全局禁止有状态测试对象自建写请求（纯只读消费）")
     p.add_argument("--proxy-pool", default=None, help="默认关闭：可选上游代理池文件路径（每行一个 http/socks5 代理，忽略空行与 # 注释）")
     p.add_argument("--oast-provider", default=None, help="默认关闭：可选外部 OAST 轮询服务 URL（issue_token / poll_token / poll_hits；默认纯本地零外联）")
     p.add_argument("--rundir", required=True)
@@ -1617,6 +1745,8 @@ def main():
     p.add_argument("--severity", default=None, help="配合 --decide confirm 使用的严重度（critical/high/medium/low）")
     p.add_argument("--export-fp", nargs="?", const="", default=None, metavar="OUT_PATH",
                    help="一键导出人工裁决为合法/误报的反例样本（默认写入 rundir/fp_regression_samples.json）")
+    p.add_argument("--approve-probe", default=None, metavar="CARD_ID",
+                   help="单次人工开火权：仅对指定待授权写卡片放行 1 组受控跨身份重放")
     p.set_defaults(func=cmd_l4)
 
     p = sub.add_parser("l5")
@@ -1641,6 +1771,7 @@ def main():
     p.add_argument("--escalate-model-name", default=None, help="可选：分流模型名称")
     p.add_argument("--include-info", action="store_true", help="默认关闭：将低危安全响应头配置项纳入结构化报告主块")
     p.add_argument("--allow-state-probe", action="store_true", help="默认关闭：仅针对独立隔离靶机显式允许状态变更写探针")
+    p.add_argument("--strict-readonly", action="store_true", help="默认关闭：全局禁止有状态测试对象自建写请求（纯只读消费）")
     p.add_argument("--proxy-pool", default=None, help="默认关闭：可选上游代理池文件路径（每行一个 http/socks5 代理）")
     p.add_argument("--oast-provider", default=None, help="默认关闭：可选外部 OAST 轮询服务 URL（issue_token / poll_token / poll_hits）")
     p.add_argument("--time-budget", type=_parse_budget_seconds_arg, default=None,
@@ -1695,6 +1826,20 @@ def main():
     p = sub.add_parser("status")
     p.add_argument("--rundir", required=True)
     p.set_defaults(func=cmd_status)
+
+    p = sub.add_parser("copilot")
+    p.add_argument("--rundir", required=True)
+    p.add_argument("--target", default=None, help="首次启动时指定目标 URL")
+    p.add_argument("--scope", default=None, help="授权主机白名单，逗号分隔")
+    p.add_argument("--scope-ports", type=_parse_scope_ports, default=None, help="授权端口白名单")
+    p.add_argument("--listen", default="127.0.0.1:8088", help="本地伴随代理监听地址（默认 127.0.0.1:8088）")
+    p.add_argument("--upstream-proxy", default=None, help="可选：上游代理地址（如串联 Burp）")
+    p.add_argument("--burp-mcp", action="store_true", help="同时从 Burp MCP 增量拉取代理历史")
+    p.add_argument("--burp-url", default=None, help="覆盖 Burp MCP 服务地址")
+    p.add_argument("--watch-har", default=None, help="增量监听目录中的 .har 文件")
+    p.add_argument("--auth", default=None, help="可选：预置账号种子文件")
+    p.add_argument("--duration", type=float, default=None, help="可选：运行指定秒数后优雅收尾")
+    p.set_defaults(func=cmd_copilot)
 
     args = ap.parse_args()
     try:

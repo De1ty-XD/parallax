@@ -39,11 +39,20 @@ FILES = {
     "site_blackboard": "site_blackboard.json",
     "checkpoint": "run_checkpoint.json",
     "fp_samples": "fp_regression_samples.json",
+    "resource_graph": "resource_graph.json",
+    "copilot_state": "copilot_state.json",
 }
+_PRIVATE_MODE_FILES = frozenset({
+    "working_memory",
+    "site_blackboard",
+    "resource_graph",
+    "copilot_state",
+})
 REPORT_FILE = "report.md"
 AUTHZ_CARDS_FILE = "authz_review_cards.md"
 DERIVED_ARTIFACTS_FILE = "derived_artifacts.json"
 HOT_HINTS_FILE = "hot_hints.json"
+LIVE_TRAFFIC_FILE = "live_traffic.jsonl"
 
 _EVIDENCE_REF_RE = re.compile(r"^(?:log:)?(.+\.jsonl)#L([1-9][0-9]*)$")
 _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -404,11 +413,85 @@ def derived_artifacts_summary(rundir, *, origin=None):
 
 
 def write(rundir, layer, obj) -> None:
-    """原子写一个逻辑产物（layer 取 FILES 的 key）。"""
+    """原子写一个逻辑产物（layer 取 FILES 的 key）；私密文件强制 0o600 权限。"""
     if layer not in FILES:
         raise KeyError(f"未知的产物名：{layer!r}（可用：{sorted(FILES)}）")
     path = os.path.join(rundir, FILES[layer])
     _atomic_write(path, json.dumps(obj, ensure_ascii=False, indent=2) + "\n")
+    if layer in _PRIVATE_MODE_FILES:
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
+
+
+def append_live_traffic(rundir, record) -> dict:
+    """以 fcntl.flock + 0o600 原子追加脱敏同源伴随流量事件至 live_traffic.jsonl。"""
+    if not rundir or not isinstance(record, dict):
+        return {"ok": False, "seq": 0}
+    _ensure_dirs(rundir)
+    path = os.path.join(rundir, LIVE_TRAFFIC_FILE)
+    lock_path = _lock_path(rundir, "live_traffic")
+    entry = dict(record)
+    entry.setdefault("ts", now())
+    with open(lock_path, "a+", encoding="utf-8") as lf:
+        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+        try:
+            seq = 1
+            if os.path.isfile(path):
+                with open(path, "rb") as rf:
+                    for raw_line in rf:
+                        if raw_line.strip():
+                            seq += 1
+            if not isinstance(entry.get("seq"), int) or entry["seq"] <= 0:
+                entry["seq"] = seq
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            try:
+                os.write(fd, (json.dumps(entry, ensure_ascii=False) + "\n").encode("utf-8"))
+            finally:
+                os.close(fd)
+            try:
+                os.chmod(path, 0o600)
+            except OSError:
+                pass
+            return {"ok": True, "seq": entry["seq"], "path": path}
+        finally:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+
+
+def read_live_traffic_after(rundir, after_seq: int = 0, *, limit: int = 200) -> list[dict]:
+    """容错读取 seq > after_seq 的伴随流量记录（单行损坏自动跳过）。"""
+    if not rundir:
+        return []
+    path = os.path.join(rundir, LIVE_TRAFFIC_FILE)
+    if not os.path.isfile(path):
+        return []
+    out = []
+    min_seq = safe_nonneg_int(after_seq, 0)
+    max_n = max(1, safe_nonneg_int(limit, 200) or 200)
+    try:
+        with open(path, encoding="utf-8") as fh:
+            for lineno, raw in enumerate(fh, 1):
+                line = raw.strip()
+                if not line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except (ValueError, TypeError):
+                    continue
+                if not isinstance(rec, dict):
+                    continue
+                rseq = safe_nonneg_int(rec.get("seq"), lineno)
+                if rseq <= min_seq:
+                    continue
+                if not rec.get("seq"):
+                    rec["seq"] = rseq
+                out.append(rec)
+                if len(out) >= max_n:
+                    break
+    except OSError:
+        return out
+    return out
 
 
 def read(rundir, layer):

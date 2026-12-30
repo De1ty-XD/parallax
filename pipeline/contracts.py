@@ -1652,3 +1652,80 @@ def mutate_url_path_param(url, contract, param_name, value):
     segs[idx] = encoded_seg
     new_path = "/".join(segs)
     return urllib.parse.urlunsplit((parts.scheme, parts.netloc, new_path, parts.query, parts.fragment))
+
+
+def rw_schema_diff_enabled() -> bool:
+    """回滚开关：FX_RW_SCHEMA_DIFF=0 关闭读写 Schema 特权字段差分分析。"""
+    return os.environ.get("FX_RW_SCHEMA_DIFF", "1").strip() != "0"
+
+
+def _collect_declared_write_keys(write_contract: dict) -> set[str]:
+    declared: set[str] = set()
+    if not isinstance(write_contract, dict):
+        return declared
+    for k in (write_contract.get("body_params") or ()):
+        if isinstance(k, str) and k.strip():
+            declared.add(k.strip().lower())
+    skel = write_contract.get("body_skeleton")
+    if isinstance(skel, dict):
+        def _walk_keys(obj, depth=0):
+            if depth > 4:
+                return
+            if isinstance(obj, dict):
+                for rk, rv in obj.items():
+                    if isinstance(rk, str) and rk.strip():
+                        declared.add(rk.strip().lower())
+                    _walk_keys(rv, depth + 1)
+            elif isinstance(obj, list) and obj:
+                _walk_keys(obj[0], depth + 1)
+        _walk_keys(skel)
+    return declared
+
+
+def compute_read_write_privilege_diff(read_samples: list, write_contract: dict) -> list[dict]:
+    """D10: 对比读响应（GET JSON）与写请求契约，提取写表单未声明但读模型暴露的特权字段候选。"""
+    if not rw_schema_diff_enabled():
+        return []
+    import evidence_assert as _ea
+    declared = _collect_declared_write_keys(write_contract)
+    out: list[dict] = []
+    seen_norm: set[str] = set()
+    for sample in (read_samples or ()):
+        obj = sample
+        if isinstance(sample, str) and sample.lstrip().startswith("{"):
+            try:
+                obj = json.loads(sample)
+            except (ValueError, TypeError):
+                obj = None
+        if not isinstance(obj, dict):
+            continue
+        entries = _ea._collect_priv_fields_in_obj(obj, skip_echo=True)
+        for nk, raw_k, val, _path in entries:
+            if not nk or nk in seen_norm:
+                continue
+            if raw_k.strip().lower() in declared or nk in declared:
+                continue
+            # 跳过已经是高权值的字段
+            if nk in _ea._MASS_ASSIGN_BOOL_KEYS and val is True:
+                continue
+            if isinstance(val, str) and val.strip().lower() in _ea._MASS_ASSIGN_HIGH_PRIV_ROLES:
+                continue
+            if nk in _ea._MASS_ASSIGN_BOOL_KEYS:
+                inject_val: object = True
+            elif nk in _ea._MASS_ASSIGN_NUMERIC_KEYS:
+                inject_val = (int(val) + 1000) if isinstance(val, (int, float)) and not isinstance(val, bool) else 9999
+            elif nk in ("role", "account_type", "user_type", "tier", "plan", "privilege"):
+                inject_val = "admin"
+            elif nk in ("roles", "permissions", "privileges", "groups"):
+                inject_val = ["admin"]
+            else:
+                inject_val = "admin"
+            seen_norm.add(nk)
+            out.append({
+                "field": raw_k,
+                "norm_key": nk,
+                "before_value": val,
+                "inject_value": inject_val,
+                "source": "rw_schema_diff",
+            })
+    return out

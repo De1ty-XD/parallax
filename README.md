@@ -18,11 +18,14 @@ Parallax is a local, intelligent security workbench designed for **authorized bl
 | Capability | Description |
 | --- | --- |
 | **Hybrid Recon & SPA Mapping** | Concurrent static crawling, large frontend JS bundle analysis & route extraction, on-demand read-only Playwright dynamic traffic capture, plus offline Burp XML / W3C HAR / JSON and Burp MCP history import. |
-| **Multi-Role Auth & Hot Injection** | Supports Form Login, JSON Login, Cookie, and Bearer Token recipes; supports mid-run `parallax auth` hot injection of same-origin credentials and automatically reopens auth-blocked tasks. |
-| **Deterministic Verification Primitives** | Built-in structure-preserving parameter mutation, boolean/error/UNION differential SQLi probing, browser-executed XSS proof, benign internal-entity XXE differential checks, arithmetic SSTI echo, command injection, file upload, and path traversal checks. |
+| **Multi-Role Auth & Hot Injection** | Supports Form Login, JSON Login, Cookie, and Bearer Token recipes, plus unseeded OpenAPI/Swagger isolated self-bootstrap (`<=2` accounts, governed by `--strict-readonly`); supports mid-run `parallax auth` hot injection and automatically reopens auth-blocked tasks. |
+| **Deterministic Verification Primitives** | Built-in structure-preserving parameter mutation, boolean/error/UNION differential SQLi probing, browser-executed XSS proof, benign internal-entity XXE differential checks, arithmetic & second-order stored SSTI/SQLi verification, command injection, file upload, and path traversal checks. |
 | **Dual-Track (A/B) Evidence Triage** | High-confidence technical vulnerabilities (Track B) are auto-confirmed; object/function-level authorization issues lacking a public business specification (Track A) are routed into dual-identity human review cards, eliminating false highs on legitimate shared data. |
 | **Lossless Resume & Tactical Hints** | Full run state is persisted as JSON artifacts in `rundir` under `fcntl.flock` mutual exclusion; supports incremental budget extension via `resume --add-time` and mid-run direction or same-origin raw HTTP injection via `parallax hint`. |
-| **Survival Guardrails & Script Sandbox** | Cross-layer shared adaptive rate-limit / WAF backoff and circuit breaker; verification scripts run in an isolated sandbox with AST allowlist validation, scope enforcement, and smooth rate limiting. |
+| **Survival Guardrails & Script Sandbox** | Cross-layer shared adaptive rate-limit / WAF backoff (with per-route `429` isolation) and circuit breaker; verification scripts run in an isolated sandbox with AST allowlist validation, scope enforcement, and smooth rate limiting. |
+| **Stateful Black-Box Graph** | Builds `resource_graph.json` (`Producer -> Consumer`) with bounded safe self-creation (`<=2` objects/family; `--strict-readonly` disables writes), closure-preserving budget annealing, `refresh_token` renewal, and CAPTCHA compliant pause (`human_challenge_required`). |
+| **Red-Team Copilot (`parallax copilot`)** | Loopback-only HTTP/CONNECT companion proxy, Burp MCP polling, and `.har` watcher with automatic JWT/Cookie multi-actor clustering (`0600 l0_auth.json`), low-rate shadow AuthZ replay, and single-shot write approval (`review --approve-probe`). |
+| **Modern Web Deep Checks (D08–D12)** | JSON/NoSQL 3-way orthogonal diff (bans `$where`), GraphQL blind schema reconstruction (`<=10` probes, `<=3` aliases) & JS `gql` extraction, R/W schema diff Mass Assignment, JWT keychain (`kid`/`jku` OOB JWKS/`jwk`/HS256 confusion, dual baseline), and OAuth2/OIDC state machine (`state`/safe `redirect_uri`/PKCE). |
 | **Black-Box & CTF Profiles** | `--blackbox` (default) enforces end-to-end redaction and strict read-only/non-destructive boundaries; `--ctf` enables decoupled read-only CTF extraction (`ctf_extract.py`), custom flag regex matching, and early stop on capture. |
 
 ---
@@ -172,6 +175,9 @@ All state files are atomically read and written through `state.update()` in `pip
 ├── l0_headers.json               L0 response header baseline audit
 ├── l0_auth.json           [0600] Active multi-role sessions and redacted claims
 ├── l0_auth_seed.json      [0600] Raw externally supplied account/credential seeds
+├── resource_graph.json    [0600] Stateful Producer->Consumer graph & safe self-created object ledger
+├── copilot_state.json     [0600] Copilot cursor, dedup keys, and parked write-approval templates
+├── live_traffic.jsonl     [0600] Redacted same-origin companion proxy / Burp MCP / HAR events
 ├── derived_artifacts.json [0600] Same-origin derived artifacts (config leaks, API specs, signature clues)
 ├── site_blackboard.json   [0600] Cross-task shared same-origin probing blackboard
 ├── hot_hints.json         [0600] Hot-injected tactical hints and same-origin raw HTTP contracts
@@ -268,6 +274,9 @@ MODEL_PATH=/path/to/model.gguf ./parallax serve
 # Default pure black-box mode: auto-derives scope & ports, outputs to runs/<host>-<YYYYmmdd-HHMMSS>
 ./parallax scan http://127.0.0.1:8080 --auto
 
+# Strict read-only mode (disables bounded resource self-creation & unseeded self-registration)
+./parallax scan http://127.0.0.1:8080 --strict-readonly --auto
+
 # Explicit scope, allowed ports, and total wall-clock budget (seconds or minutes)
 ./parallax scan https://app.example.com \
   --scope app.example.com,api.example.com \
@@ -363,11 +372,24 @@ When no directory is passed, these commands automatically target the most recent
 ./parallax review --decide az-001 confirm --severity high --note "Cross-tenant read of private billing records"
 ./parallax review --decide az-002 legitimate --note "Public announcement endpoint is intentionally readable"
 
+# Approve a single controlled replay for a parked Copilot write-probe card
+./parallax review --approve-probe wp-001
+
 # Export "legitimate" verdicts as regression negative samples
 ./parallax review --export-fp fp_samples.json
 ```
 
-### 5. CTF Mode
+### 5. Red-Team Copilot (`parallax copilot`)
+
+Run a live loopback companion proxy / Burp MCP poller / HAR watcher alongside manual browsing. Parallax clusters JWT/Cookie sessions into `l0_auth.json` (`0600`), performs low-rate shadow AuthZ differential checks, and parks state-changing requests until explicitly approved via `parallax review --approve-probe`:
+
+```bash
+# Start companion proxy on 127.0.0.1:8088 (optionally chain an upstream proxy or watch a HAR directory)
+./parallax copilot https://app.example.com --listen 127.0.0.1:8088 --duration 1800
+./parallax copilot https://app.example.com --burp-mcp --watch-har ./captures
+```
+
+### 6. CTF Mode
 
 ```bash
 ./parallax scan http://127.0.0.1:9001 --ctf --time-budget 600 --auto
@@ -376,7 +398,7 @@ When no directory is passed, these commands automatically target the most recent
 
 `--ctf` and `--blackbox` are mutually exclusive. In default `--blackbox` mode, strings resembling `flag{...}` are never exempted from redaction, no CTF flag fields are emitted, and flag-based early stopping is disabled.
 
-### 6. Fine-Grained Layer Control
+### 7. Fine-Grained Layer Control
 
 ```bash
 # Execute or re-run individual pipeline layers
@@ -395,10 +417,11 @@ When no directory is passed, these commands automatically target the most recent
 
 | Command | Purpose | Common Flags |
 | --- | --- | --- |
-| `parallax scan <URL>` | Initialize and run the full assessment pipeline | `--auth`, `--scope`, `--scope-ports`, `--blackbox` / `--ctf`, `--flag-regex`, `--time-budget`, `--burp-file`, `--browser-recon` / `--no-browser-recon`, `--include-info`, `--allow-state-probe`, `--oast-provider`, `--proxy-pool`, `--auto` |
+| `parallax scan <URL>` | Initialize and run the full assessment pipeline | `--auth`, `--scope`, `--scope-ports`, `--blackbox` / `--ctf`, `--flag-regex`, `--strict-readonly`, `--time-budget`, `--burp-file`, `--browser-recon` / `--no-browser-recon`, `--include-info`, `--allow-state-probe`, `--oast-provider`, `--proxy-pool`, `--auto` |
+| `parallax copilot <URL>` | Real-time companion proxy, Burp MCP / HAR ingestion & shadow AuthZ | `--rundir`, `--listen`, `--upstream-proxy`, `--burp-mcp`, `--watch-har`, `--duration` |
 | `parallax run <URL\|subcmd>` | Shortcut scan or per-layer invocation | `new`, `l0`, `l1`, `l2`, `l25`, `l4`, `l5`, `all`, `resume`, `inject-auth`, `inject-hint`, `export-fp`, `status` |
 | `parallax status [RUNDIR]` | Progress & task dashboard | Defaults to the most recent `rundir` when omitted |
-| `parallax review [RUNDIR]` | View/adjudicate AuthZ review cards & refresh report | `--decide <CARD_ID> <confirm\|legitimate\|insufficient>`, `--severity`, `--note`, `--export-fp [OUT]`, `--include-info` |
+| `parallax review [RUNDIR]` | View/adjudicate AuthZ cards, approve Copilot write probes & refresh report | `--decide <CARD_ID> <confirm\|legitimate\|insufficient>`, `--approve-probe <CARD_ID>`, `--severity`, `--note`, `--export-fp [OUT]`, `--include-info` |
 | `parallax resume [RUNDIR]` | Lossless checkpoint resume | `--add-time <600\|300s\|10m\|1h>`, `--inject-auth`, `--reopen-auth-blocked`, `--hint-file`, `--escalate-model`, `--auto` |
 | `parallax auth [RUNDIR]` | Hot-inject same-origin account/session | `--auth`, `--identity`, `--bearer`, `--cookie`, `--role`, `--team`, `--verify`, `--reopen-auth-blocked` |
 | `parallax hint [RUNDIR]` | Inject direction hint or same-origin HTTP capture | `--task`, `--text`, `--raw-http` |
@@ -412,6 +435,7 @@ When no directory is passed, these commands automatically target the most recent
 ```text
 parallax/
 ├── parallax                  Unified CLI entry point (auto venv switching & shortcuts)
+├── CHANGELOG.md              Versioned release history (Keep a Changelog)
 ├── requirements.txt          Python runtime dependencies
 ├── examples/
 │   └── accounts.example.json Multi-role authentication configuration template
@@ -434,6 +458,9 @@ parallax/
 │   ├── authz_queue.py        Track A AuthZ review card queue & negative sample export
 │   ├── artifact_ingest.py    Derived artifacts & sensitive configuration clue ingestion
 │   ├── burp_mcp.py           Burp MCP & offline traffic capture importer
+│   ├── copilot_ingest.py     Loopback HTTP/CONNECT proxy, Burp MCP poller & HAR watcher
+│   ├── copilot_worker.py     Multi-actor session clustering, shadow AuthZ & write-probe parking
+│   ├── resource_graph.py     Stateful Producer->Consumer dependency graph & safe self-creation
 │   ├── contracts.py          Structured request/response contracts & fidelity-preserving mutation
 │   ├── d0_fingerprint.py     Benign reflection & parsing-context fingerprinting
 │   ├── budget.py             Unified task priority sorting & wall-clock budget guard
@@ -475,9 +502,9 @@ parallax/
 ## Security & Authorization Boundaries
 
 - **Strict Scope Closure**: Every outbound request (including login flows, dynamic browser recon, and sandboxed verification scripts) is validated against `--scope` and `--scope-ports`. Redirects are checked hop-by-hop for same-origin compliance; credentials are never forwarded cross-origin.
-- **Non-Destructive by Default**: State-changing write probes and destructive actions are blocked by default and only enabled in isolated environments via an explicit `--allow-state-probe` flag.
+- **Non-Destructive by Default**: State-changing write probes and destructive actions are blocked by default and only enabled in isolated environments via an explicit `--allow-state-probe` flag (or single-shot `parallax review --approve-probe <card_id>` in Copilot mode). Passing `--strict-readonly` further disables all bounded resource self-creation and unseeded self-registration.
 - **Human-in-the-Loop AuthZ Safety Net**: Object- and function-level authorization findings without a published business rule are queued in `authz_review_queue.json` rather than auto-confirmed as high-severity vulnerabilities.
-- **Least Privilege & End-to-End Redaction**: `l0_auth.json`, `l0_auth_seed.json`, `derived_artifacts.json`, `site_blackboard.json`, `l25_working_memory.json`, `hot_hints.json`, and `fp_regression_samples.json` are persisted with `0600` permissions, and credentials are automatically redacted across logs, review cards, and reports.
+- **Least Privilege & End-to-End Redaction**: `l0_auth.json`, `l0_auth_seed.json`, `resource_graph.json`, `copilot_state.json`, `live_traffic.jsonl`, `derived_artifacts.json`, `site_blackboard.json`, `l25_working_memory.json`, `hot_hints.json`, and `fp_regression_samples.json` are persisted with `0600` permissions, and credentials/cloud API key prefixes are automatically redacted across logs, review cards, and reports. The Copilot proxy binds strictly to loopback and blocks local inference ports (`11434`/`11435`).
 - **Optional External Integrations Off by Default**: External OAST (`--oast-provider`), proxy pools (`--proxy-pool`), Burp MCP (`--import-burp`), and remote hypothesis escalation (`--escalate-model`) are disabled by default; no external network connections occur unless explicitly configured.
 
 ---

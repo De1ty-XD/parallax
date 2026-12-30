@@ -31,8 +31,20 @@ DEFAULT_VERIFY_TIMEOUT = 15
 MAX_VERIFY_TIMEOUT = 30
 MAX_VERIFY_REQUESTS = 60
 FOCUS_EXTRACTION_MAX_VERIFY_REQUESTS = 96
-HARD_MAX_VERIFY_REQUESTS = 100
+HARD_MAX_VERIFY_REQUESTS = 240
 MAX_VERIFY_RPS = 20.0
+
+
+def _effective_focus_max_verify_requests() -> int:
+    """盲注焦点提取默认请求上限：FX_ADAPTIVE_BLIND_EXTRACT=0 回退 96，否则读取 FX_FOCUS_VERIFY_MAX_REQUESTS（默认 220，<=240）。"""
+    if os.environ.get("FX_ADAPTIVE_BLIND_EXTRACT", "1").strip() == "0":
+        return FOCUS_EXTRACTION_MAX_VERIFY_REQUESTS
+    raw = os.environ.get("FX_FOCUS_VERIFY_MAX_REQUESTS", "220").strip()
+    try:
+        val = int(raw or 220)
+    except (TypeError, ValueError):
+        val = 220
+    return max(FOCUS_EXTRACTION_MAX_VERIFY_REQUESTS, min(HARD_MAX_VERIFY_REQUESTS, val))
 _DEFAULT_CTF_FLAG_RE = _parsers.DEFAULT_CTF_FLAG_SHAPE_PATTERN
 
 VERIFY_SCRIPT_SPEC = {
@@ -182,7 +194,7 @@ def _main():
 
     class _RateGuard:
         def __init__(self, max_req, rps, *, smooth_rps=True, deadline=None):
-            self.max_req = max(1, min(100, int(max_req)))
+            self.max_req = max(1, min(240, int(max_req)))
             self.rps = max(1.0, min(20.0, float(rps)))
             self.smooth_rps = bool(smooth_rps)
             self.deadline = float(deadline) if deadline is not None else (time.monotonic() + 15.0)
@@ -752,7 +764,7 @@ def _main():
         forged = bytes(tb[i] ^ key[i % len(key)] for i in range(len(tb)))
         return base64.b64encode(forged).decode('ascii')
 
-    def bisect_ascii(pred_gt_fn, max_chars=8, start_pos=1, lo=32, hi=126):
+    def bisect_ascii(pred_gt_fn, max_chars=24, start_pos=1, lo=32, hi=126):
         def _pace():
             with _lock:
                 now = time.monotonic()
@@ -1072,7 +1084,7 @@ def _run_verify_script_inner(
         eff_flag_re = str(flag_regex or _DEFAULT_CTF_FLAG_RE) if eff_profile == "ctf" else ""
         eff_rps = max(1.0, min(MAX_VERIFY_RPS, float(max_rps or 10.0)))
         default_max_req = (
-            FOCUS_EXTRACTION_MAX_VERIFY_REQUESTS
+            _effective_focus_max_verify_requests()
             if focus_extraction is True
             else MAX_VERIFY_REQUESTS
         )

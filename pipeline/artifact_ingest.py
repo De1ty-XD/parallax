@@ -234,6 +234,7 @@ def _extract_balanced_json_object(text: str, start: int, *, max_span: int = MAX_
 
 
 _SWAGGER_EMBED_KEY_PATTERNS = (
+    re.compile(r"""(?:\b(?:var|let|const)\s+|window\s*\.\s*)?\b__redoc_state\s*=\s*\{"""),
     re.compile(r"""(?:(?:["'])swaggerDoc(?:["'])|(?<![A-Za-z0-9_$])swaggerDoc)\s*:\s*\{"""),
     re.compile(r"""(?:(?:["'])spec(?:["'])|(?<![A-Za-z0-9_$])spec)\s*:\s*\{"""),
     re.compile(r"""(?:\b(?:var|let|const)\s+)?\b(?:swaggerDoc|swaggerSpec|spec)\s*=\s*\{"""),
@@ -241,14 +242,32 @@ _SWAGGER_EMBED_KEY_PATTERNS = (
 )
 
 
+def _unwrap_openapi_candidate(obj) -> dict | None:
+    """从 SwaggerUIBundle / __redoc_state 等外层容器对象中提取真实的 OpenAPI/Swagger 规范字典。"""
+    if not isinstance(obj, dict):
+        return None
+    if (obj.get("openapi") or obj.get("swagger")) and isinstance(obj.get("paths"), dict):
+        return obj
+    data = obj.get("data")
+    if isinstance(data, dict) and (data.get("openapi") or data.get("swagger")) and isinstance(data.get("paths"), dict):
+        return data
+    spec = obj.get("spec")
+    if isinstance(spec, dict):
+        sdata = spec.get("data")
+        if isinstance(sdata, dict) and (sdata.get("openapi") or sdata.get("swagger")) and isinstance(sdata.get("paths"), dict):
+            return sdata
+        if (spec.get("openapi") or spec.get("swagger")) and isinstance(spec.get("paths"), dict):
+            return spec
+    return None
+
+
 def _extract_embedded_swagger_doc(raw_text: str) -> dict | None:
-    """从 swagger-ui-init.js / SwaggerUIBundle 包装脚本中括号配对提取内嵌 OpenAPI 对象。"""
+    """从 swagger-ui-init.js / SwaggerUIBundle / ReDoc 内联脚本中括号配对提取 OpenAPI 对象。"""
     if not isinstance(raw_text, str) or not raw_text:
         return None
     capped = raw_text[:MAX_OPENAPI_DOC_BYTES]
-    if not re.search(r"SwaggerUIBundle|swagger-ui|swaggerDoc|SwaggerUI", capped[:131_072], re.I) and not re.search(
-        r"SwaggerUIBundle|swagger-ui|swaggerDoc|SwaggerUI", capped[-131_072:], re.I
-    ):
+    _guard = r"SwaggerUIBundle|swagger-ui|swaggerDoc|SwaggerUI|__redoc_state|Redoc\.init"
+    if not re.search(_guard, capped[:131_072], re.I) and not re.search(_guard, capped[-262_144:], re.I):
         return None
     attempts = 0
     for pat in _SWAGGER_EMBED_KEY_PATTERNS:
@@ -268,8 +287,9 @@ def _extract_embedded_swagger_doc(raw_text: str) -> dict | None:
                 obj = json.loads(obj_text)
             except (ValueError, TypeError):
                 continue
-            if isinstance(obj, dict) and (obj.get("openapi") or obj.get("swagger")) and isinstance(obj.get("paths"), dict):
-                return obj
+            unwrapped = _unwrap_openapi_candidate(obj)
+            if unwrapped is not None:
+                return unwrapped
     return None
 
 
@@ -439,6 +459,59 @@ def _schema_type_default(schema: dict):
     return "1"
 
 
+def _pick_dict_example(obj: dict, doc: dict | None = None, *, depth: int = 0) -> dict | None:
+    """从 schema 或 media object 提取首个非空 dict 示例对象（不复制标量值）。"""
+    if not isinstance(obj, dict) or depth > MAX_REF_DEPTH:
+        return None
+    raw_ex = obj.get("example")
+    if isinstance(raw_ex, dict) and raw_ex:
+        return raw_ex
+    raw_exs = obj.get("examples")
+    if isinstance(raw_exs, list):
+        for item in raw_exs[:4]:
+            if isinstance(item, dict) and item:
+                return item
+    elif isinstance(raw_exs, dict):
+        for item in list(raw_exs.values())[:4]:
+            resolved = _resolve_openapi_ref(doc, item, depth=depth + 1) if isinstance(doc, dict) else item
+            if isinstance(resolved, dict):
+                val = resolved.get("value")
+                if isinstance(val, dict) and val:
+                    return val
+    return None
+
+
+def _example_value_to_pseudo_schema(val, *, depth: int = 0) -> dict:
+    """将示例值映射为仅含类型的 JSON Schema 片段，绝不保留原始示例值或秘密。"""
+    if isinstance(val, bool):
+        return {"type": "boolean"}
+    if isinstance(val, int):
+        return {"type": "integer"}
+    if isinstance(val, float):
+        return {"type": "number"}
+    if isinstance(val, dict):
+        if depth >= 4:
+            return {"type": "object"}
+        return {"type": "object", "properties": _example_object_to_pseudo_properties(val, depth=depth + 1)}
+    if isinstance(val, list):
+        if val and depth < 4:
+            return {"type": "array", "items": _example_value_to_pseudo_schema(val[0], depth=depth + 1)}
+        return {"type": "array", "items": {"type": "string"}}
+    return {"type": "string"}
+
+
+def _example_object_to_pseudo_properties(raw_example: dict, *, depth: int = 0) -> dict[str, dict]:
+    """将示例对象键名转为零秘密、仅含类型的伪 properties 字典。"""
+    if not isinstance(raw_example, dict) or depth > 4:
+        return {}
+    pseudo: dict[str, dict] = {}
+    for k, v in list(raw_example.items())[:24]:
+        if not isinstance(k, str) or not k.strip():
+            continue
+        pseudo[k] = _example_value_to_pseudo_schema(v, depth=depth)
+    return pseudo
+
+
 def _extract_schema_skeleton(doc: dict, raw_schema, *, depth: int = 0):
     """从 OpenAPI/JSON Schema 构造脱敏类型骨架，返回 (body_skeleton, body_leaf_pointers)。"""
     if depth > MAX_REF_DEPTH or depth > 5:
@@ -460,6 +533,10 @@ def _extract_schema_skeleton(doc: dict, raw_schema, *, depth: int = 0):
                 if isinstance(resolved_sub, dict) and isinstance(resolved_sub.get("properties"), dict):
                     for k, v in resolved_sub["properties"].items():
                         merged_props.setdefault(k, v)
+    if not merged_props:
+        ex_obj = _pick_dict_example(schema, doc, depth=depth)
+        if isinstance(ex_obj, dict) and ex_obj:
+            merged_props.update(_example_object_to_pseudo_properties(ex_obj, depth=depth))
     if merged_props or _openapi_schema_type(schema) == "object":
         out = {}
         for prop_name, raw_prop in list(merged_props.items())[:24]:
@@ -520,6 +597,10 @@ def _extract_schema_fields(doc: dict, raw_schema, *, depth: int = 0) -> tuple[li
                 if isinstance(resolved_sub, dict) and isinstance(resolved_sub.get("properties"), dict):
                     for k, v in resolved_sub["properties"].items():
                         merged_props.setdefault(k, v)
+    if not merged_props:
+        ex_obj = _pick_dict_example(schema, doc, depth=depth)
+        if isinstance(ex_obj, dict) and ex_obj:
+            merged_props.update(_example_object_to_pseudo_properties(ex_obj, depth=depth))
 
     for prop_name, raw_prop in list(merged_props.items())[:24]:
         clean = contracts.sanitize_param_names([prop_name], max_items=1)
@@ -703,15 +784,29 @@ def parse_openapi_document(body: str, base_url: str) -> list[dict]:
                     if not isinstance(media_obj, dict):
                         media_obj = next((v for k, v in content_map.items() if isinstance(k, str) and k.lower().startswith(chosen_ct) and isinstance(v, dict)), {})
                     req_ct = chosen_ct.split(";")[0].strip().lower()
-                    if isinstance(media_obj, dict) and isinstance(media_obj.get("schema"), dict):
-                        sb, st, sd, sf = _extract_schema_fields(doc, media_obj["schema"])
-                        b_params.extend(sb)
-                        p_types.update(st)
-                        f_defs.update(sd)
-                        file_fields.extend(sf)
-                        sk_body, sk_ptrs = _extract_schema_skeleton(doc, media_obj["schema"])
-                        if isinstance(sk_body, (dict, list)) and sk_body:
-                            body_skeleton, body_leaf_pointers = sk_body, sk_ptrs
+                    if isinstance(media_obj, dict):
+                        eff_schema = media_obj.get("schema") if isinstance(media_obj.get("schema"), dict) else None
+                        media_ex = _pick_dict_example(media_obj, doc)
+                        if eff_schema is None and isinstance(media_ex, dict) and media_ex:
+                            eff_schema = {"type": "object", "example": media_ex}
+                        elif isinstance(eff_schema, dict) and isinstance(media_ex, dict) and media_ex:
+                            resolved_eff = _resolve_openapi_ref(doc, eff_schema)
+                            if (
+                                isinstance(resolved_eff, dict)
+                                and not isinstance(resolved_eff.get("properties"), dict)
+                                and _pick_dict_example(resolved_eff, doc) is None
+                            ):
+                                eff_schema = dict(resolved_eff)
+                                eff_schema["example"] = media_ex
+                        if isinstance(eff_schema, dict):
+                            sb, st, sd, sf = _extract_schema_fields(doc, eff_schema)
+                            b_params.extend(sb)
+                            p_types.update(st)
+                            f_defs.update(sd)
+                            file_fields.extend(sf)
+                            sk_body, sk_ptrs = _extract_schema_skeleton(doc, eff_schema)
+                            if isinstance(sk_body, (dict, list)) and sk_body:
+                                body_skeleton, body_leaf_pointers = sk_body, sk_ptrs
 
             is_xml = "xml" in req_ct
             has_template = bool(_PATH_PLACEHOLDER_EXTRACT_RE.search(full_path))
@@ -924,6 +1019,170 @@ def parse_graphql_introspection(body: str, endpoint_url: str) -> list[dict]:
                 entry_g["body_skeleton"] = gql_body_skeleton
                 entry_g["body_leaf_pointers"] = contracts.extract_leaf_pointers(gql_body_skeleton)
             out.append(entry_g)
+    return out
+
+
+def graphql_blind_schema_enabled() -> bool:
+    """回滚开关：FX_GRAPHQL_BLIND_SCHEMA=0 关闭 GraphQL 盲 Schema 建议推断。"""
+    return os.environ.get("FX_GRAPHQL_BLIND_SCHEMA", "1").strip() != "0"
+
+
+_GQL_DID_YOU_MEAN_RE = re.compile(r"""Did you mean\s+([^?\r\n]{1,320})\?""", re.I)
+_GQL_QUOTED_IDENT_RE = re.compile(r'"([A-Za-z_][A-Za-z0-9_]{1,63})"')
+_GQL_SUBFIELD_RE = re.compile(
+    r"""Field\s+"([A-Za-z_][A-Za-z0-9_]{1,63})"\s+of\s+type\s+"([^"]{1,64})"\s+must\s+have\s+a\s+selection\s+of\s+subfields""",
+    re.I,
+)
+_GQL_BLIND_ROOT_SEEDS = (
+    "userx", "usersx", "mex", "accountx", "orderx", "itemx",
+    "searchx", "configx", "adminx", "productx", "walletx", "reviewx",
+)
+
+
+def extract_graphql_field_suggestions(body: str) -> list[str]:
+    """D09: 从 GraphQL 报错 JSON 的 'Did you mean ...?' 提示中提取业务字段候选（Clairvoyance 思路）。"""
+    if not isinstance(body, str) or not body.strip().startswith("{"):
+        return []
+    try:
+        doc = json.loads(body[:MAX_ARTIFACT_BYTES])
+    except (ValueError, TypeError):
+        return []
+    if not isinstance(doc, dict) or not isinstance(doc.get("errors"), list):
+        return []
+    found: list[str] = []
+    seen: set[str] = set()
+    for err in doc["errors"]:
+        msg = err.get("message") if isinstance(err, dict) else (err if isinstance(err, str) else "")
+        if not isinstance(msg, str) or not msg:
+            continue
+        for dm in _GQL_DID_YOU_MEAN_RE.finditer(msg):
+            for qm in _GQL_QUOTED_IDENT_RE.finditer(dm.group(1)):
+                name = qm.group(1)
+                if name.startswith("__") or name in seen:
+                    continue
+                seen.add(name)
+                found.append(name)
+                if len(found) >= 48:
+                    return found
+    return found
+
+
+def extract_graphql_subfield_prompts(body: str) -> list[tuple[str, str]]:
+    """D09: 从 'Field "X" of type "Y" must have a selection of subfields' 提取对象字段与类型名。"""
+    if not isinstance(body, str) or not body.strip().startswith("{"):
+        return []
+    try:
+        doc = json.loads(body[:MAX_ARTIFACT_BYTES])
+    except (ValueError, TypeError):
+        return []
+    if not isinstance(doc, dict) or not isinstance(doc.get("errors"), list):
+        return []
+    out: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for err in doc["errors"]:
+        msg = err.get("message") if isinstance(err, dict) else ""
+        if not isinstance(msg, str):
+            continue
+        for m in _GQL_SUBFIELD_RE.finditer(msg):
+            fname, tname = m.group(1), m.group(2)
+            if fname not in seen:
+                seen.add(fname)
+                out.append((fname, tname))
+    return out
+
+
+def probe_graphql_blind_schema(
+    endpoint_url: str,
+    request_fn,
+    *,
+    max_probes: int = 10,
+) -> list[dict]:
+    """D09: 内省禁用时的 GraphQL 盲 Schema 轻量重构（硬封顶 <= 10 次探测）。"""
+    if not graphql_blind_schema_enabled() or not callable(request_fn):
+        return []
+    target_origin = contracts.url_origin(endpoint_url)
+    if not target_origin:
+        return []
+    budget = min(10, max(1, int(max_probes or 10)))
+    probes_used = 0
+    discovered_fields: list[str] = []
+    seen_fields: set[str] = set()
+    subfield_map: dict[str, list[str]] = {}
+    ep_path = contracts.url_path(endpoint_url)
+
+    def _send_gql(query_str: str) -> str:
+        nonlocal probes_used
+        if probes_used >= budget:
+            return ""
+        probes_used += 1
+        try:
+            r = request_fn(
+                "POST", endpoint_url,
+                headers={"Content-Type": "application/json"},
+                data=json.dumps({"query": query_str}).encode("utf-8"),
+                timeout=6, allow_redirects=False,
+            )
+            return getattr(r, "text", "") or ""
+        except Exception:                                         # noqa: BLE001
+            return ""
+
+    # 第 1 批：拼写微扰根字段探测，单次请求尽量触发多条 Did you mean
+    seed_batches = [_GQL_BLIND_ROOT_SEEDS[:6], _GQL_BLIND_ROOT_SEEDS[6:]]
+    for batch in seed_batches:
+        if probes_used >= budget:
+            break
+        q_s = "{ " + " ".join(batch) + " }"
+        txt = _send_gql(q_s)
+        for name in extract_graphql_field_suggestions(txt):
+            if name not in seen_fields:
+                seen_fields.add(name)
+                discovered_fields.append(name)
+
+    # 第 2 批：对已发现字段探测对象子字段（消耗剩余预算，总次数严控 <= 10）
+    for fname in discovered_fields[: max(0, budget - probes_used)]:
+        if probes_used >= budget:
+            break
+        txt = _send_gql(f"{{ {fname} {{ __par_probe }} }}")
+        sugs = extract_graphql_field_suggestions(txt)
+        if sugs:
+            subfield_map[fname] = sugs[:8]
+        else:
+            for sf, _st in extract_graphql_subfield_prompts(txt):
+                if sf not in seen_fields:
+                    seen_fields.add(sf)
+                    discovered_fields.append(sf)
+
+    out: list[dict] = []
+    for fname in discovered_fields[:MAX_GRAPHQL_OPS]:
+        sfs = subfield_map.get(fname) or []
+        sel = (" ".join(sfs[:4]) if sfs else "__typename")
+        q_tmpl = f"query {fname} {{ {fname} {{ {sel} }} }}"
+        gql_op = contracts.sanitize_graphql_op({
+            "kind": "query",
+            "name": fname,
+            "args": {},
+            "query": q_tmpl,
+            "variables_skeleton": {},
+        })
+        if not gql_op:
+            continue
+        skel = {"query": q_tmpl}
+        out.append({
+            "url": endpoint_url,
+            "declared_path": ep_path,
+            "method": "POST",
+            "query_params": [],
+            "body_params": ["query", "variables"],
+            "path_params": [],
+            "request_content_type": "application/json",
+            "param_types": {"query": "string", "variables": "object"},
+            "json_like": True,
+            "graphql_op": gql_op,
+            "body_skeleton": skel,
+            "body_leaf_pointers": contracts.extract_leaf_pointers(skel),
+            "dynamic_sources": ["graphql_blind_schema"],
+            "note": f"GraphQL 盲 Schema 建议推断（{fname}）",
+        })
     return out
 
 

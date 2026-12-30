@@ -247,6 +247,7 @@ def _run_quick_scan(args: list[str], env: dict, *, prog: str = "parallax scan") 
     ap.add_argument("--rounds", type=int, default=None)
     ap.add_argument("--auto", action="store_true")
     ap.add_argument("--blackbox", action="store_true", help="纯黑盒 Web 渗透模式（默认）")
+    ap.add_argument("--strict-readonly", action="store_true", help="严格只读模式（禁用所有安全自建对象写入）")
     ap.add_argument("--ctf", action="store_true", help="CTF 夺旗模式")
     ap.add_argument("--profile", choices=["blackbox", "ctf"], default=None)
     ap.add_argument("--flag-regex", default=None)
@@ -368,6 +369,8 @@ def _run_quick_scan(args: list[str], env: dict, *, prog: str = "parallax scan") 
             new_args.append("--include-info")
         if ns.allow_state_probe:
             new_args.append("--allow-state-probe")
+        if ns.strict_readonly:
+            new_args.append("--strict-readonly")
         if ns.proxy_pool:
             new_args.extend(["--proxy-pool", ns.proxy_pool])
         if ns.oast_provider:
@@ -393,6 +396,8 @@ def _run_quick_scan(args: list[str], env: dict, *, prog: str = "parallax scan") 
         all_args.append("--browser-recon")
     if ns.no_browser_recon:
         all_args.append("--no-browser-recon")
+    if ns.strict_readonly:
+        all_args.append("--strict-readonly")
     if ns.interactive_hint:
         all_args.append("--interactive-hint")
     if ns.hint_file:
@@ -469,12 +474,16 @@ def cmd_review(args):
     ap.add_argument("--note", default="")
     ap.add_argument("--severity", default=None)
     ap.add_argument("--export-fp", nargs="?", const="", default=None, metavar="OUT_PATH")
+    ap.add_argument("--approve-probe", default=None, metavar="CARD_ID")
     ap.add_argument("--include-info", action="store_true")
     ns = ap.parse_args(rest)
 
     rd = _require_rundir(explicit)
     if not rd:
         return 2
+
+    if ns.approve_probe is not None:
+        return _run("pipeline/run.py", "l4", "--rundir", rd, "--approve-probe", ns.approve_probe)
 
     if ns.decide is not None:
         cid, verdict = ns.decide
@@ -953,6 +962,34 @@ def cmd_doctor(args):
     return 0 if ok else 1
 
 
+def cmd_copilot(args):
+    """Launch live Red Team Copilot proxy & shadow AuthZ worker."""
+    if not args or args[0] in ("-h", "--help"):
+        print("用法: parallax copilot <URL> [--rundir RD] [--listen 127.0.0.1:8088] [--upstream-proxy URL] [--burp-mcp] [--watch-har DIR] [--duration SEC]")
+        return 0
+    url = args[0]
+    rest = list(args[1:])
+    if not _looks_like_url(url):
+        print("  ✗ copilot 需要完整 URL（如 http://127.0.0.1:8080）", file=sys.stderr)
+        return 2
+    sp = urllib.parse.urlsplit(url)
+    host = sp.hostname or "127.0.0.1"
+    has_rd = "--rundir" in rest
+    if not has_rd:
+        rd = _make_default_rundir(url)
+        rest = ["--rundir", rd] + rest
+    else:
+        rd = rest[rest.index("--rundir") + 1] if (rest.index("--rundir") + 1) < len(rest) else ""
+    extra = ["--target", url]
+    if "--scope" not in rest:
+        extra.extend(["--scope", host])
+    if "--scope-ports" not in rest and sp.port:
+        extra.extend(["--scope-ports", str(sp.port)])
+    if rd:
+        _record_last_run(rd)
+    return _run("pipeline/run.py", "copilot", *extra, *rest)
+
+
 def main():
     dev_mode = _is_dev_mode()
     if len(sys.argv) < 2 or sys.argv[1] in ("-h", "--help", "help"):
@@ -960,13 +997,14 @@ def main():
         if _ui is not None:
             _ui.render_help(dev_mode=dev_mode)
         else:
-            print("  用法: parallax <scan|run|status|review|resume|auth|hint|serve|doctor>")
+            print("  用法: parallax <scan|copilot|run|status|review|resume|auth|hint|serve|doctor>")
         return 0
 
     cmd = sys.argv[1]
     rest = sys.argv[2:]
     table = {
         "scan": cmd_scan,
+        "copilot": cmd_copilot,
         "run": cmd_run,
         "status": cmd_status,
         "review": cmd_review,

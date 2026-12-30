@@ -19,11 +19,52 @@ import time
 
 DEFAULT_TIME_BUDGET_MINUTES = 40.0
 DEFAULT_WAVE1_CUTOFF_RATIO = 0.78
+DEFAULT_L1_MAX_BUDGET_SEC = 120.0
+DEFAULT_L1_MAX_BUDGET_RATIO = 0.25
 
 
 def global_time_budget_enabled() -> bool:
     """回滚开关：是否将总墙钟预算统一贯穿 L0–L5（FX_GLOBAL_TIME_BUDGET=0 回退仅 L2 计时）。"""
     return os.environ.get("FX_GLOBAL_TIME_BUDGET", "1").strip() != "0"
+
+
+def l1_time_cap_enabled() -> bool:
+    """回滚开关：是否启用 L1 大端点集模型规划耗时软上限（FX_L1_TIME_CAP=0 关闭）。"""
+    return os.environ.get("FX_L1_TIME_CAP", "1").strip() != "0"
+
+
+def resolve_l1_max_cap_sec() -> float | None:
+    """解析 L1 模型规划绝对秒数上限（默认 120s；FX_L1_SOFT_CAP_SEC=0 表示不封顶）。"""
+    raw = str(os.environ.get("FX_L1_SOFT_CAP_SEC", "") or "").strip()
+    if not raw:
+        return DEFAULT_L1_MAX_BUDGET_SEC
+    try:
+        val = float(raw)
+    except ValueError:
+        return DEFAULT_L1_MAX_BUDGET_SEC
+    if not math.isfinite(val) or val < 0.0:
+        return DEFAULT_L1_MAX_BUDGET_SEC
+    if val == 0.0:
+        return None
+    return val
+
+
+def compute_l1_soft_cap_sec(total_budget_sec=None, elapsed_sec=0.0) -> float | None:
+    """计算 L1 模型规划软上限秒数：<= min(120s, 0.25 * time_budget, 0.25 * remaining)，确保 L2 留足 >=75% 实弹时间。"""
+    if not l1_time_cap_enabled():
+        return None
+    max_cap = resolve_l1_max_cap_sec()
+    if max_cap is None:
+        return None
+    if total_budget_sec is None:
+        return round(max_cap, 4)
+    total_sec = parse_budget_seconds(total_budget_sec, unit="seconds", source="total_budget_sec")
+    if total_sec is None:
+        return round(max_cap, 4)
+    eff_elapsed = _safe_nonneg_float(elapsed_sec, default=0.0)
+    remaining = max(0.0, total_sec - eff_elapsed)
+    cap = min(max_cap, total_sec * DEFAULT_L1_MAX_BUDGET_RATIO, remaining * DEFAULT_L1_MAX_BUDGET_RATIO)
+    return round(max(0.0, cap), 4)
 
 
 def l2_esc_budget_reserve_enabled() -> bool:
@@ -39,6 +80,71 @@ def l0_adaptive_budget_enabled() -> bool:
 def l2_adaptive_task_rounds_enabled() -> bool:
     """回滚开关：是否按任务含金量分级分配 L2 基础专家轮次（FX_L2_ADAPTIVE_TASK_ROUNDS=0 回退统一 2 轮）。"""
     return os.environ.get("FX_L2_ADAPTIVE_TASK_ROUNDS", "1").strip() != "0"
+
+
+def closure_prune_enabled() -> bool:
+    """回滚开关：是否启用 L1/L2 依赖闭包保活裁剪与同族无差分退火折叠（FX_L1_CLOSURE_PRUNE=0 关闭）。"""
+    return os.environ.get("FX_L1_CLOSURE_PRUNE", "1").strip() != "0"
+
+
+def apply_closure_preserving_budget(tasks, resource_graph=None, *, max_tasks=None):
+    """依赖闭包保活预算裁剪：高优先级任务入选时自动反向保活同资源 Producer/回读前置支持链。"""
+    items = [t for t in (tasks or []) if isinstance(t, dict)]
+    if not closure_prune_enabled() or not max_tasks or max_tasks <= 0 or len(items) <= max_tasks:
+        return items, []
+    sorted_items = sorted(items, key=task_sort_key)
+    rg = resource_graph if isinstance(resource_graph, dict) else {}
+    res_map = rg.get("resources") if isinstance(rg.get("resources"), dict) else {}
+
+    def _task_res_family(t_obj: dict) -> str:
+        rf = str(t_obj.get("resource_family") or "").strip().lower()
+        if rf:
+            return rf
+        ep = str(t_obj.get("endpoint") or "")
+        for rname, rinfo in res_map.items():
+            if not isinstance(rinfo, dict):
+                continue
+            for lst_k in ("producers", "consumers"):
+                for node in (rinfo.get(lst_k) or ()):
+                    if isinstance(node, dict):
+                        nu = str(node.get("url") or "")
+                        if nu and (ep == nu or ep.startswith(nu.rstrip("/") + "/")):
+                            return str(rname).lower()
+        return ""
+
+    # 建立 resource -> 支持任务（auth / Producer POST / Readback GET）索引
+    support_by_res: dict[str, list[dict]] = {}
+    for t in sorted_items:
+        rf = _task_res_family(t)
+        meth = str(t.get("method") or "GET").upper()
+        atk = str(t.get("attack") or "").lower()
+        if rf and (meth == "POST" or atk in ("auth_bypass", "csrf", "idor")):
+            support_by_res.setdefault(rf, []).append(t)
+
+    selected_ids: set[int] = set()
+    kept: list[dict] = []
+    for t in sorted_items:
+        if len(kept) >= max_tasks:
+            break
+        if id(t) in selected_ids:
+            continue
+        # 若有同资源族依赖前置任务（Producer POST），在配额内先保活前置支持任务
+        rf = _task_res_family(t)
+        if rf and str(t.get("method") or "GET").upper() != "POST":
+            prods = [
+                st for st in support_by_res.get(rf, ())
+                if id(st) not in selected_ids and str(st.get("method") or "GET").upper() == "POST"
+            ]
+            for pt in prods[:1]:
+                if len(kept) + 1 < max_tasks:
+                    selected_ids.add(id(pt))
+                    kept.append(pt)
+        selected_ids.add(id(t))
+        kept.append(t)
+
+    dropped = [t for t in sorted_items if id(t) not in selected_ids]
+    kept.sort(key=task_sort_key)
+    return kept, dropped
 
 
 def _safe_nonneg_float(value, default=0.0):
@@ -103,10 +209,14 @@ def task_sort_key(task):
     except (TypeError, ValueError):
         priority = 9
     try:
+        rr_wave = max(0, int(task.get("rr_wave", 0) or 0))
+    except (TypeError, ValueError):
+        rr_wave = 0
+    try:
         obs_score = float(task.get("obs_score", 0.0))
     except (TypeError, ValueError):
         obs_score = 0.0
-    return (tier, phase, priority, -obs_score, str(task.get("task_id") or ""))
+    return (tier, phase, priority + rr_wave * 10, -obs_score, str(task.get("task_id") or ""))
 
 
 def resolve_budget_seconds(time_budget_sec=None):
@@ -139,6 +249,8 @@ def compute_stage_budget(total_budget_sec, elapsed_sec, *, stage="l0", small_sur
             if small_surface:
                 cap = min(cap, 30.0)
         return round(min(cap, remaining), 4)
+    if stage_norm == "l1":
+        return compute_l1_soft_cap_sec(total_sec, eff_elapsed)
     return round(remaining, 4)
 
 

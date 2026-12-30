@@ -117,6 +117,7 @@ def render_help(*, dev_mode: bool = False) -> None:
     groups = [
         ("扫描执行", [
             ("parallax scan <URL> [--auth F] [--auto]", "一键黑盒扫描（自动推导 scope/端口）"),
+            ("parallax copilot <URL> [--listen H:P]", "实时伴随式红队副驾（代理摄取+影子越权）"),
             ("parallax run <URL|子命令> [参数]", "快捷扫描或调用分层子命令"),
         ]),
         ("进度、复核与接力", [
@@ -412,3 +413,38 @@ def render_review_queue(rundir: str, cards: list, decisions: dict | None = None)
         print(f"  [{cid}] {atk}  {method} {target}  ({pair_s})  状态={v}")
     sample_id = _extract_card_fields(valid_cards[0])[0]
     print(f"裁决命令：parallax review {rundir} --decide {sample_id} <confirm|legitimate|insufficient>")
+
+
+def render_copilot_dashboard(rundir: str, snapshot: dict | None = None) -> None:
+    """Render live Red Team Copilot dashboard (rich panel on TTY, concise event line otherwise)."""
+    snap = snapshot if isinstance(snapshot, dict) else {}
+    listen = str(snap.get("listen") or "—")
+    scope = ", ".join(str(x) for x in (snap.get("scope") or ())) or "—"
+    actors = [str(x) for x in (snap.get("actors") or ())]
+    captured = int(snap.get("captured") or 0)
+    processed = int(snap.get("processed") or 0)
+    t3_found = int(snap.get("t3_found") or 0)
+    cards_pending = int(snap.get("cards_pending") or 0)
+    hc_eps = [str(x) for x in (snap.get("human_challenge_endpoints") or ())]
+
+    console = _make_console()
+    if console is not None and use_color():
+        tbl = _RichTable(box=_rich_box.SIMPLE, show_header=False, padding=(0, 1))
+        tbl.add_column("K", style="bold cyan", no_wrap=True)
+        tbl.add_column("V")
+        tbl.add_row("运行目录", rundir)
+        tbl.add_row("代理监听", listen)
+        tbl.add_row("授权范围", scope)
+        tbl.add_row("聚类角色", ", ".join(actors) if actors else "等待浏览器登录流量...")
+        tbl.add_row("流量/评估", f"捕获 {captured} · 已评估 {processed} · 自动确认 T3 {t3_found} · 待审卡 {cards_pending}")
+        if hc_eps:
+            tbl.add_row("人机挑战", f"[yellow]已合规暂停（请人工过盾）：{', '.join(hc_eps[:3])}[/yellow]")
+        console.print(_RichPanel(tbl, title="Parallax Copilot 实时伴随工作台", border_style="cyan", box=_rich_box.ROUNDED))
+        console.print(f"[dim]审阅/拍板：parallax review {rundir} [--decide CARD confirm|legitimate] [--approve-probe CARD][/dim]")
+        return
+
+    hc_s = f"  captcha_paused={len(hc_eps)}" if hc_eps else ""
+    print(
+        f"[copilot] listen={listen} actors={len(actors)} captured={captured} "
+        f"processed={processed} t3={t3_found} cards={cards_pending}{hc_s} rd={rundir}"
+    )

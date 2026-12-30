@@ -857,6 +857,13 @@ def check_jwt(args):
             issues.append({"item": "jku_injection", "severity": "high",
                            "issue": "header 里有 jku/x5u（可指向攻击者密钥）: %s"
                                     % (header.get("jku") or header.get("x5u"))[:80]})
+        if isinstance(header.get("jwk"), dict) and header["jwk"]:
+            issues.append({"item": "embedded_jwk", "severity": "high",
+                           "issue": "header 里内嵌 jwk 公钥（若服务端直接采信可导致任意身份伪造）"})
+        kid_val = header.get("kid")
+        if isinstance(kid_val, str) and re.search(r"(\.\./|/dev/null|'|\"|\bunion\b|\bselect\b|;|--)", kid_val, re.I):
+            issues.append({"item": "suspicious_kid", "severity": "high",
+                           "issue": "header kid 含路径穿越或 SQL 注入特征: %s" % kid_val[:80]})
 
         weak_secret = None
         secret_source = None

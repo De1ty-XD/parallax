@@ -1330,19 +1330,31 @@ def _page_pass(base, scope, seed_pages, write_rec, budget, wildcard=False, scope
         result["bodies"][url] = body
         parser = _PageRefs()
         parser.feed(body)
+        try:
+            import js_analysis as _inline_jsa
+        except ImportError:
+            _inline_jsa = None
+        inline_for_endpoints = []
         if parser.inline_scripts:
             inline_bucket = result.setdefault("inline_scripts", [])
             for block in parser.inline_scripts:
-                if len(inline_bucket) >= 20:
-                    break
-                if isinstance(block, str) and block.strip():
-                    inline_bucket.append(block[:200_000])
+                if not isinstance(block, str) or not block.strip():
+                    continue
+                _has_openapi_embed = bool(
+                    re.search(r"__redoc_state\s*=|SwaggerUIBundle\s*\(|swaggerDoc\b|swaggerSpec\b", block[:4096])
+                )
+                if _inline_jsa is not None and _inline_jsa.is_vendor_js_asset("", block[:2048]) and not _has_openapi_embed:
+                    continue
+                if not _has_openapi_embed:
+                    inline_for_endpoints.append(block)
+                if len(inline_bucket) < 20:
+                    inline_bucket.append(block[:2_097_152] if _has_openapi_embed else block[:200_000])
         if parser.comments:
             for ctext in parser.comments:
                 if len(result["html_comments"]) < 100:
                     result["html_comments"].append({"url": url, "text": ctext})
         declared.extend(_source_endpoints(
-            "\n".join(parser.inline_scripts + parser.text + parser.comments), url
+            "\n".join(inline_for_endpoints + parser.text + parser.comments), url
         ))
         declared.extend(_html_comment_endpoints(parser.comments, url))
         for form in parser.forms:
@@ -1763,10 +1775,21 @@ def _probe_endpoints(endpoints, write_rec):
     return found
 
 
-_VENDOR_JS_RE = re.compile(
-    r"(?:^|/)(?:vendor|polyfill|chunk-vendors|jquery|react|vue|angular|lodash|bootstrap|"
-    r"swagger-ui-bundle|swagger-ui-standalone-preset)[^/]*\.m?js$",
-    re.I,
+try:
+    import js_analysis as _vendor_jsa
+except ImportError:
+    _vendor_jsa = None
+
+_VENDOR_JS_RE = (
+    _vendor_jsa.VENDOR_JS_ASSET_RE
+    if _vendor_jsa is not None
+    else re.compile(
+        r"(?:^|/)(?:vendor|vendors|polyfill|polyfills|chunk-vendors|jquery|react(?:-dom)?|"
+        r"vue(?:\.runtime)?|angular|lodash|bootstrap|"
+        r"swagger-ui(?:-bundle|-standalone-preset)?|redoc(?:\.standalone)?|graphiql)"
+        r"(?:[-._][A-Za-z0-9_.-]*)?\.(?:m?js|js\.map|map)$",
+        re.I,
+    )
 )
 _CHUNK_MAP_VAL_RE = re.compile(r"^[A-Za-z0-9_.\-/~]{1,120}$")
 _CHUNK_MAP_INDEX_RE = re.compile(r"\}\s*\[\s*([A-Za-z_$][\w$]*)\s*\]")
@@ -3278,6 +3301,8 @@ def _js_auth_candidates(pages, origin):
     pw_specs, tok_specs = [], []
     seen_users, seen_tokens = set(), set()
     for src_hint, body in sources:
+        if js_analysis.is_vendor_js_asset(src_hint, body[:2048]):
+            continue
         for item in js_analysis._extract_credentials(body, file_hint=src_hint):
             kind = str(item.get("kind") or "")
             if kind == "username_password":
@@ -3351,8 +3376,11 @@ def _collect_and_save_js_intel(rundir, crawl, entries, base):
     assets = []
     inline_storage = []
     inline_cred_kinds = []
+    js_graphql_ops = []
     full_js_map = crawl.get("full_js_analysis") if isinstance(crawl.get("full_js_analysis"), dict) else {}
     for src_url, body, is_inline in sources:
+        if js_analysis.is_vendor_js_asset(src_url, body[:2048]):
+            continue
         cached_res = None if is_inline else full_js_map.get(src_url)
         res = cached_res if isinstance(cached_res, dict) else js_analysis._analyze_js(body, file_hint=src_url)
         if not isinstance(res, dict):
@@ -3432,6 +3460,43 @@ def _collect_and_save_js_intel(rundir, crawl, entries, base):
         ent = entries.get(ep_key)
         if ent is not None and any((signals["has_credentials"], storage_keys, internal_routes, source_maps)):
             ent["js_signals"] = signals
+        for gop in (res.get("graphql_ops") or ()):
+            if isinstance(gop, dict) and gop.get("name") and gop.get("query"):
+                js_graphql_ops.append(gop)
+
+    # D09: 若 JS Bundle 提取到 gql/graphql 操作且站点存在 GraphQL 路由，合并操作契约至对应 POST 端点
+    if js_graphql_ops:
+        _gql_target_urls = [
+            str(e.get("url") or "")
+            for e in entries.values()
+            if isinstance(e, dict)
+            and re.search(r"(?:^|/)(?:graphql|gql)(?:/|\Z)", contracts.url_path(str(e.get("url") or "")), re.I)
+            and not re.search(r"(?:hardened|disabled|docs|playground)", contracts.url_path(str(e.get("url") or "")), re.I)
+        ]
+        _gql_ep_url = _gql_target_urls[0] if _gql_target_urls else ""
+        if _gql_ep_url:
+            _gql_ep_path = contracts.url_path(_gql_ep_url)
+            _gk_js = _norm_key("POST", _gql_ep_url)
+            _gop0 = js_graphql_ops[0]
+            _skel0 = _gop0.get("body_skeleton") if isinstance(_gop0.get("body_skeleton"), dict) else {"query": _gop0["query"]}
+            _pt0 = _gop0.get("param_types") if isinstance(_gop0.get("param_types"), dict) else {"query": "string", "variables": "object"}
+            _bp0 = contracts.sanitize_param_names(["query", "variables"] + list((_gop0.get("args") or {}).keys()))
+            _merge(
+                entries, _gk_js,
+                url=_gql_ep_url,
+                declared_path=_gql_ep_path,
+                body_params=_bp0,
+                request_content_type="application/json",
+                param_types=_pt0,
+                graphql_op=contracts.sanitize_graphql_op(_gop0),
+                body_skeleton=_skel0,
+                body_leaf_pointers=contracts.extract_leaf_pointers(_skel0),
+                json_like=True,
+                dynamic_sources=["js_graphql"],
+                note=f"JS GraphQL 操作契约（{_gop0.get('kind', 'query')} {_gop0['name']}）",
+            )
+            entries[_gk_js]["_explicit_method"] = True
+            entries[_gk_js].pop("_fallback_get", None)
 
     if inline_storage or inline_cred_kinds:
         root_key = _norm_key("GET", str(base or "").rstrip("/") + "/")
@@ -3725,6 +3790,10 @@ def _auth_pass(base, scope, pages, records, write_rec, rundir, wildcard=False, s
                     break
             if not session_data:
                 account["verification_reason"] = account.get("login_failure_reason") or "login failed"
+                if account.get("source") in ("js-discovered", "page-documented"):
+                    write_rec(login_url or base, None, 0,
+                              "自动提取凭据探活失败（已丢弃，不污染 L2 会话池）：%s" % account["verification_reason"])
+                    continue
                 context["identities"].append(account)
                 auth.save(rundir, context)
                 write_rec(login_url or base, None, 0,
@@ -4830,6 +4899,219 @@ def _extract_checklist_method(entry, *, return_explicit=False):
     return ("GET", False) if return_explicit else "GET"
 
 
+_RESERVED_LLM_PORTS = frozenset({11434, 11435})
+_OIDC_EXTRA_URL_RE = re.compile(r"(?:openid-connect|/realms/|/oauth2?/|/authorize)", re.I)
+
+
+def associated_oidc_enabled() -> bool:
+    """回滚开关：FX_OIDC_ASSOCIATED_IDP=0 时停用授权作用域内多源关联 OIDC IdP 发现。"""
+    return os.environ.get("FX_OIDC_ASSOCIATED_IDP", "1").strip() != "0"
+
+
+def _hostname_matches_scope(host: str, scope_hosts, *, wildcard: bool = False) -> bool:
+    h = str(host or "").strip().lower().rstrip(".")
+    if not h:
+        return False
+    for pat_raw in (scope_hosts or ()):
+        if not isinstance(pat_raw, str):
+            continue
+        pat = pat_raw.strip().lower().rstrip(".")
+        if not pat:
+            continue
+        if pat.startswith("*."):
+            if not wildcard:
+                continue
+            suf = pat[1:]
+            if h.endswith(suf) and h != suf[1:]:
+                return True
+        elif h == pat:
+            return True
+    return False
+
+
+def is_authorized_associated_idp_url(
+    url: str,
+    target_origin: str,
+    *,
+    scope_hosts=(),
+    scope_ports=None,
+    scope_wildcard: bool = False,
+) -> bool:
+    """校验 OIDC/IdP URL 是否同源，或属于显式授权 scope 内非保留端口的关联 IdP 源站。"""
+    if not isinstance(url, str) or not url.strip():
+        return False
+    raw = url.strip()
+    if any(ord(ch) <= 0x20 or ord(ch) == 0x7F or ch == "\\" for ch in raw):
+        return False
+    try:
+        sp = urllib.parse.urlsplit(raw)
+        port = sp.port
+    except ValueError:
+        return False
+    if sp.scheme.lower() not in ("http", "https") or not sp.hostname:
+        return False
+    if sp.username is not None or sp.password is not None or "@" in (sp.netloc or ""):
+        return False
+    eff_port = port if port is not None else (443 if sp.scheme.lower() == "https" else 80)
+    if not (1 <= eff_port <= 65535) or eff_port in _RESERVED_LLM_PORTS:
+        return False
+    norm_orig = contracts.url_origin(target_origin)
+    ep_orig = contracts.url_origin(raw)
+    if norm_orig and ep_orig == norm_orig:
+        return True
+    if not associated_oidc_enabled():
+        return False
+    eff_hosts = [h for h in (scope_hosts or ()) if isinstance(h, str) and h.strip()]
+    if not eff_hosts and norm_orig:
+        t_host = urllib.parse.urlsplit(norm_orig).hostname
+        if t_host:
+            eff_hosts = [t_host]
+    if not _hostname_matches_scope(sp.hostname, eff_hosts, wildcard=bool(scope_wildcard)):
+        return False
+    if scope_ports:
+        allowed_ports = set()
+        for p in scope_ports:
+            if isinstance(p, bool):
+                continue
+            try:
+                allowed_ports.add(int(p))
+            except (TypeError, ValueError):
+                continue
+        if allowed_ports and eff_port not in allowed_ports:
+            return False
+    return True
+
+
+def _normalize_oidc_issuer_base(raw_url: str) -> str:
+    try:
+        sp = urllib.parse.urlsplit(str(raw_url or "").strip())
+    except ValueError:
+        return ""
+    if sp.scheme.lower() not in ("http", "https") or not sp.netloc:
+        return ""
+    path = (sp.path or "").rstrip("/")
+    for rx in (
+        r"/\.well-known/.*\Z",
+        r"/protocol/openid-connect/.*\Z",
+        r"/oauth2?/(?:authorize|token|userinfo).*\Z",
+        r"/connect/(?:authorize|token|userinfo).*\Z",
+        r"/sso/authorize.*\Z",
+    ):
+        path = re.sub(rx, "", path, flags=re.I)
+    return urllib.parse.urlunsplit((sp.scheme.lower(), sp.netloc.lower(), path.rstrip("/"), "", ""))
+
+
+def discover_oidc_well_known(
+    target_origin: str,
+    request_fn,
+    *,
+    scope_hosts=(),
+    scope_ports=None,
+    scope_wildcard: bool = False,
+    extra_issuer_urls=(),
+) -> dict:
+    """D12: 探测同源及授权作用域内关联 IdP 的 /.well-known/openid-configuration 与 oauth-authorization-server。"""
+    if os.environ.get("FX_OAUTH_STATE_MACHINE", "1").strip() == "0" or not callable(request_fn):
+        return {"endpoints": [], "config": {}}
+    norm_orig = contracts.url_origin(target_origin)
+    if not norm_orig:
+        return {"endpoints": [], "config": {}}
+    raw_path = contracts.url_path(str(target_origin or "")).rstrip("/")
+    issuer_bases = [norm_orig.rstrip("/")]
+    if raw_path and raw_path != "/" and not raw_path.startswith("/.well-known"):
+        issuer_bases.insert(0, norm_orig.rstrip("/") + raw_path)
+    if associated_oidc_enabled() and extra_issuer_urls:
+        added_extra = 0
+        for raw_eu in extra_issuer_urls:
+            if added_extra >= 3:
+                break
+            if not is_authorized_associated_idp_url(
+                str(raw_eu or ""), norm_orig,
+                scope_hosts=scope_hosts, scope_ports=scope_ports, scope_wildcard=scope_wildcard,
+            ):
+                continue
+            cand_base = _normalize_oidc_issuer_base(str(raw_eu or ""))
+            if cand_base and cand_base not in issuer_bases:
+                issuer_bases.append(cand_base)
+                added_extra += 1
+    out_eps: list[dict] = []
+    seen_u: set[tuple[str, str]] = set()
+    cfg_summary: dict = {}
+    for base_prefix in issuer_bases:
+        base_is_assoc = contracts.url_origin(base_prefix) != norm_orig
+        found_on_base = False
+        for wk_path in ("/.well-known/openid-configuration", "/.well-known/oauth-authorization-server"):
+            wk_url = base_prefix + wk_path
+            if not is_authorized_associated_idp_url(
+                wk_url, norm_orig,
+                scope_hosts=scope_hosts, scope_ports=scope_ports, scope_wildcard=scope_wildcard,
+            ):
+                continue
+            try:
+                resp = request_fn("GET", wk_url, timeout=5, allow_redirects=False)
+            except Exception:                                     # noqa: BLE001
+                continue
+            if resp is None or getattr(resp, "status_code", 0) != 200:
+                continue
+            try:
+                doc = json.loads(getattr(resp, "text", "") or "")
+            except (ValueError, TypeError):
+                continue
+            if not isinstance(doc, dict):
+                continue
+            cc_methods = [
+                str(m).strip() for m in (doc.get("code_challenge_methods_supported") or ())
+                if isinstance(m, str) and m.strip()
+            ] if isinstance(doc.get("code_challenge_methods_supported"), list) else []
+            if cc_methods and not cfg_summary.get("code_challenge_methods_supported"):
+                cfg_summary["code_challenge_methods_supported"] = cc_methods
+            jwks_uri = doc.get("jwks_uri")
+            if isinstance(jwks_uri, str) and is_authorized_associated_idp_url(
+                jwks_uri, norm_orig,
+                scope_hosts=scope_hosts, scope_ports=scope_ports, scope_wildcard=scope_wildcard,
+            ):
+                cfg_summary["jwks_uri"] = jwks_uri
+            for field_name, meth, qparams, note_s in (
+                ("authorization_endpoint", "GET", ["response_type", "client_id", "redirect_uri", "state", "code_challenge", "code_challenge_method"], "OIDC 授权端点"),
+                ("token_endpoint", "POST", [], "OIDC 令牌端点"),
+                ("userinfo_endpoint", "GET", [], "OIDC 用户信息端点"),
+            ):
+                raw_ep = doc.get(field_name)
+                if not isinstance(raw_ep, str) or not raw_ep.strip():
+                    continue
+                ep_url = raw_ep.strip()
+                if not is_authorized_associated_idp_url(
+                    ep_url, norm_orig,
+                    scope_hosts=scope_hosts, scope_ports=scope_ports, scope_wildcard=scope_wildcard,
+                ):
+                    continue
+                ep_orig = contracts.url_origin(ep_url)
+                key = (meth, ep_url)
+                if key in seen_u:
+                    continue
+                seen_u.add(key)
+                rec = {
+                    "method": meth,
+                    "url": ep_url,
+                    "declared_path": contracts.url_path(ep_url),
+                    "query_params": list(qparams),
+                    "dynamic_sources": ["oidc_discovery"],
+                    "note": note_s,
+                }
+                if ep_orig != norm_orig:
+                    rec["associated_idp_origin"] = ep_orig
+                    rec["anonymous"] = True
+                if field_name == "authorization_endpoint" and cc_methods:
+                    rec["oidc_code_challenge_methods"] = list(cc_methods)
+                out_eps.append(rec)
+                found_on_base = True
+            if found_on_base:
+                break
+        if found_on_base and not base_is_assoc and not (associated_oidc_enabled() and extra_issuer_urls):
+            break
+    return {"endpoints": out_eps, "config": cfg_summary}
+
+
 def _prune_ghost_get_entries(entries):
     """清理因 checklist 回退或写方法提示产生的幽灵 GET 条目，保留显式声明的未测 GET。"""
     if not isinstance(entries, dict):
@@ -5399,16 +5681,33 @@ def _run(rundir, *, rounds=None, goal=None, import_burp=None, burp_url=None,
         import artifact_ingest as _aing
         if _aing.artifact_ingest_enabled() and base:
             _high_sig_re = re.compile(
-                r"(?:^|/)(?:openapi\.(?:json|ya?ml)|swagger\.json|api-docs/?|v[123]/api-docs|"
+                r"(?:^|/)(?:openapi\.(?:json|ya?ml)|swagger\.json|swagger-json|api-json|api-docs\.json|"
+                r"api-docs/?|v[123]/api-docs|"
                 r"swagger-ui-init\.m?js|swagger-initializer\.m?js|"
                 r"\.env(?:\.bak|\.local|\.example)?|\.git/(?:config|HEAD|index)|source\.txt|"
                 r"appsettings\.json|config\.(?:json|ya?ml|bak|old)|backup\.sql)\Z",
                 re.I,
             )
             _openapi_sig_re = re.compile(
-                r"(?:^|/)(?:openapi\.(?:json|ya?ml)|swagger\.json|v[123]/api-docs|"
+                r"(?:^|/)(?:openapi\.(?:json|ya?ml)|swagger\.json|swagger-json|api-json|api-docs\.json|"
+                r"v[123]/api-docs|"
                 r"swagger-ui-init\.m?js|swagger-initializer\.m?js)\Z",
                 re.I,
+            )
+            _doc_portal_re = re.compile(
+                r"(?:^|/)(?:api-docs|swagger|swagger-ui|redoc|docs|rapidoc|scalar)/?\Z",
+                re.I,
+            )
+            _static_ext_re = re.compile(
+                r"\.(?:m?js|cjs|css|map|png|jpe?g|gif|webp|svg|ico|woff2?|ttf|eot|otf|"
+                r"pdf|zip|gz|tar|rar|7z|mp[34]|webm|txt|xml|csv)\Z",
+                re.I,
+            )
+            _portal_link_res = (
+                re.compile(r"(?is)<(?:redoc|rapi-doc)\b[^>]*\bspec-url=[\"']([^\"']+)[\"']"),
+                re.compile(r"(?is)<elements-api\b[^>]*\bapiDescriptionUrl=[\"']([^\"']+)[\"']"),
+                re.compile(r"(?is)<script\b[^>]*\bsrc=[\"']([^\"']*swagger-(?:ui-init|initializer)\.m?js[^\"']*)[\"']"),
+                re.compile(r"(?is)\burl\s*:\s*[\"']([^\"']*(?:openapi|swagger|api-docs|api-json)[^\"']*(?:\.(?:json|ya?ml)|-json|/v[123]/api-docs))[\"']"),
             )
             _gql_path_re = re.compile(r"(?:^|/)(?:graphql|gql)\Z", re.I)
             _target_orig = auth._origin(base)
@@ -5486,15 +5785,91 @@ def _run(rundir, *, rounds=None, goal=None, import_burp=None, burp_url=None,
                     entries[_sk].pop("_fallback_get", None)
 
             _fetched_cnt = 0
+            _unprobed_portal_fetches = 0
+            _seen_portal_urls: set[str] = set()
             _git_done_repos: set[str] = set()
             _cached_scripts = crawl.get("script_bodies") if isinstance(crawl.get("script_bodies"), dict) else {}
+
+            def _ingest_html_openapi_portal(_html_body, _page_url, _src_ref):
+                nonlocal _fetched_cnt
+                if not isinstance(_html_body, str) or not _html_body.strip():
+                    return
+                try:
+                    if not _page_url or auth._origin(_page_url) != _target_orig:
+                        return
+                except Exception:                                 # noqa: BLE001
+                    return
+                _sblocks_seen = 0
+                _sblocks_ingested = 0
+                for _sm in re.finditer(r"(?is)<script\b[^>]*>([\s\S]*?)</script>", _html_body):
+                    if _sblocks_seen >= 12 or _sblocks_ingested >= 4:
+                        break
+                    _sblocks_seen += 1
+                    _sblk = _sm.group(1) or ""
+                    if not _sblk.strip():
+                        continue
+                    if re.search(r"__redoc_state\s*=|SwaggerUIBundle\s*\(|swaggerDoc\b|swaggerSpec\b", _sblk[:8192]):
+                        _sblocks_ingested += 1
+                        _ing_p = _aing.ingest_leaked_artifact(
+                            _sblk,
+                            source_url=_page_url,
+                            target_origin=_target_orig,
+                            rundir=rundir,
+                            source_ref=_src_ref or "l0_portal_inline_openapi",
+                        )
+                        _absorb_artifact_summary(_ing_p)
+                _linked_cands: list[str] = []
+                _html_head = _html_body[:262_144]
+                for _pre in _portal_link_res:
+                    for _lm in _pre.finditer(_html_head):
+                        _raw_ref = (_lm.group(1) or "").strip()
+                        if not _raw_ref:
+                            continue
+                        try:
+                            _spec_u = urllib.parse.urljoin(_page_url, _raw_ref)
+                            if auth._origin(_spec_u) != _target_orig:
+                                continue
+                        except Exception:                         # noqa: BLE001
+                            continue
+                        _spec_key = _spec_u.rstrip("/")
+                        if _spec_key in _seen_portal_urls or _spec_u in _linked_cands:
+                            continue
+                        _linked_cands.append(_spec_u)
+                        if len(_linked_cands) >= 2:
+                            break
+                    if len(_linked_cands) >= 2:
+                        break
+                for _spec_u in _linked_cands:
+                    if _fetched_cnt >= 16:
+                        break
+                    _seen_portal_urls.add(_spec_u.rstrip("/"))
+                    _fetched_cnt += 1
+                    _sp_path = contracts.url_path(_spec_u)
+                    _st_sp, _hd_sp, _bd_sp = _fetch_discovery(
+                        _spec_u, _write_lead_rec,
+                        "API 文档门户关联规范采集（%s）" % _sp_path,
+                        endpoint=_endpoint_fields(_sp_path, _page_url),
+                        max_bytes=_aing.MAX_OPENAPI_DOC_BYTES,
+                    )
+                    if _st_sp == 200 and isinstance(_bd_sp, str) and _bd_sp.strip() and not _bd_sp.lstrip().startswith("<"):
+                        _ing_sp = _aing.ingest_leaked_artifact(
+                            _bd_sp,
+                            source_url=_spec_u,
+                            target_origin=_target_orig,
+                            rundir=rundir,
+                            source_ref=_src_ref or f"l0_portal_spec:{_sp_path}",
+                            http_fetcher=_git_binary_fetch,
+                        )
+                        _absorb_artifact_summary(_ing_sp)
 
             def _entry_artifact_priority(_pair):
                 _ev_p = _pair[1] if isinstance(_pair[1], dict) else {}
                 _p_low = contracts.url_path(str(_ev_p.get("url") or "")).lower()
                 if "/.git/" in _p_low or _openapi_sig_re.search(_p_low):
                     return 0
-                return 1
+                if _doc_portal_re.search(_p_low):
+                    return 1
+                return 2
 
             for _ek, _ev in sorted(list(entries.items()), key=_entry_artifact_priority):
                 if _fetched_cnt >= 16:
@@ -5541,15 +5916,22 @@ def _run(rundir, *, rounds=None, goal=None, import_burp=None, burp_url=None,
                         if not (_bd_a and _bd_a.lstrip().startswith("<") and _epath_low.rstrip("/").endswith("api-docs")):
                             _fetched_cnt += 1
                     if _st_a == 200 and _bd_a:
-                        _ing = _aing.ingest_leaked_artifact(
-                            _bd_a, source_url=_eu, target_origin=_target_orig,
-                            rundir=rundir, source_ref=str(_ev.get("from_log") or f"l0_artifact:{_epath}"),
-                            http_fetcher=_git_binary_fetch,
-                        )
-                        _absorb_artifact_summary(_ing)
-                        _gmeta = _ing.get("git_ingest") if isinstance(_ing.get("git_ingest"), dict) else {}
-                        if _git_repo_key and _gmeta.get("requests_made") and not _gmeta.get("skipped_reason"):
-                            _git_done_repos.add(_git_repo_key)
+                        if _bd_a.lstrip().startswith("<"):
+                            _seen_portal_urls.add(_eu.rstrip("/"))
+                            _ingest_html_openapi_portal(
+                                _bd_a, _eu,
+                                str(_ev.get("from_log") or f"l0_artifact:{_epath}"),
+                            )
+                        else:
+                            _ing = _aing.ingest_leaked_artifact(
+                                _bd_a, source_url=_eu, target_origin=_target_orig,
+                                rundir=rundir, source_ref=str(_ev.get("from_log") or f"l0_artifact:{_epath}"),
+                                http_fetcher=_git_binary_fetch,
+                            )
+                            _absorb_artifact_summary(_ing)
+                            _gmeta = _ing.get("git_ingest") if isinstance(_ing.get("git_ingest"), dict) else {}
+                            if _git_repo_key and _gmeta.get("requests_made") and not _gmeta.get("skipped_reason"):
+                                _git_done_repos.add(_git_repo_key)
                 elif _est in (200, 400, 405) and _gql_path_re.search(_epath):
                     _fetched_cnt += 1
                     _gql_q = '{"query":"{__schema{queryType{name}mutationType{name}types{name kind fields{name args{name type{kind name ofType{kind name ofType{kind name}}}}}inputFields{name type{kind name ofType{kind name}}}}}}"}'
@@ -5588,10 +5970,137 @@ def _run(rundir, *, rounds=None, goal=None, import_burp=None, burp_url=None,
                                     )
                                     entries[_gk]["_explicit_method"] = True
                                     entries[_gk].pop("_fallback_get", None)
+                        elif _aing.graphql_blind_schema_enabled():
+                            # D09: 内省被禁用时，执行硬封顶 <=10 次的 Did you mean 盲 Schema 重构
+                            _blind_eps = _aing.probe_graphql_blind_schema(
+                                _eu,
+                                lambda m, u, **kw: _tools._request_for(m, u, anonymous=True, **kw),
+                                max_probes=10,
+                            )
+                            for _gep in _blind_eps:
+                                if isinstance(_gep, dict) and _gep.get("url"):
+                                    _gk = _norm_key("POST", _gep["url"])
+                                    _merge(
+                                        entries, _gk,
+                                        url=_gep["url"],
+                                        declared_path=_gep.get("declared_path") or _epath,
+                                        body_params=_gep.get("body_params") or [],
+                                        request_content_type="application/json",
+                                        param_types=_gep.get("param_types") or {},
+                                        graphql_op=_gep.get("graphql_op"),
+                                        body_skeleton=_gep.get("body_skeleton"),
+                                        body_leaf_pointers=_gep.get("body_leaf_pointers") or [],
+                                        json_like=True,
+                                        dynamic_sources=["graphql_blind_schema"],
+                                        note=_gep.get("note") or "GraphQL 盲 Schema 契约",
+                                    )
+                                    entries[_gk]["_explicit_method"] = True
+                                    entries[_gk].pop("_fallback_get", None)
                     except Exception:                             # noqa: BLE001
                         pass
+                elif (
+                    _est == 200
+                    and str(_ev.get("method") or "GET").upper() == "GET"
+                    and _eu.rstrip("/") not in _seen_portal_urls
+                    and (
+                        _doc_portal_re.search(_epath)
+                        or (
+                            not _ev.get("from_log")
+                            and _epath not in ("", "/")
+                            and not _static_ext_re.search(_epath)
+                            and _unprobed_portal_fetches < 4
+                        )
+                    )
+                ):
+                    _is_doc_portal = bool(_doc_portal_re.search(_epath))
+                    _seen_portal_urls.add(_eu.rstrip("/"))
+                    if not _is_doc_portal:
+                        _unprobed_portal_fetches += 1
+                    _fetched_cnt += 1
+                    _st_p, _hd_p, _bd_p = _fetch_discovery(
+                        _eu, _write_lead_rec,
+                        "API 文档门户/未探子路径规范采集（%s）" % _epath,
+                        endpoint=_endpoint_fields(_epath, base),
+                        max_bytes=_aing.MAX_OPENAPI_DOC_BYTES,
+                    )
+                    if _st_p == 200 and isinstance(_bd_p, str) and _bd_p.strip():
+                        _bd_l = _bd_p.lstrip()
+                        _p_ref = str(_ev.get("from_log") or f"l0_portal:{_epath}")
+                        if _bd_l.startswith("<"):
+                            _ingest_html_openapi_portal(_bd_p, _eu, _p_ref)
+                        elif _bd_l.startswith("{") and re.search(r'"(?:openapi|swagger)"', _bd_l[:1024], re.I):
+                            _ing_pj = _aing.ingest_leaked_artifact(
+                                _bd_p, source_url=_eu, target_origin=_target_orig,
+                                rundir=rundir, source_ref=_p_ref,
+                            )
+                            _absorb_artifact_summary(_ing_pj)
+            _inline_oa_cnt = 0
+            for _blk in (crawl.get("inline_scripts") or ()):
+                if _inline_oa_cnt >= 4:
+                    break
+                if not isinstance(_blk, str) or not _blk.strip():
+                    continue
+                if re.search(r"__redoc_state\s*=|SwaggerUIBundle\s*\(|swaggerDoc\b|swaggerSpec\b", _blk[:8192]):
+                    _inline_oa_cnt += 1
+                    _ing_inl = _aing.ingest_leaked_artifact(
+                        _blk,
+                        source_url=base,
+                        target_origin=_target_orig,
+                        rundir=rundir,
+                        source_ref="l0_inline_openapi",
+                    )
+                    _absorb_artifact_summary(_ing_inl)
     except Exception as _ing_exc:                                 # noqa: BLE001
         print(f"  ⚠️ 高信号暴露产物解析跳过（已隔离）：{type(_ing_exc).__name__}: {_ing_exc}")
+    # D12: 同源及授权作用域内关联 OAuth2/OIDC .well-known 自动发现
+    if os.environ.get("FX_OAUTH_STATE_MACHINE", "1").strip() != "0" and _target_orig:
+        try:
+            import tools as _tools_oidc
+            _scope_hosts_oidc = meta.get("scope") or []
+            _extra_oidc_urls: list[str] = []
+            for _ev_row in list(entries.values()):
+                if not isinstance(_ev_row, dict):
+                    continue
+                for _fk in ("url", "from", "redirect_to", "location"):
+                    _fv = _ev_row.get(_fk)
+                    if isinstance(_fv, str) and _OIDC_EXTRA_URL_RE.search(_fv):
+                        if is_authorized_associated_idp_url(
+                            _fv, _target_orig,
+                            scope_hosts=_scope_hosts_oidc,
+                            scope_ports=scope_ports,
+                            scope_wildcard=scope_wildcard,
+                        ) and _fv not in _extra_oidc_urls:
+                            _extra_oidc_urls.append(_fv)
+            _tools_oidc.set_scope(_scope_hosts_oidc, ports=scope_ports, wildcard=scope_wildcard)
+            try:
+                _oidc_res = discover_oidc_well_known(
+                    _target_orig,
+                    lambda m, u, **kw: _tools_oidc._request_for(m, u, anonymous=True, **kw),
+                    scope_hosts=_scope_hosts_oidc,
+                    scope_ports=scope_ports,
+                    scope_wildcard=scope_wildcard,
+                    extra_issuer_urls=_extra_oidc_urls[:3],
+                )
+            finally:
+                _tools_oidc.set_scope(_scope_hosts_oidc, ports=scope_ports, wildcard=scope_wildcard)
+            for _oep in (_oidc_res.get("endpoints") or ()):
+                _is_assoc_ep = contracts.url_origin(_oep["url"]) != _target_orig
+                _ok = (_oep["method"].upper(), _oep["url"]) if _is_assoc_ep else _norm_key(_oep["method"], _oep["url"])
+                _merge(
+                    entries, _ok,
+                    url=_oep["url"],
+                    declared_path=_oep.get("declared_path") or "",
+                    query_params=_oep.get("query_params") or [],
+                    dynamic_sources=["oidc_discovery"],
+                    note=_oep.get("note") or "OIDC discovery",
+                )
+                if _oep.get("oidc_code_challenge_methods"):
+                    entries[_ok]["oidc_code_challenge_methods"] = list(_oep["oidc_code_challenge_methods"])
+                if _is_assoc_ep:
+                    entries[_ok]["anonymous"] = True
+                    entries[_ok]["associated_idp_origin"] = str(_oep.get("associated_idp_origin") or contracts.url_origin(_oep["url"]))
+        except Exception:                                         # noqa: BLE001
+            pass
     _prune_ghost_get_entries(entries)
     endpoints = sorted(entries.values(), key=lambda e: (e["url"], e["method"]))
     state.write(rundir, "l0", endpoints)
