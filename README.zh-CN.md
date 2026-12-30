@@ -504,7 +504,7 @@ parallax/
 - **严格作用域闭环**：所有发包（含认证登录、动态测绘与验证脚本）均经 `--scope` 与 `--scope-ports` 校验；重定向逐跳复核同源，严禁跨源携带凭据。
 - **破坏性操作默认关闭**：状态变更写探针与破坏性动作默认拦截，仅在隔离环境中显式传入 `--allow-state-probe`（或在副驾驶模式下显式执行 `parallax review --approve-probe <card_id>` 单次放行）后开放；传入 `--strict-readonly` 时进一步禁止一切受控资源自建与无种子自注册。
 - **人工越权兜底**：缺乏公开业务规则的对象/功能级越权默认进入 `authz_review_queue.json`，不自动作为高危漏洞定案。
-- **最小权限与全链路脱敏**：`l0_auth.json`、`l0_auth_seed.json`、`resource_graph.json`、`copilot_state.json`、`live_traffic.jsonl`、`derived_artifacts.json`、`site_blackboard.json`、`l25_working_memory.json`、`hot_hints.json` 与 `fp_regression_samples.json` 强制 `0600` 权限落盘，并在日志、卡片与报告中自动脱敏凭据及常见云/平台密钥前缀；副驾驶伴随代理仅绑定回环并屏蔽本地推理端口（`11434`/`11435`）。
+- **最小权限与全链路脱敏**：`l0_auth.json`、`l0_auth_seed.json`、`resource_graph.json`、`copilot_state.json`、`live_traffic.jsonl`、`derived_artifacts.json`、`site_blackboard.json`、`l25_working_memory.json`、`hot_hints.json` 与 `fp_regression_samples.json` 强制 `0600` 权限落盘，并在日志、卡片与报告中自动脱敏凭据及常见云/平台密钥前缀；副驾驶伴随代理仅绑定回环并屏蔽本地推理端口（`11434`）。
 - **可选外部增强默认关闭**：外部 OAST（`--oast-provider`）、代理池（`--proxy-pool`）、Burp MCP（`--import-burp`）与强模型假设分流（`--escalate-model`）均默认关闭，未显式配置时不产生任何外部连接。
 
 ---
