@@ -1,79 +1,46 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""evidence_assert —— 按攻击类型对原始证据做纯函数断言。
-
-工具层采集原始响应片段（`evidence_body`）、请求参数与状态码；本模块只基于
-日志事实判定证据是否足以支撑结论（不联网、不调模型、不写文件）。
-
-用法：
-    from evidence_assert import infer_kind, assert_evidence
-    kind = infer_kind(finding)
-    ok, why, supported = assert_evidence(kind, evidence_body, request_args, status)
-
-标准 AssertionContext 契约：
-    task:         {task_id, attack, endpoint, method, invariant_spec}
-    actor:        {identity_id, is_anonymous, role, team, auth_mode, claims}
-    request:      {method, url, headers, cookies, body}
-    response:     {status, headers, set_cookies, content_type, body}
-    baseline:     {actor, status, headers, body} | None
-    contrast:     {actor, status, headers, body} | None
-    differential: {baseline, injected, control} | None
-    snapshots:    {before, after, repeat_after, action_count} | None
-"""
-import base64
-import difflib
-import hashlib
-import html
-import inspect
-import json
-import os
-import re
-import urllib.parse
-
-import confidentiality
-import entities
-import ownership
-import slot_asserts
+"""evidence_assert —— 按攻击类型对原始证据做纯函数五档断言（不联网、不调模型、不写文件）。"""
+import base64, difflib, hashlib, html, inspect, json, os, re, urllib.parse
+import confidentiality, entities, ownership, slot_asserts
 try:
     import js_analysis as _jsa
 except ImportError:
     _jsa = None
 
+TIER_T3, TIER_T2, TIER_T1, TIER_EXPLAINED, TIER_UNIMPLEMENTED = "T3", "T2", "T1", "explained", "unimplemented"
+VERDICT_TIERS = (TIER_T3, TIER_T2, TIER_T1, TIER_EXPLAINED, TIER_UNIMPLEMENTED)
+TIER_TO_ASSERT_STATE = {TIER_T3: "passed", TIER_T2: "likely", TIER_T1: "insufficient_evidence", TIER_EXPLAINED: "failed", TIER_UNIMPLEMENTED: "not_evaluated"}
 
-def build_assertion_context(
-    *,
-    task=None,
-    actor=None,
-    request=None,
-    response=None,
-    baseline=None,
-    contrast=None,
-    differential=None,
-    snapshots=None,
-    extra=None,
-):
+AUTHZ_LANE_A, AUTHZ_LANE_B, AUTHZ_LANE_C, AUTHZ_LANE_TECH = "A_human_authz", "B_tech_auth", "C_self_proving_secret", "tech_non_authz"
+_A_TIER_KINDS = frozenset({"idor", "func_authz", "mass_assignment", "state_change", "stale_session"})
+_B_TIER_KINDS = frozenset({"auth_bypass", "jwt_alg_none", "weak_reset_token", "credential_in_asset"})
+_C_TIER_KINDS = frozenset({"sensitive_file", "config", "config_disclosure"})
+_B_BASIS_KINDS = frozenset({"same_principal_consistency", "login_negative_control", "jwt_forged", "jwt_alg_none", "credential_login"})
+_C_BASIS_KINDS = frozenset({"baseline_confidentiality", "ctf_flag"})
+DEFAULT_CTF_FLAG_REGEX = r"(?i)(?<![a-z0-9_.])(?:[a-z0-9_]{0,16}flag|ctf[a-z0-9_]{0,12})\{[^}\r\n]{4,128}\}"
+_CTF_B64_CHUNK_RE = re.compile(r"\b[A-Za-z0-9+/_-]{16,4096}={0,2}\b")
+
+def build_assertion_context(*, task=None, actor=None, request=None, response=None, baseline=None, contrast=None, differential=None, snapshots=None, extra=None):
     """构造标准 AssertionContext 字典，同时保留向后兼容字段（viewer/differential）。"""
     t = task if isinstance(task, dict) else {}
     a = actor if isinstance(actor, dict) else {}
     req = request if isinstance(request, dict) else {}
     resp = response if isinstance(response, dict) else {}
+    iid = str(a.get("identity_id") or "anonymous")
+    ap = req.get("auth_presented")
+    sc = resp.get("set_cookies")
+    clen = resp.get("content_length")
     ctx = {
         "task": {
-            "task_id": t.get("task_id"),
-            "attack": t.get("attack"),
-            "endpoint": t.get("endpoint") or t.get("target"),
+            "task_id": t.get("task_id"), "attack": t.get("attack"), "endpoint": t.get("endpoint") or t.get("target"),
             "method": str(t.get("method") or req.get("method") or "GET").upper(),
             "invariant_spec": t.get("invariant_spec") or t.get("invariant"),
         },
         "actor": {
-            "identity_id": str(a.get("identity_id") or "anonymous"),
-            "is_anonymous": bool(a.get("is_anonymous", str(a.get("identity_id") or "anonymous") == "anonymous")),
-            "role": a.get("role"),
-            "role_source": a.get("role_source"),
-            "team": a.get("team"),
-            "team_source": a.get("team_source"),
-            "echo_suppressed": a.get("echo_suppressed") is True,
-            "principal_verified": a.get("principal_verified") is True,
+            "identity_id": iid, "is_anonymous": bool(a.get("is_anonymous", iid == "anonymous")),
+            "role": a.get("role"), "role_source": a.get("role_source"), "team": a.get("team"), "team_source": a.get("team_source"),
+            "echo_suppressed": a.get("echo_suppressed") is True, "principal_verified": a.get("principal_verified") is True,
             "conflicts": list(a["conflicts"]) if isinstance(a.get("conflicts"), (list, tuple)) else [],
             "auth_mode": str(a.get("auth_mode") or "stateless_or_none"),
             "claims": dict(a["claims"]) if isinstance(a.get("claims"), dict) else {},
@@ -84,104 +51,37 @@ def build_assertion_context(
             "headers": dict(req["headers"]) if isinstance(req.get("headers"), dict) else {},
             "cookies": dict(req["cookies"]) if isinstance(req.get("cookies"), dict) else {},
             "body": req.get("body"),
-            **(
-                {
-                    "auth_presented": {
-                        "has_cookie": bool(req["auth_presented"].get("has_cookie")),
-                        "has_authorization": bool(req["auth_presented"].get("has_authorization")),
-                        "scheme": str(req["auth_presented"].get("scheme") or ""),
-                    }
-                }
-                if isinstance(req.get("auth_presented"), dict)
-                else {}
-            ),
+            **({"auth_presented": {"has_cookie": bool(ap.get("has_cookie")), "has_authorization": bool(ap.get("has_authorization")), "scheme": str(ap.get("scheme") or "")}} if isinstance(ap, dict) else {}),
         },
         "response": {
             "status": _status_of(resp.get("status")),
             "headers": dict(resp["headers"]) if isinstance(resp.get("headers"), dict) else {},
-            "set_cookies": (
-                list(resp["set_cookies"]) if isinstance(resp.get("set_cookies"), (list, tuple))
-                else ([resp["set_cookies"]] if isinstance(resp.get("set_cookies"), str) and resp["set_cookies"].strip() else [])
-            ),
+            "set_cookies": list(sc) if isinstance(sc, (list, tuple)) else ([sc] if isinstance(sc, str) and sc.strip() else []),
             "content_type": str(resp.get("content_type") or ""),
             "body": str(resp.get("body") or ""),
-            **(
-                {"content_length": resp["content_length"]}
-                if isinstance(resp.get("content_length"), int) and not isinstance(resp.get("content_length"), bool)
-                else {}
-            ),
+            **({"content_length": clen} if isinstance(clen, int) and not isinstance(clen, bool) else {}),
         },
-        "baseline": baseline,
-        "contrast": contrast,
-        "differential": differential,
-        "snapshots": snapshots,
+        "baseline": baseline, "contrast": contrast, "differential": differential, "snapshots": snapshots,
     }
     if not ctx["actor"]["is_anonymous"]:
-        ctx["viewer"] = {
-            "identity_id": ctx["actor"]["identity_id"],
-            "claims": dict(ctx["actor"]["claims"]),
-        }
-        if ctx["actor"].get("team"):
-            ctx["viewer"]["team"] = ctx["actor"]["team"]
-        if ctx["actor"].get("role"):
-            ctx["viewer"]["role"] = ctx["actor"]["role"]
+        v_dict = {"identity_id": iid, "claims": dict(ctx["actor"]["claims"])}
+        for fk in ("team", "role"):
+            if ctx["actor"].get(fk):
+                v_dict[fk] = ctx["actor"][fk]
         if ctx["actor"].get("conflicts"):
-            ctx["viewer"]["conflicts"] = list(ctx["actor"]["conflicts"])
+            v_dict["conflicts"] = list(ctx["actor"]["conflicts"])
+        ctx["viewer"] = v_dict
     if isinstance(extra, dict):
         for k, v in extra.items():
-            if k not in ctx:
-                ctx[k] = v
+            ctx.setdefault(k, v)
     return ctx
 
-
-# 五档判定契约
-# 分流只依赖结构化 verdict 字段，理由字符串仅供阅读。
-TIER_T3 = "T3"
-TIER_T2 = "T2"
-TIER_T1 = "T1"
-TIER_EXPLAINED = "explained"
-TIER_UNIMPLEMENTED = "unimplemented"
-
-VERDICT_TIERS = (TIER_T3, TIER_T2, TIER_T1, TIER_EXPLAINED, TIER_UNIMPLEMENTED)
-
-# 越权三档路由（A 档强制人工早转交 / B 档技术认证破防 / C 档高敏自证）
-AUTHZ_LANE_A = "A_human_authz"
-AUTHZ_LANE_B = "B_tech_auth"
-AUTHZ_LANE_C = "C_self_proving_secret"
-AUTHZ_LANE_TECH = "tech_non_authz"
-
-_A_TIER_KINDS = frozenset({
-    "idor", "func_authz", "mass_assignment", "state_change", "stale_session",
-})
-_B_TIER_KINDS = frozenset({
-    "auth_bypass", "jwt_alg_none", "weak_reset_token", "credential_in_asset",
-})
-_C_TIER_KINDS = frozenset({
-    "sensitive_file", "config", "config_disclosure",
-})
-_B_BASIS_KINDS = frozenset({
-    "same_principal_consistency", "login_negative_control",
-    "jwt_forged", "jwt_alg_none", "credential_login",
-})
-_C_BASIS_KINDS = frozenset({
-    "baseline_confidentiality", "ctf_flag",
-})
-DEFAULT_CTF_FLAG_REGEX = r"(?i)(?<![a-z0-9_.])(?:[a-z0-9_]{0,16}flag|ctf[a-z0-9_]{0,12})\{[^}\r\n]{4,128}\}"
-
-
 def authz_force_human_enabled() -> bool:
-    """A 档语义/业务越权强制人工早转交开关（默认开启；FX_AUTHZ_FORCE_HUMAN=0 关闭）。"""
     return os.environ.get("FX_AUTHZ_FORCE_HUMAN", "1") != "0"
 
-
-_CTF_B64_CHUNK_RE = re.compile(r"\b[A-Za-z0-9+/_-]{16,4096}={0,2}\b")
-
-
 def detect_ctf_flag(evidence_body, *, profile=None, flag_regex=None):
-    """仅在 --profile ctf 下按配置正则检测目标旗帜（blackbox 档永不触发；支持 php://filter 等 Base64 载荷解码检测）。"""
-    if str(profile or "").strip().lower() != "ctf":
-        return None
-    if not isinstance(evidence_body, str) or not evidence_body:
+    """仅在 --profile ctf 下按配置正则检测目标旗帜（支持 Base64 载荷解码检测）。"""
+    if str(profile or "").strip().lower() != "ctf" or not isinstance(evidence_body, str) or not evidence_body:
         return None
     pat = str(flag_regex or DEFAULT_CTF_FLAG_REGEX).strip()
     if not pat:
@@ -190,125 +90,74 @@ def detect_ctf_flag(evidence_body, *, profile=None, flag_regex=None):
         rx = re.compile(pat)
     except re.error:
         return None
-    m = rx.search(evidence_body)
-    if m:
+    if m := rx.search(evidence_body):
         return m.group(0)
     checked = 0
     for bm in _CTF_B64_CHUNK_RE.finditer(evidence_body):
         if checked >= 8:
             break
-        tok = bm.group(0)
-        norm = tok.replace("-", "+").replace("_", "/")
+        norm = bm.group(0).replace("-", "+").replace("_", "/")
         pad = (-len(norm)) % 4
         if pad == 3:
             continue
         checked += 1
         try:
             raw = base64.b64decode(norm + ("=" * pad), validate=False)
-        except Exception:                                         # noqa: BLE001
+        except Exception:  # noqa: BLE001
             continue
-        if not raw:
-            continue
-        txt = raw.decode("utf-8", "ignore")
-        if not txt:
-            continue
-        printable = sum(1 for ch in txt if ch.isprintable() or ch in "\r\n\t")
-        if printable / max(1, len(txt)) < 0.8:
-            continue
-        dm = rx.search(txt)
-        if dm:
-            return dm.group(0)
+        if raw and (txt := raw.decode("utf-8", "ignore")):
+            if sum(1 for ch in txt if ch.isprintable() or ch in "\r\n\t") / max(1, len(txt)) >= 0.8 and (dm := rx.search(txt)):
+                return dm.group(0)
     return None
 
-
 def _request_echoes_ctf_flag(flag_val: str, request_args=None, context=None) -> bool:
-    """排除请求入参自身携带后被服务端错误页/回显页原样反射的伪旗帜。"""
     if not isinstance(flag_val, str) or not flag_val:
         return False
     needles = {flag_val, flag_val.lower()}
     try:
-        b64_f = base64.b64encode(flag_val.encode("utf-8")).decode("ascii").rstrip("=")
-        if len(b64_f) >= 8:
+        if len(b64_f := base64.b64encode(flag_val.encode("utf-8")).decode("ascii").rstrip("=")) >= 8:
             needles.add(b64_f)
-    except Exception:                                             # noqa: BLE001
+    except Exception:  # noqa: BLE001
         pass
     blobs = []
     if request_args is not None:
         blobs.append(json.dumps(request_args, ensure_ascii=False) if isinstance(request_args, (dict, list)) else str(request_args))
-    if isinstance(context, dict) and isinstance(context.get("request"), dict):
-        req = context["request"]
-        for k in ("url", "body"):
-            if req.get(k) is not None:
-                blobs.append(str(req[k]))
+    if isinstance(context, dict) and isinstance(req := context.get("request"), dict):
+        blobs.extend(str(req[k]) for k in ("url", "body") if req.get(k) is not None)
         if isinstance(req.get("headers"), dict):
             blobs.append(json.dumps(req["headers"], ensure_ascii=False))
+    f_low = flag_val.lower()
     for blob in blobs:
         if not blob:
             continue
         low_b = blob.lower()
         try:
             unq_b = urllib.parse.unquote_plus(blob).lower()
-        except Exception:                                         # noqa: BLE001
+        except Exception:  # noqa: BLE001
             unq_b = low_b
-        if flag_val in blob or flag_val.lower() in low_b or flag_val.lower() in unq_b:
+        if flag_val in blob or f_low in low_b or f_low in unq_b or any(nd in blob for nd in needles if nd not in (flag_val, f_low)):
             return True
-        for nd in needles:
-            if nd != flag_val and nd != flag_val.lower() and nd in blob:
-                return True
     return False
 
-
 def _extract_body_head_from_result_head(result_head) -> str:
-    if not isinstance(result_head, str) or not result_head:
-        return ""
-    s = result_head.strip()
-    if not s:
-        return ""
-    if s.startswith("{"):
-        try:
-            obj = json.loads(s)
-            if isinstance(obj, dict):
-                bh = obj.get("body_head")
-                return bh if isinstance(bh, str) else ""
-        except (TypeError, ValueError):
-            m = re.search(r'"body_head"\s*:\s*"((?:[^"\\]|\\.)*)"', s)
-            if m:
-                try:
-                    return json.loads('"' + m.group(1) + '"')
-                except (TypeError, ValueError):
-                    return m.group(1)
-    return ""
-
+    return slot_asserts.scan_result_head_str(result_head, "body_head", allow_unterminated=True)
 
 def _detect_ctf_flag_in_context(evidence_body, *, context=None, request_args=None, result_head=None):
-    """在 --profile ctf 下扫描证据正文、响应正文、result_head.body_head 与响应头/Set-Cookie，排除请求自回显后返回首个匹配明文旗帜。"""
     ctx = context if isinstance(context, dict) else {}
-    profile = str(ctx.get("profile") or "").strip().lower()
-    if profile != "ctf":
+    if str(ctx.get("profile") or "").strip().lower() != "ctf":
         return None
-    flag_re = ctx.get("flag_regex")
     resp = ctx.get("response") if isinstance(ctx.get("response"), dict) else {}
-    candidates = []
-    if isinstance(evidence_body, str) and evidence_body:
-        candidates.append(evidence_body)
-    resp_body = resp.get("body")
-    if isinstance(resp_body, str) and resp_body and resp_body != evidence_body:
-        candidates.append(resp_body)
-    rh_body_head = _extract_body_head_from_result_head(result_head)
-    if rh_body_head and rh_body_head not in candidates:
-        candidates.append(rh_body_head)
-    resp_hdrs = resp.get("headers")
-    if isinstance(resp_hdrs, dict) and resp_hdrs:
+    candidates = [s for s in (evidence_body if isinstance(evidence_body, str) else "", resp.get("body") if isinstance(resp.get("body"), str) else "") if s]
+    if (rh_bh := _extract_body_head_from_result_head(result_head)) and rh_bh not in candidates:
+        candidates.append(rh_bh)
+    if isinstance(resp_hdrs := resp.get("headers"), dict) and resp_hdrs:
         candidates.append("\n".join(f"{k}: {v}" for k, v in resp_hdrs.items() if v is not None))
-    set_cks = resp.get("set_cookies")
-    if isinstance(set_cks, (list, tuple)) and set_cks:
+    if isinstance(set_cks := resp.get("set_cookies"), (list, tuple)) and set_cks:
         candidates.append("\n".join(json.dumps(c, ensure_ascii=False) if isinstance(c, dict) else str(c) for c in set_cks))
-    for blob in candidates:
-        hit = detect_ctf_flag(blob, profile="ctf", flag_regex=flag_re)
-        if hit and not _request_echoes_ctf_flag(hit, request_args=request_args, context=ctx):
+    for blob in dict.fromkeys(candidates):
+        if (hit := detect_ctf_flag(blob, profile="ctf", flag_regex=ctx.get("flag_regex"))) and not _request_echoes_ctf_flag(hit, request_args=request_args, context=ctx):
             return hit
     return None
-
 
 def classify_authz_lane(kind, *, verdict=None, context=None, evidence_body="", request_args=None, result_head=None) -> str:
     """单一真相源：按越权三档切分规则判定 A/B/C 档位。"""
@@ -317,136 +166,67 @@ def classify_authz_lane(kind, *, verdict=None, context=None, evidence_body="", r
     ctx = context if isinstance(context, dict) else {}
     prop = v.get("proposition") if isinstance(v.get("proposition"), dict) else {}
     exp = prop.get("expected") if isinstance(prop.get("expected"), dict) else {}
-    basis_kind = str(exp.get("basis_kind") or "").strip().lower()
-    exp_lane = str(exp.get("authz_lane") or "").strip()
-    reason = str(v.get("reason") or "")
-
-    # CTF 档命中旗帜正则一律归 C 档自证暴露
-    if _detect_ctf_flag_in_context(evidence_body, context=ctx, request_args=request_args, result_head=result_head):
+    basis_kind, exp_lane, reason = str(exp.get("basis_kind") or "").strip().lower(), str(exp.get("authz_lane") or "").strip(), str(v.get("reason") or "")
+    if _detect_ctf_flag_in_context(evidence_body, context=ctx, request_args=request_args, result_head=result_head) or basis_kind in _C_BASIS_KINDS:
         return AUTHZ_LANE_C
-
-    if basis_kind in _C_BASIS_KINDS:
-        return AUTHZ_LANE_C
-    if basis_kind in _B_BASIS_KINDS:
-        return AUTHZ_LANE_B
-
-    if k in _B_TIER_KINDS:
+    if basis_kind in _B_BASIS_KINDS or k in _B_TIER_KINDS:
         return AUTHZ_LANE_B
     if k in _C_TIER_KINDS:
         return AUTHZ_LANE_C
-
     if k in _A_TIER_KINDS or k == "unauth_access":
-        conf_a = ctx.get("confidentiality_assessment")
-        if isinstance(conf_a, dict) and conf_a.get("tier") == TIER_T3:
+        if isinstance(conf_a := ctx.get("confidentiality_assessment"), dict) and conf_a.get("tier") == TIER_T3:
             return AUTHZ_LANE_C
         if k == "unauth_access":
             if "伪造/无签名/提权令牌" in reason or "不可信绕过头" in reason:
                 return AUTHZ_LANE_B
             if "敏感凭据/私钥或隐私字段" in reason:
                 return AUTHZ_LANE_C
-            if (
-                str(exp.get("scope") or "").strip().lower() == "page_read"
-                or basis_kind == "resource_class"
-                or "管理界面" in reason
-                or isinstance(ctx.get("resource_class_observation"), dict)
-            ):
+            if str(exp.get("scope") or "").strip().lower() == "page_read" or basis_kind == "resource_class" or "管理界面" in reason or isinstance(ctx.get("resource_class_observation"), dict):
                 return AUTHZ_LANE_A
-            if evidence_body and _has_sensitive_unauth_body(evidence_body):
-                return AUTHZ_LANE_C
-            return AUTHZ_LANE_A
-        if k == "func_authz":
-            if "不可信绕过头" in reason or "客户端头" in reason and basis_kind == "same_principal_consistency":
-                return AUTHZ_LANE_B
-        if exp_lane in (AUTHZ_LANE_A, AUTHZ_LANE_B, AUTHZ_LANE_C):
-            return exp_lane
-        return AUTHZ_LANE_A
-
+            return AUTHZ_LANE_C if (evidence_body and _has_sensitive_unauth_body(evidence_body, context=ctx)) else AUTHZ_LANE_A
+        if k == "func_authz" and ("不可信绕过头" in reason or ("客户端头" in reason and basis_kind == "same_principal_consistency")):
+            return AUTHZ_LANE_B
+        return exp_lane if exp_lane in (AUTHZ_LANE_A, AUTHZ_LANE_B, AUTHZ_LANE_C) else AUTHZ_LANE_A
     return AUTHZ_LANE_TECH
-
 
 def apply_authz_force_human_cap(verdict, kind, *, context=None, evidence_body="", request_args=None, result_head=None):
     """不可绕过执行硬闸：标注 authz_lane，并在 FX_AUTHZ_FORCE_HUMAN=1 时将 A 档上限锁定为 T2。"""
     if not isinstance(verdict, dict):
         return verdict
-    lane = classify_authz_lane(
-        kind, verdict=verdict, context=context,
-        evidence_body=evidence_body, request_args=request_args, result_head=result_head,
-    )
+    lane = classify_authz_lane(kind, verdict=verdict, context=context, evidence_body=evidence_body, request_args=request_args, result_head=result_head)
     verdict["authz_lane"] = lane
-
     ctx = context if isinstance(context, dict) else {}
-    profile = str(ctx.get("profile") or "").strip().lower()
-    if profile == "ctf":
-        matched_flag = _detect_ctf_flag_in_context(
-            evidence_body, context=ctx, request_args=request_args, result_head=result_head,
-        )
-        if matched_flag:
-            verdict["ctf_flag_matched"] = True
-            verdict["ctf_flag_value"] = matched_flag
-            verdict["authz_lane"] = AUTHZ_LANE_C
+    if str(ctx.get("profile") or "").strip().lower() == "ctf":
+        if matched_flag := _detect_ctf_flag_in_context(evidence_body, context=ctx, request_args=request_args, result_head=result_head):
+            verdict["ctf_flag_matched"], verdict["ctf_flag_value"], verdict["authz_lane"] = True, matched_flag, AUTHZ_LANE_C
             lane = AUTHZ_LANE_C
             if verdict.get("tier") != TIER_T3:
-                verdict["tier"] = TIER_T3
-                verdict["passed"] = True
-                verdict["supported"] = True
-                verdict["terminal"] = True
-                verdict["missing"] = []
-                old_r = str(verdict.get("reason") or "").strip()
-                tag = "命中 CTF 旗帜正则（自证 C 档自动确认）"
-                verdict["reason"] = f"{old_r}；{tag}" if old_r else tag
+                old_r, tag = str(verdict.get("reason") or "").strip(), "命中 CTF 旗帜正则（自证 C 档自动确认）"
+                verdict.update(tier=TIER_T3, passed=True, supported=True, terminal=True, missing=[], reason=f"{old_r}；{tag}" if old_r else tag)
                 prop = verdict.get("proposition") if isinstance(verdict.get("proposition"), dict) else {}
-                prop["expected"] = {
-                    "decision": "deny",
-                    "basis_kind": "ctf_flag",
-                    "rule": "CTF 档位命中目标旗帜正则，自证高敏暴露",
-                    "rule_ref": "profile://ctf/flag-regex",
-                }
+                prop["expected"] = {"decision": "deny", "basis_kind": "ctf_flag", "rule": "CTF 档位命中目标旗帜正则，自证高敏暴露", "rule_ref": "profile://ctf/flag-regex"}
                 verdict["proposition"] = prop
-
-    if (
-        authz_force_human_enabled()
-        and lane == AUTHZ_LANE_A
-        and verdict.get("tier") == TIER_T3
-    ):
+    if authz_force_human_enabled() and lane == AUTHZ_LANE_A and verdict.get("tier") == TIER_T3:
         cap_msg = "A 档语义/业务越权强制人工早转交（FX_AUTHZ_FORCE_HUMAN=1），自动判定上限 T2，需人工确认后方可落 human_confirmed"
         prev_missing = [str(x) for x in (verdict.get("missing") or []) if str(x).strip()]
         if cap_msg not in prev_missing:
             prev_missing.insert(0, cap_msg)
-        verdict["raw_tier"] = TIER_T3
-        verdict["authz_capped_to_t2"] = True
-        verdict["tier"] = TIER_T2
-        verdict["passed"] = False
-        verdict["missing"] = prev_missing
+        verdict.update(raw_tier=TIER_T3, authz_capped_to_t2=True, tier=TIER_T2, passed=False, missing=prev_missing)
         prop = verdict.get("proposition") if isinstance(verdict.get("proposition"), dict) else {}
         if not prop.get("observed") and verdict.get("reason"):
             prop["observed"] = str(verdict["reason"])
         verdict["proposition"] = prop
     return verdict
 
-# tier → attempt.assert_state
-TIER_TO_ASSERT_STATE = {
-    TIER_T3: "passed",
-    TIER_T2: "likely",
-    TIER_T1: "insufficient_evidence",
-    TIER_EXPLAINED: "failed",
-    TIER_UNIMPLEMENTED: "not_evaluated",
-}
-
-
 def _proposition_from_context(context):
-    """从 AssertionContext 生成命题五元组；拿不到的字段留空/None，不猜。"""
     ctx = context if isinstance(context, dict) else {}
-    task = ctx.get("task") if isinstance(ctx.get("task"), dict) else {}
-    actor = ctx.get("actor") if isinstance(ctx.get("actor"), dict) else {}
-    req = ctx.get("request") if isinstance(ctx.get("request"), dict) else {}
+    task, actor, req = (ctx.get(k) if isinstance(ctx.get(k), dict) else {} for k in ("task", "actor", "request"))
     return {
         "principal": str(actor.get("identity_id") or "anonymous"),
         "action": str(req.get("method") or task.get("method") or "GET").upper(),
         "resource": str(req.get("url") or task.get("endpoint") or ""),
-        "expected": None,
-        "observed": "",
+        "expected": None, "observed": "",
     }
-
 
 def _merge_proposition(defaults, override):
     prop = dict(defaults)
@@ -456,109 +236,39 @@ def _merge_proposition(defaults, override):
                 prop[key] = override[key]
     return prop
 
-
-def _verdict(tier, *, reason, passed=None, supported=None, implemented=None,
-             terminal=True, proposition=None, missing=None, observation="",
-             state="assessed", kind=None):
-    """构造统一五档 verdict。
-
-    - T3: passed/supported/implemented 均为 True
-    - T2: passed=False，其余 True，且 missing 非空
-    - T1 / explained: passed=False，supported/implemented=True
-    - unimplemented: supported/implemented=False
-    - 内部错误: tier=None, terminal=False, state="error"
-    """
+def _verdict(tier, *, reason, passed=None, supported=None, implemented=None, terminal=True, proposition=None, missing=None, observation="", state="assessed", kind=None):
     if tier in VERDICT_TIERS:
-        supported = tier != TIER_UNIMPLEMENTED
-        implemented = tier != TIER_UNIMPLEMENTED
-        passed = tier == TIER_T3
+        supported = implemented = (tier != TIER_UNIMPLEMENTED)
+        passed = (tier == TIER_T3)
     prop = _merge_proposition(_proposition_from_context(None), proposition)
     if observation and not prop.get("observed"):
         prop["observed"] = str(observation)
     return {
-        "kind": kind,
-        "tier": tier,
-        "passed": bool(passed),
-        "supported": bool(supported),
-        "implemented": bool(implemented),
-        "terminal": bool(terminal),
-        "reason": str(reason or ""),
-        "proposition": prop,
-        "missing": [str(x) for x in (missing or []) if str(x).strip()],
-        "observation": str(observation or ""),
-        "state": state,
+        "kind": kind, "tier": tier, "passed": bool(passed), "supported": bool(supported), "implemented": bool(implemented),
+        "terminal": bool(terminal), "reason": str(reason or ""), "proposition": prop,
+        "missing": [str(x) for x in (missing or []) if str(x).strip()], "observation": str(observation or ""), "state": state,
     }
 
-
-def _tier_hint(tier, missing=None, observation="", proposition=None):
-    """附加提示字典：携带等级、缺项与观察（可选命题），不改变三元组形状。"""
-    hint = {
-        "tier": tier,
-        "missing": list(missing or []),
-        "observed": str(observation or ""),
-    }
-    if isinstance(proposition, dict) and proposition:
-        hint["proposition"] = dict(proposition)
-    return hint
-
+_tier_hint = slot_asserts.tier_hint
 
 def _explained_hint(observation=""):
     return _tier_hint(TIER_EXPLAINED, [], observation)
 
-
 def _authorization_basis_detail(context):
-    """显式授权依据的结构化形态：规则原文、规则引用、预期决定。
-
-    没有这个字段时，跨租户/跨属主只能到 T2 —— 集合归属本身不等于
-    “某条规则覆盖了这次操作”。该字段由调用方在拿到可核对的规则后填入。
-    真值标签（ground_truth）禁止充当政策引用。
-    """
-    ctx = context if isinstance(context, dict) else {}
-    basis = ctx.get("authorization_basis")
-    if isinstance(basis, dict):
-        # baseline_confidentiality 走保密性专属评估路径，不绕过数据分级判 T3。
-        if str(basis.get("kind") or basis.get("basis_kind") or "").strip() == "baseline_confidentiality":
-            return {}
-        rule = basis.get("text")
-        if basis.get("applies") is True and isinstance(rule, str) and rule.strip():
-            ref = (basis.get("rule_ref") or basis.get("ref")
-                   or basis.get("source"))
-            ref_str = str(ref).strip() if isinstance(ref, str) and ref.strip() else None
-            if ref_str and confidentiality._GT_FORBIDDEN_RE.search(ref_str):
-                return {}
-            if confidentiality._GT_FORBIDDEN_RE.search(rule):
-                return {}
-            decision = str(basis.get("decision") or "").strip().lower()
-            out = {
-                "text": rule.strip(),
-                "rule_ref": ref_str,
-                "decision": decision if decision in ("deny", "allow") else None,
-            }
-            if isinstance(basis.get("basis_kind"), str) and basis["basis_kind"].strip():
-                out["basis_kind"] = basis["basis_kind"].strip()
-            return out
-    return {}
-
+    return slot_asserts._extract_explicit_basis(context, require_ref=False, allow_rule_key=False) or {}
 
 _confidentiality_baseline_from = slot_asserts._extract_conf_baseline
 
-
 def _delegation_from(context):
-    if not isinstance(context, dict):
-        return None
-    val = context.get("delegation")
-    return val if isinstance(val, dict) else None
-
+    return context["delegation"] if isinstance(context, dict) and isinstance(context.get("delegation"), dict) else None
 
 def _actor_for_confidentiality(context, viewer):
-    """汇总保密性评估所需的接收者主体信息（兼容仅传 viewer 或标准 actor）。"""
     ctx = context if isinstance(context, dict) else {}
     actor = dict(ctx.get("actor") or {}) if isinstance(ctx.get("actor"), dict) else {}
     v = viewer if isinstance(viewer, dict) else {}
     claims = v.get("claims") if isinstance(v.get("claims"), dict) else {}
     if not actor.get("identity_id") and v.get("identity_id"):
-        actor["identity_id"] = v["identity_id"]
-        actor["is_anonymous"] = str(v["identity_id"]) == "anonymous"
+        actor["identity_id"], actor["is_anonymous"] = v["identity_id"], (str(v["identity_id"]) == "anonymous")
     if not actor.get("role"):
         actor["role"] = v.get("role") or claims.get("role")
     if not actor.get("team"):
@@ -569,9 +279,7 @@ def _actor_for_confidentiality(context, viewer):
     actor.setdefault("is_anonymous", actor["identity_id"] == "anonymous")
     return actor
 
-
 def _record_is_self_owner(item, owner, me, viewer, my_team):
-    """判断记录属主是否即执行者本人（含无 email claim 时本人邮箱前缀 + 无租户冲突）。"""
     if not owner or not me:
         return False
     owner_key, owner_val = owner
@@ -581,981 +289,474 @@ def _record_is_self_owner(item, owner, me, viewer, my_team):
         claims = (viewer or {}).get("claims") if isinstance(viewer, dict) else {}
         if isinstance(claims, dict) and claims.get("email"):
             return False
-        item_team = _item_team(item)
-        if my_team and item_team and item_team != my_team:
+        if my_team and (item_team := _item_team(item)) and item_team != my_team:
             return False
         local_part = owner_val.split("@", 1)[0].strip().lower()
         if local_part == str(me).strip().lower():
-            for alias_k in ("profile", "username", "name"):
-                av = item.get(alias_k)
-                if isinstance(av, str) and av.strip() and av.strip().lower() != local_part:
-                    return False
-            return True
+            return not any(isinstance(av := item.get(ak), str) and av.strip() and av.strip().lower() != local_part for ak in ("profile", "username", "name"))
     return False
 
-
 def _apply_confidentiality_on_record(record, owner_val, is_same_owner, context, viewer, conflicts):
-    """执行数据保密性三层分离评估并挂入 context['confidentiality_assessment']。"""
     baseline = _confidentiality_baseline_from(context)
-    raw_obs, field_cls = confidentiality.scan_record(record)
-    actor = _actor_for_confidentiality(context, viewer)
     res_ref = record.get("ref") if isinstance(record, dict) and isinstance(record.get("ref"), str) else "$"
-    assessment = confidentiality.evaluate_confidentiality(
-        raw_obs,
-        field_cls,
-        actor,
-        record_owner=owner_val,
-        is_same_owner=is_same_owner,
-        delegation=_delegation_from(context),
-        baseline=baseline,
-        conflicts=conflicts,
-        resource_ref=res_ref,
+    assessment = slot_asserts.eval_record_confidentiality(
+        record, _actor_for_confidentiality(context, viewer), ctx=context, record_owner=owner_val,
+        is_same_owner=is_same_owner, delegation=_delegation_from(context), baseline=baseline, conflicts=conflicts, resource_ref=res_ref,
     )
-    if isinstance(context, dict):
-        context["confidentiality_assessment"] = assessment
     return assessment, baseline is not None
 
-
 def _confidentiality_verdict_tuple(assessment, *, basis_present=False):
-    """将保密性评估结果转换为 _assert_idor 兼容四元组（不泄露敏感原值）。"""
-    tier = assessment.get("tier")
-    observed = assessment.get("observed") or ""
-    reason = assessment.get("reason") or observed
-    expected = assessment.get("expected")
-    missing = list(assessment.get("missing") or [])
-    prop = {"expected": expected} if expected else {}
-    if tier == TIER_T3:
-        return True, reason, True, {"proposition": prop, "observed": observed}
-    if tier == TIER_EXPLAINED:
-        return False, reason, True, _explained_hint(observed)
-    if tier == TIER_T2:
-        return False, reason, True, _tier_hint(TIER_T2, missing or ["缺少适用的保密依据或接收者权限声明"], observed, prop or None)
-    return False, reason, True, _tier_hint(TIER_T1, [], observed, prop or None)
-
+    tier, observed = assessment.get("tier"), (assessment.get("observed") or "")
+    reason, expected = (assessment.get("reason") or observed), assessment.get("expected")
+    missing = list(assessment.get("missing") or []) or (["缺少适用的保密依据或接收者权限声明"] if tier == TIER_T2 else [])
+    return slot_asserts._verdict_tuple(tier, reason=reason, observed=observed, missing=missing, expected=expected if (tier != TIER_EXPLAINED and expected) else None)
 
 def _authorization_expected(basis):
-    return {
-        "decision": basis["decision"],
-        "rule": basis["text"],
-        "rule_ref": basis["rule_ref"],
-    }
-
+    return {"decision": basis["decision"], "rule": basis["text"], "rule_ref": basis["rule_ref"]}
 
 _AUTHORIZATION_DECISION_MISSING = "授权规则未给出可判定的预期决定"
 
-
 def _authorized_pass(reason, basis):
-    """对照授权规则的预期决定与已观察到的访问。"""
     expected = {"expected": _authorization_expected(basis)}
     if basis["decision"] == "deny":
         return True, reason, True, {"proposition": expected, "observed": reason}
     if basis["decision"] == "allow":
-        return False, reason, True, _tier_hint(TIER_EXPLAINED, observation=reason,
-                                               proposition=expected)
-    return False, reason, True, _tier_hint(TIER_T2, [_AUTHORIZATION_DECISION_MISSING],
-                                          reason, expected)
-
+        return False, reason, True, _tier_hint(TIER_EXPLAINED, observation=reason, proposition=expected)
+    return False, reason, True, _tier_hint(TIER_T2, [_AUTHORIZATION_DECISION_MISSING], reason, expected)
 
 def _config_expected(attributes, requirements):
-    """配置类命题：记录具体属性及其适用要求，不套用访问决定 deny。"""
     attrs = [str(a) for a in (attributes or ()) if str(a).strip()]
-    reqs = [str(r) for r in (requirements or ()) if str(r).strip()]
-    if not attrs:
-        return None
-    return {"attributes": attrs, "requirements": reqs}
-
+    return {"attributes": attrs, "requirements": [str(r) for r in (requirements or ()) if str(r).strip()]} if attrs else None
 
 def _legacy_triple_to_verdict(kind, res, *, implemented, proposition, context):
-    """将三元组（或四元组附加提示）适配为结构化 verdict。"""
     detail = None
     if isinstance(res, dict) and res.get("tier") in VERDICT_TIERS:
-        detail = res
-        ok = bool(res.get("passed"))
-        why = str(res.get("reason") or "")
-        data_ok = bool(res.get("supported", True))
+        detail, ok, why, data_ok = res, bool(res.get("passed")), str(res.get("reason") or ""), bool(res.get("supported", True))
     elif isinstance(res, (tuple, list)) and len(res) >= 2:
         ok, why = bool(res[0]), str(res[1] or "")
         data_ok = bool(res[2]) if len(res) >= 3 else True
-        if len(res) >= 4 and isinstance(res[3], dict):
-            detail = res[3]
+        detail = res[3] if len(res) >= 4 and isinstance(res[3], dict) else None
     else:
-        return _verdict(None, reason="断言返回值不是三元组或 verdict", passed=False,
-                        supported=False, implemented=implemented, terminal=False,
-                        proposition=proposition, state="error", kind=kind)
-
+        return _verdict(None, reason="断言返回值不是三元组或 verdict", passed=False, supported=False, implemented=implemented, terminal=False, proposition=proposition, state="error", kind=kind)
     if detail is not None and detail.get("tier") in VERDICT_TIERS:
         tier = detail["tier"]
-        missing = detail.get("missing")
-        if isinstance(missing, (list, tuple)):
-            missing = [value.strip() for value in missing
-                       if isinstance(value, str) and value.strip()]
-        else:
-            missing = []
+        raw_m = detail.get("missing")
+        missing = [v.strip() for v in raw_m if isinstance(v, str) and v.strip()] if isinstance(raw_m, (list, tuple)) else []
         observed = detail.get("observed") or detail.get("observation") or why
         if tier == TIER_T2 and not missing:
-            return _verdict(TIER_T1, reason=why + "（T2 缺少具体缺项，按 T1 处理）",
-                            proposition=proposition, observation=observed,
-                            missing=[], kind=kind)
-        merged_prop = _merge_proposition(proposition or {}, detail.get("proposition"))
-        return _verdict(tier, reason=detail.get("reason") or why,
-                        proposition=merged_prop, missing=missing,
-                        observation=observed,
-                        terminal=detail.get("terminal", True),
-                        state=detail.get("state") or "assessed", kind=kind)
-
+            return _verdict(TIER_T1, reason=why + "（T2 缺少具体缺项，按 T1 处理）", proposition=proposition, observation=observed, missing=[], kind=kind)
+        return _verdict(tier, reason=detail.get("reason") or why, proposition=_merge_proposition(proposition or {}, detail.get("proposition")),
+                        missing=missing, observation=observed, terminal=detail.get("terminal", True), state=detail.get("state") or "assessed", kind=kind)
     if ok and data_ok:
-        detail_prop = (detail or {}).get("proposition") if isinstance(detail, dict) else None
-        merged = _merge_proposition(proposition or {}, detail_prop)
-        observed = ((detail or {}).get("observed") or (detail or {}).get("observation")
-                    or why) if isinstance(detail, dict) else why
-        return _verdict(TIER_T3, reason=why, proposition=merged,
-                        observation=observed, kind=kind)
-    # 已实现判据返回 False 统一视为 T1（证据不足）；未实现仅由 kind 注册表决定。
-    return _verdict(TIER_T1, reason=why, proposition=proposition,
-                    observation=why, kind=kind)
+        d_dict = detail if isinstance(detail, dict) else {}
+        return _verdict(TIER_T3, reason=why, proposition=_merge_proposition(proposition or {}, d_dict.get("proposition")),
+                        observation=d_dict.get("observed") or d_dict.get("observation") or why, kind=kind)
+    return _verdict(TIER_T1, reason=why, proposition=proposition, observation=why, kind=kind)
 
-
-# 类型推断：推不出时返回 "unknown"（走未判定分支），越具体规则越靠前
 _KIND_RULES = [
-    ("idor",       r"idor|越权|属主|跨租户|跨用户|非本人|别人的|遍历\s*id|"
-                   r"other tenant|privilege escalation|owner\s*过滤|水平越权|"
-                   r"owner=|可读.*他人|读取.*他人|可直接读取.*文档|"
-                   r"缺.{0,6}归属校验|归属校验.{0,6}缺"),
-    ("sqli",       r"sql\s*注入|sql注入|sqlmap|union|盲注|sql syntax|mysqli|ORA-|"
-                   r"数据库报错|sql\s*injection|LIKE\s*子句|布尔恒真"),
-    ("file_read",  r"路径穿越|目录穿越|任意文件|读文件|file read|traversal|passwd|"
-                   r"\.\./|绝对路径.*读|读取.*文件"),
-    ("xss",        r"\bxss\b|跨站脚本|反射型|存储型|dom\s*xss|script\s*注入|"
-                   r"innerHTML|document\.cookie"),
-    ("ssrf",       r"\bssrf\b|服务端请求伪造|内网探测|指向内网|内网可达|"
-                   r"取回.*元数据|云元数据|metadata|fetch.*url|url.*参数.*内网"),
-    ("cmdi",       r"命令注入|command injection|\brce\b|代码执行|命令执行|shell"),
+    ("idor", r"idor|越权|属主|跨租户|跨用户|非本人|别人的|遍历\s*id|other tenant|privilege escalation|owner\s*过滤|水平越权|owner=|可读.*他人|读取.*他人|可直接读取.*文档|缺.{0,6}归属校验|归属校验.{0,6}缺"),
+    ("sqli", r"sql\s*注入|sql注入|sqlmap|union|盲注|sql syntax|mysqli|ORA-|数据库报错|sql\s*injection|LIKE\s*子句|布尔恒真"),
+    ("file_read", r"路径穿越|目录穿越|任意文件|读文件|file read|traversal|passwd|\.\./|绝对路径.*读|读取.*文件"),
+    ("xss", r"\bxss\b|跨站脚本|反射型|存储型|dom\s*xss|script\s*注入|innerHTML|document\.cookie"),
+    ("ssrf", r"\bssrf\b|服务端请求伪造|内网探测|指向内网|内网可达|取回.*元数据|云元数据|metadata|fetch.*url|url.*参数.*内网"),
+    ("cmdi", r"命令注入|command injection|\brce\b|代码执行|命令执行|shell"),
     ("unauth_access", r"未授权访问|unauth(?:orized)?\s*access"),
-    ("auth_bypass", r"认证绕过|身份认证|无鉴权|auth\s*bypass|weak password|弱口令|"
-                    r"自签|伪造.*令牌|alg[=\-_]?none|无签名|绕过.*校验|scope\s*校验|"
-                    r"未鉴权|无认证|无需认证|默认口令"),
-    ("cors",       r"\bcors\b|跨域|access-control-allow-origin|acao"),
-    ("component",  r"\bcve-\d{4}-\d+|过时组件|版本过旧|outdated|已知漏洞|版本泄露"),
-    ("config",     r"安全头|响应头|点击劫持|clickjack|x-frame|hsts|\bcsp\b|信息泄露|"
-                   r"明文返回|泄露.*密钥|硬编码|credentials?\s*泄露|配置泄露|debug/config|"
-                   r"口令哈希|pass_?hash|\bSSN\b|\bPII\b|批量泄露|敏感数据|"
-                   r"无需认证即返回|无鉴权.*返回|未鉴权.*泄露"),
+    ("auth_bypass", r"认证绕过|身份认证|无鉴权|auth\s*bypass|weak password|弱口令|自签|伪造.*令牌|alg[=\-_]?none|无签名|绕过.*校验|scope\s*校验|未鉴权|无认证|无需认证|默认口令"),
+    ("cors", r"\bcors\b|跨域|access-control-allow-origin|acao"),
+    ("component", r"\bcve-\d{4}-\d+|过时组件|版本过旧|outdated|已知漏洞|版本泄露"),
+    ("config", r"安全头|响应头|点击劫持|clickjack|x-frame|hsts|\bcsp\b|信息泄露|明文返回|泄露.*密钥|硬编码|credentials?\s*泄露|配置泄露|debug/config|口令哈希|pass_?hash|\bSSN\b|\bPII\b|批量泄露|敏感数据|无需认证即返回|无鉴权.*返回|未鉴权.*泄露"),
 ]
 
-
 def infer_kind(finding) -> str:
-    """从 finding 推断攻击类型（优先 attack 字段与标题，推不出返回 "unknown"）。"""
     if not isinstance(finding, dict):
         return "unknown"
-    atk = finding.get("attack")
-    if isinstance(atk, str):
-        atk_norm = atk.strip().lower()
-        if atk_norm in _ROUTER:
-            return atk_norm
+    if isinstance(atk := finding.get("attack"), str) and (atk_norm := atk.strip().lower()) in _ROUTER:
+        return atk_norm
     title = str(finding.get("title") or "")
-    if title:
+    for text in ([title] if title else []) + [" ".join(str(finding.get(k) or "") for k in ("title", "evidence", "impact", "description", "class")).lower()]:
         for kind, pat in _KIND_RULES:
-            if re.search(pat, title, re.I):
+            if re.search(pat, text, re.I):
                 return kind
-    blob = " ".join(str(finding.get(k) or "") for k in
-                    ("title", "evidence", "impact", "description", "class")).lower()
-    for kind, pat in _KIND_RULES:
-        if re.search(pat, blob, re.I):
-            return kind
     return "unknown"
 
-
-# 证据优选：优先选择 2xx 且与 finding 明确点名路径一致的审计调用
 def status_of(rec):
-    """从审计记录严格提取合法 3 位 HTTP 状态码（复用 slot_asserts.extract_audit_status 单一真相源）。"""
     st = slot_asserts.extract_audit_status(rec)
     return st if isinstance(st, int) and st >= 0 else None
 
-
-# 每类断言返回 (passed: bool, reason: str)，passed=False 仅表示证据不足以证实。
 _REJECT_STATUS = {401, 403, 407, 451}
-
 
 def _status_of(status):
     return status if isinstance(status, int) and not isinstance(status, bool) else None
 
+def _ok2xx(st):
+    return isinstance(st, int) and 200 <= st < 300
 
 def _args_payloads(args_text):
-    """从审计的 args 里抠出「攻击者实际发出去的字符串」。
-
-    返回候选 payload 列表。用于 XSS 反射比对、命令注入标记比对。
-    """
-    out = []
-    if isinstance(args_text, dict):
-        a = args_text
-    elif isinstance(args_text, str) and args_text:
-        try:
-            a = json.loads(args_text)
-        except Exception:                                        # noqa: BLE001
-            return out
-    else:
-        return out
+    a = args_text if isinstance(args_text, dict) else slot_asserts._safe_json(args_text)
     if not isinstance(a, dict):
-        return out
-    for k in ("data", "body"):
-        v = a.get(k)
-        if isinstance(v, str) and len(v) >= 4:
-            out.append(v)
-    u = a.get("url") or ""
-    if isinstance(u, str):
-        # URL 查询参数值须先 URL 解码再参与反射比对
+        return []
+    out = [v for k in ("data", "body") if isinstance(v := a.get(k), str) and len(v) >= 4]
+    if isinstance(u := a.get("url") or "", str):
         for m in re.finditer(r"[?&][^=]+=([^&#]{4,})", u):
             raw = m.group(1)
             out.append(raw)
             try:
-                dec = urllib.parse.unquote_plus(raw)
-                if dec != raw:
+                if (dec := urllib.parse.unquote_plus(raw)) != raw:
                     out.append(dec)
-            except Exception:                                    # noqa: BLE001
+            except Exception:  # noqa: BLE001
                 pass
     return out
 
+# 共享文件内容与命令输出特征表（供 file_read / cmdi / xxe 共用匹配器）
+_FILE_READ_PATTERNS = (
+    (r"root:x:0:0:", "/etc/passwd"),
+    (r"BEGIN (?:RSA |EC |OPENSSH |PGP )?PRIVATE KEY", "私钥"),
+    (r"\[(?:extensions|fonts|core)\]\s*$", "php.ini"),
+    (r"uid=\d+\([^)]+\)\s+gid=\d+", "命令/系统信息"),
+)
+_CMDI_OUTPUT_PATTERNS = (
+    (r"uid=\d+\([^)]*\)\s+gid=\d+", "id 命令输出"),
+    (r"^root:.*:0:0:", "/etc/passwd（cat 输出）"),
+    (r"Windows IP Configuration|Volume Serial Number", "Windows 命令输出"),
+    (r"total \d+\s*\n(?:[-dl][rwx-]{9}.*\n)+", "ls -l 输出"),
+)
+_FILE_CONTENT_PATTERNS = (
+    (r"root:x:0:0", "passwd 内容"),
+    (r"\[boot loader\]|\[fonts\]", "boot.ini / win.ini 内容"),
+    (r"daemon:x:\d+", "passwd 系统账号行"),
+    (r"<\?xml[^>]*\?><r>.*(root:|/bin/(ba)?sh)", "实体展开后的文件内容"),
+)
+
+def _match_content_sig(text, patterns, *, base_body=""):
+    for pat, what in patterns:
+        if re.search(pat, text, re.I | re.M) and not (base_body and re.search(pat, base_body, re.I | re.M)):
+            return what
+    return None
 
 def _assert_file_read(ev, args, status):
-    """文件读取：响应里必须有**目标文件的内容特征**。"""
     if not ev:
         return False, "无证据片段"
-    pats = [
-        (r"root:x:0:0:", "/etc/passwd"),
-        (r"BEGIN (?:RSA |EC |OPENSSH |PGP )?PRIVATE KEY", "私钥"),
-        (r"\[(?:extensions|fonts|core)\]\s*$", "php.ini"),
-        (r"uid=\d+\([^)]+\)\s+gid=\d+", "命令/系统信息"),
-    ]
-    for pat, what in pats:
-        if re.search(pat, ev, re.I | re.M):
-            return True, "响应含 %s 的特征" % what
-    return False, "响应里没有可见的目标文件内容特征"
+    hit = _match_content_sig(ev, _FILE_READ_PATTERNS)
+    return (True, "响应含 %s 的特征" % hit) if hit else (False, "响应里没有可见的目标文件内容特征")
 
+# 共享注入差分核查（受控计算标记回显差分 + 受控三点时延差分）
+def _check_computed_marker_diff(diff, ev, args, st, *, base_fallback="", min_len=8, require_input=False):
+    if not isinstance(diff, dict) or not diff:
+        return ""
+    base = diff.get("baseline") if isinstance(diff.get("baseline"), dict) else {}
+    inj = diff.get("injected") if isinstance(diff.get("injected"), dict) else {}
+    marker = str(diff.get("marker") or "").strip()
+    if len(marker) < min_len:
+        return ""
+    i_st = _status_of(inj.get("status", st))
+    if i_st is not None and not (200 <= i_st < 300):
+        return ""
+    req_lit = str(diff.get("raw_input") or args or "")
+    if require_input and not req_lit:
+        return ""
+    b_body, i_body = str(base.get("body") or base_fallback), str(inj.get("body") or ev or "")
+    return marker if (marker in i_body and marker not in b_body and marker not in req_lit and marker not in str(args or "")) else ""
 
-# 单记录可判定：SQLi 回显拼接自报 + 登录身份错配
-_SQLI_SELFREPORT_RE = re.compile(
-    r'"query"\s*:\s*"(?:[^"\\]|\\.)*?\bSELECT\b(?:[^"\\]|\\.)*?\bFROM\b'
-    r'(?:[^"\\]|\\.)*?"'                    # query 值本身要含 SELECT...FROM
-    r'[\s\S]{0,400}?"injected"\s*:\s*true',  # 同记录内紧跟 injected:true
-    re.I)
+def _check_three_point_timing_diff(diff, st, *, check_base_2xx=True):
+    if not isinstance(diff, dict) or not diff:
+        return None
+    base, inj, ctl = (diff.get(k) if isinstance(diff.get(k), dict) else {} for k in ("baseline", "injected", "control"))
+    b_ms, i_ms, c_ms, delay_ms = base.get("elapsed_ms"), inj.get("elapsed_ms"), ctl.get("elapsed_ms"), diff.get("delay_ms")
+    if not all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in (b_ms, i_ms, c_ms, delay_ms)):
+        return None
+    b_st, i_st, c_st = _status_of(base.get("status")), _status_of(inj.get("status", st)), _status_of(ctl.get("status"))
+    if delay_ms >= 1500 and i_ms >= b_ms + delay_ms * 0.8 and c_ms < b_ms + delay_ms * 0.4:
+        if (not check_base_2xx or b_st is None or 200 <= b_st < 300) and (i_st is None or 200 <= i_st < 300) and (c_st is None or 200 <= c_st < 300):
+            return b_ms, i_ms, c_ms
+    return None
 
-# 登录身份错配：仅在响应返回的身份字段与请求提交身份不一致时判定绕过。
-_LOGIN_INJECT_TRIGGER_RE = re.compile(
-    r"['\"]\s*(?:--|#|/\*|;|\bOR\b|\bAND\b|\bUNION\b)", re.I)
-_LOGIN_IDENTITY_RE = re.compile(
-    r'"(?:email|username)"\s*:\s*"([^"]+)"', re.I)
-
+_LOGIN_INJECT_TRIGGER_RE = re.compile(r"['\"]\s*(?:--|#|/\*|;|\bOR\b|\bAND\b|\bUNION\b)", re.I)
+_LOGIN_IDENTITY_RE = re.compile(r'"(?:email|username)"\s*:\s*"([^"]+)"', re.I)
 
 def _request_body_dict(args_text):
-    """从审计 args 里取请求体 JSON —— data/body 是**二次编码**的字符串。"""
-    try:
-        a = json.loads(args_text) if isinstance(args_text, str) else {}
-    except Exception:                                             # noqa: BLE001
-        return {}
+    a = slot_asserts._safe_json(args_text) if isinstance(args_text, str) else {}
     if not isinstance(a, dict):
         return {}
-    raw = a.get("data")
-    if raw is None:
-        raw = a.get("body")
+    raw = a.get("data") if a.get("data") is not None else a.get("body")
     if isinstance(raw, dict):
         return raw
-    if isinstance(raw, str) and raw.strip():
-        try:
-            d = json.loads(raw)
-        except Exception:                                         # noqa: BLE001
-            return {}
-        return d if isinstance(d, dict) else {}
-    return {}
+    d = slot_asserts._safe_json(raw) if isinstance(raw, str) else None
+    return d if isinstance(d, dict) else {}
 
-
-_SQLI_TRUE_PRED_RE = re.compile(
-    r"""(?:\bOR\b|\|\|)\s*(?:\(\s*)*(?:(['"])([A-Za-z0-9_]+)\1\s*=\s*\1\2(?:\1|(?![A-Za-z0-9_]))|(?<!['"A-Za-z0-9_])([A-Za-z0-9_]+)\b\s*=\s*(?!['"])\3(?![A-Za-z0-9_'"]))"""
-    r"""|(?:\bOR\b|\|\|)\s*(?:\(\s*)*\btrue\b""",
-    re.I,
-)
-_SQLI_FALSE_PRED_RE = re.compile(
-    r"""(?:\bAND\b|&&)\s*(?:\(\s*)*(?:(['"])([A-Za-z0-9_]+)\1\s*=\s*\1(?!\2(?:\1|(?![A-Za-z0-9_])))[A-Za-z0-9_]+(?:\1|(?![A-Za-z0-9_]))|(?<!['"A-Za-z0-9_])([A-Za-z0-9_]+)\b\s*=\s*(?!['"])(?!\3(?![A-Za-z0-9_'"]))[A-Za-z0-9_]+(?![A-Za-z0-9_'"]))"""
-    r"""|(?:\bAND\b|&&)\s*(?:\(\s*)*\bfalse\b""",
-    re.I,
-)
-_SQLI_BOOL_TAUTOLOGY_RE = re.compile(
-    r"""(?:\b(?:OR|AND)\b|\|\||&&)\s*(?:\(\s*)*(?:(['"])([A-Za-z0-9_]+)\1\s*=\s*\1\2(?:\1|(?![A-Za-z0-9_]))|(?<!['"A-Za-z0-9_])([A-Za-z0-9_]+)\b\s*=\s*(?!['"])\3(?![A-Za-z0-9_'"]))"""
-    r"""|(?:\b(?:OR|AND)\b|\|\||&&)\s*(?:\(\s*)*\btrue\b""",
-    re.I,
-)
-_SQLI_BOOL_CONTRADICTION_RE = re.compile(
-    r"""(?:\b(?:OR|AND)\b|\|\||&&)\s*(?:\(\s*)*(?:(['"])([A-Za-z0-9_]+)\1\s*=\s*\1(?!\2(?:\1|(?![A-Za-z0-9_])))[A-Za-z0-9_]+(?:\1|(?![A-Za-z0-9_]))|(?<!['"A-Za-z0-9_])([A-Za-z0-9_]+)\b\s*=\s*(?!['"])(?!\3(?![A-Za-z0-9_'"]))[A-Za-z0-9_]+(?![A-Za-z0-9_'"]))"""
-    r"""|(?:\b(?:OR|AND)\b|\|\||&&)\s*(?:\(\s*)*\bfalse\b""",
-    re.I,
-)
-
+_SQLI_TRUE_EQ = r"""(?:(['"])([A-Za-z0-9_]+)\1\s*=\s*\1\2(?:\1|(?![A-Za-z0-9_]))|(?<!['"A-Za-z0-9_])([A-Za-z0-9_]+)\b\s*=\s*(?!['"])\3(?![A-Za-z0-9_'"]))"""
+_SQLI_FALSE_EQ = r"""(?:(['"])([A-Za-z0-9_]+)\1\s*=\s*\1(?!\2(?:\1|(?![A-Za-z0-9_])))[A-Za-z0-9_]+(?:\1|(?![A-Za-z0-9_]))|(?<!['"A-Za-z0-9_])([A-Za-z0-9_]+)\b\s*=\s*(?!['"])(?!\3(?![A-Za-z0-9_'"]))[A-Za-z0-9_]+(?![A-Za-z0-9_'"]))"""
+_SQLI_TRUE_PRED_RE = re.compile(rf"(?:\bOR\b|\|\|)\s*(?:\(\s*)*{_SQLI_TRUE_EQ}|(?:\bOR\b|\|\|)\s*(?:\(\s*)*\btrue\b", re.I)
+_SQLI_FALSE_PRED_RE = re.compile(rf"(?:\bAND\b|&&)\s*(?:\(\s*)*{_SQLI_FALSE_EQ}|(?:\bAND\b|&&)\s*(?:\(\s*)*\bfalse\b", re.I)
+_SQLI_BOOL_TAUTOLOGY_RE = re.compile(rf"(?:\b(?:OR|AND)\b|\|\||&&)\s*(?:\(\s*)*{_SQLI_TRUE_EQ}|(?:\b(?:OR|AND)\b|\|\||&&)\s*(?:\(\s*)*\btrue\b", re.I)
+_SQLI_BOOL_CONTRADICTION_RE = re.compile(rf"(?:\b(?:OR|AND)\b|\|\||&&)\s*(?:\(\s*)*{_SQLI_FALSE_EQ}|(?:\b(?:OR|AND)\b|\|\||&&)\s*(?:\(\s*)*\bfalse\b", re.I)
 
 def _norm_bool_template(body_text: str, probe_val: str = "") -> str:
-    """剥离输入值原样/HTML转义/URL编码回显并归一空白，提取纯服务端响应骨架。"""
     if not isinstance(body_text, str):
         return ""
     out = body_text
     if isinstance(probe_val, str) and len(probe_val) >= 2:
-        cands = (
-            probe_val,
-            html.escape(probe_val, quote=True),
-            html.escape(probe_val, quote=False),
-            urllib.parse.quote(probe_val, safe=""),
-            urllib.parse.quote_plus(probe_val),
-        )
-        for cand in dict.fromkeys(cands):
+        for cand in dict.fromkeys((probe_val, html.escape(probe_val, quote=True), html.escape(probe_val, quote=False), urllib.parse.quote(probe_val, safe=""), urllib.parse.quote_plus(probe_val))):
             if isinstance(cand, str) and len(cand) >= 2:
                 out = out.replace(cand, "<ECHO>")
     return re.sub(r"\s+", " ", out).strip()
+
+def _dual_algebraic_preds_ok(t1_v, f1_v, t2_v, f2_v, *, verified=False, require_or=False):
+    vals = (t1_v, f1_v, t2_v, f2_v)
+    distinct = (not any(vals) and verified) if not require_or else False
+    if not distinct:
+        distinct = all(vals) and t1_v != f1_v and t2_v != f2_v and t1_v != t2_v and f1_v != f2_v and (not require_or or len(set(vals)) == 4)
+    if not distinct or (require_or and not all(re.search(r"\bOR\b|\|\|", v, re.I) for v in vals)):
+        return False
+    return verified or (bool(_SQLI_BOOL_TAUTOLOGY_RE.search(t1_v)) and bool(_SQLI_BOOL_TAUTOLOGY_RE.search(t2_v))
+                        and bool(_SQLI_BOOL_CONTRADICTION_RE.search(f1_v)) and bool(_SQLI_BOOL_CONTRADICTION_RE.search(f2_v)))
+
 _ACTIVE_UPLOAD_EXT_RE = re.compile(r"\.(?:html?|xhtml|svg|shtml|xml)\Z", re.I)
 _ACTIVE_UPLOAD_MIME_RE = re.compile(r"\A\s*(?:text/html|application/xhtml\+xml|image/svg\+xml)\b", re.I)
+_SQL_ERR_PATTERNS = (
+    (r"you have an error in your sql syntax", "MySQL 语法错误"),
+    (r"warning:\s*mysqli?_", "PHP MySQL 报错"),
+    (r"unclosed quotation mark", "MSSQL 引号未闭合"),
+    (r"ORA-\d{5}", "Oracle 错误码"),
+    (r"SQLITE_ERROR|sqlite3?\.\w+Error", "SQLite 错误"),
+    (r"PostgreSQL.*ERROR|pg_query", "PostgreSQL 错误"),
+    (r"SQLSTATE\[", "SQLSTATE 错误"),
+)
 
+def _sqli_volume(entry):
+    body = entry.get("body") if isinstance(entry, dict) else None
+    if not isinstance(body, str):
+        return None
+    try:
+        obj = json.loads(body)
+    except (ValueError, TypeError):
+        return len(body)
+    if isinstance(obj, list):
+        return len(obj)
+    if isinstance(obj, dict):
+        for key in ("items", "results", "data", "rows", "articles", "entries", "records", "hits", "matches"):
+            value = obj.get(key)
+            if isinstance(value, list):
+                return len(value)
+            if isinstance(value, dict):
+                for inner in ("hits", "items", "rows", "records"):
+                    if isinstance(value.get(inner), list):
+                        return len(value[inner])
+    return None
 
 def _assert_sqli(ev, args, status, context=None):
-    """SQL 注入：必须有**数据库报错**或可辨识的注入效果。"""
-    _has_diff_ctx = isinstance(context, dict) and isinstance(context.get("differential"), dict) and bool(context.get("differential"))
-    if not ev and not _has_diff_ctx:
+    """SQL 注入：必须有数据库报错或可辨识的注入差分效果。"""
+    ctx_d = context if isinstance(context, dict) else {}
+    diff = ctx_d.get("differential") if isinstance(ctx_d.get("differential"), dict) else {}
+    if not ev and not diff:
         return False, "无证据片段"
     ev = str(ev or "")
-    err_pats = [
-        (r"you have an error in your sql syntax", "MySQL 语法错误"),
-        (r"warning:\s*mysqli?_", "PHP MySQL 报错"),
-        (r"unclosed quotation mark", "MSSQL 引号未闭合"),
-        (r"ORA-\d{5}", "Oracle 错误码"),
-        (r"SQLITE_ERROR|sqlite3?\.\w+Error", "SQLite 错误"),
-        (r"PostgreSQL.*ERROR|pg_query", "PostgreSQL 错误"),
-        (r"SQLSTATE\[", "SQLSTATE 错误"),
-    ]
-    for pat, what in err_pats:
+    for pat, what in _SQL_ERR_PATTERNS:
         if re.search(pat, ev, re.I):
             return True, "响应含 %s" % what
-
     st = _status_of(status)
-
-    # ① 自报式 SQLi：须为 status==200，避免 WAF/校验错误页误报
-    if (st is None or st == 200) and _SQLI_SELFREPORT_RE.search(ev):
-        return (True,
-                "响应体自报 SQL 语句（含 SELECT...FROM）与 injected:true "
-                "绑定出现 —— 自证布尔/联合注入生效")
-
-    # ② 跨身份登录绕过（单条记录无法区分同身份注释截断与正常口令）
     if st == 200:
-        _body = _request_body_dict(args)
-        _req = _body.get("email") or _body.get("username") or _body.get("user")
-        if isinstance(_req, str) and _req:
-            _m = _LOGIN_INJECT_TRIGGER_RE.search(_req)
-            if _m:
-                intended = _req[:_m.start()].strip()
-                _ma = _LOGIN_IDENTITY_RE.search(ev)
-                if (intended and _ma
-                        and _ma.group(1).lower() != intended.lower()):
-                    return (True,
-                            "请求以 %r 身份提交（含注入 token），但响应以 %r "
-                            "身份登入 —— 跨身份登录绕过"
-                            % (intended, _ma.group(1)))
+        body_d = _request_body_dict(args)
+        req_id = body_d.get("email") or body_d.get("username") or body_d.get("user")
+        if isinstance(req_id, str) and req_id and (m_trig := _LOGIN_INJECT_TRIGGER_RE.search(req_id)):
+            intended = req_id[:m_trig.start()].strip()
+            if intended and (ma := _LOGIN_IDENTITY_RE.search(ev)) and ma.group(1).lower() != intended.lower():
+                return True, "请求以 %r 身份提交（含注入 token），但响应以 %r 身份登入 —— 跨身份登录绕过" % (intended, ma.group(1))
 
-    # ④ 布尔盲注差分判据：真值分支须严格高于基线与假值对照，且假值对照回到基线附近。
-    _ctx_d = context if isinstance(context, dict) else {}
-    _raw_diff = _ctx_d.get("differential")
-    diff = _raw_diff if isinstance(_raw_diff, dict) else {}
-    base = diff["baseline"] if isinstance(diff.get("baseline"), dict) else {}
-    inj = diff["injected"] if isinstance(diff.get("injected"), dict) else {}
-    ctl = diff["control"] if isinstance(diff.get("control"), dict) else {}
+    base, inj, ctl = (diff[k] if isinstance(diff.get(k), dict) else {} for k in ("baseline", "injected", "control"))
+    p_name = str(diff.get("param") or "").strip() or "注入参数"
 
-    def _volume(entry):
-        """一条观测的"量"：优先数组长度，其次正文长度分档。"""
-        body = entry.get("body")
-        if not isinstance(body, str):
-            return None
-        try:
-            obj = json.loads(body)
-        except (ValueError, TypeError):
-            return len(body)
-        if isinstance(obj, list):
-            return len(obj)
-        if isinstance(obj, dict):
-            for key in ("items", "results", "data", "rows", "articles",
-                        "entries", "records", "hits", "matches"):
-                value = obj.get(key)
-                if isinstance(value, list):
-                    return len(value)
-                if isinstance(value, dict):
-                    for inner in ("hits", "items", "rows", "records"):
-                        if isinstance(value.get(inner), list):
-                            return len(value[inner])
-        return None
-
-    v_base = _volume(base) if base else None
-    v_inj = _volume(inj) if inj else None
-    v_ctl = _volume(ctl) if ctl else None
-
-    def _ok2xx(status):
-        # 缺失状态码（None）不得视为成功，仅接受合法 2xx
-        return isinstance(status, int) and 200 <= status < 300
-
-    # ── ④a 状态码 / 登录门禁布尔差分（固定兄弟字段/假口令下 401/失败 → 2xx/会话3xx → 401/失败）──
     if base and inj and ctl and diff.get("same_sibling_fields") is not False:
-        b_st = _status_of(base.get("status"))
-        i_st = _status_of(inj.get("status"))
-        c_st = _status_of(ctl.get("status"))
-        b_txt = str(base.get("body") or "")
-        i_txt = str(inj.get("body") or "")
-        c_txt = str(ctl.get("body") or "")
-        b_val = str(base.get("value") or "")
-        i_val = str(inj.get("value") or "")
-        c_val = str(ctl.get("value") or "")
-        pred_ok = (
-            bool(diff.get("boolean_pair_verified"))
-            or (
-                bool(i_val and c_val)
-                and not _SQLI_TRUE_PRED_RE.search(b_val)
-                and not _SQLI_FALSE_PRED_RE.search(b_val)
-                and bool(_SQLI_TRUE_PRED_RE.search(i_val))
-                and bool(_SQLI_FALSE_PRED_RE.search(c_val))
-            )
+        b_st, i_st, c_st = _status_of(base.get("status")), _status_of(inj.get("status")), _status_of(ctl.get("status"))
+        b_txt, i_txt, c_txt = str(base.get("body") or ""), str(inj.get("body") or ""), str(ctl.get("body") or "")
+        b_val, i_val, c_val = str(base.get("value") or ""), str(inj.get("value") or ""), str(ctl.get("value") or "")
+        pred_ok = bool(diff.get("boolean_pair_verified")) or (
+            bool(i_val and c_val) and not _SQLI_TRUE_PRED_RE.search(b_val) and not _SQLI_FALSE_PRED_RE.search(b_val)
+            and bool(_SQLI_TRUE_PRED_RE.search(i_val)) and bool(_SQLI_FALSE_PRED_RE.search(c_val))
         )
-        b_denied = (
-            (b_st in (400, 401, 403) and not (b_st == 403 and _SSRF_WAF_BLOCK_RE.search(b_txt)))
-            or (_ok2xx(b_st) and bool(_LOGIN_FAILURE_BODY_RE.search(b_txt)))
-        )
-        c_denied = (
-            (c_st in (400, 401, 403) and not (c_st == 403 and _SSRF_WAF_BLOCK_RE.search(c_txt)))
-            or (_ok2xx(c_st) and bool(_LOGIN_FAILURE_BODY_RE.search(c_txt)))
-        )
-        i_ct = str(inj.get("content_type") or _response_content_type(_ctx_d) or "")
-        i_usable_2xx = (
-            _ok2xx(i_st)
-            and bool(i_txt.strip())
-            and not _LOGIN_FAILURE_BODY_RE.search(i_txt)
-            and i_txt.strip() != b_txt.strip()
-            and i_txt.strip() != c_txt.strip()
-            and auth_content_usable(i_txt, i_ct)[0]
-        )
+        b_denied = (b_st in (400, 401, 403) and not (b_st == 403 and _SSRF_WAF_BLOCK_RE.search(b_txt))) or (_ok2xx(b_st) and bool(_LOGIN_FAILURE_BODY_RE.search(b_txt)))
+        c_denied = (c_st in (400, 401, 403) and not (c_st == 403 and _SSRF_WAF_BLOCK_RE.search(c_txt))) or (_ok2xx(c_st) and bool(_LOGIN_FAILURE_BODY_RE.search(c_txt)))
+        i_ct = str(inj.get("content_type") or _response_content_type(ctx_d) or "")
+        i_usable_2xx = _ok2xx(i_st) and bool(i_txt.strip()) and not _LOGIN_FAILURE_BODY_RE.search(i_txt) and i_txt.strip() not in (b_txt.strip(), c_txt.strip()) and auth_content_usable(i_txt, i_ct)[0]
         i_hdrs = inj.get("headers") if isinstance(inj.get("headers"), dict) else {}
         i_loc = str(i_hdrs.get("location") or i_hdrs.get("Location") or "").strip()
-        i_has_sess_cookie = bool(inj.get("issued_session_cookie"))
-        i_sess_3xx = (
-            i_st in (301, 302, 303, 307, 308)
-            and i_has_sess_cookie
-            and bool(i_loc)
-            and not re.search(r"(?:^|/)(?:login|signin|auth|error)(?:[/?#]|$)", i_loc, re.I)
-        )
+        i_sess_3xx = i_st in (301, 302, 303, 307, 308) and bool(inj.get("issued_session_cookie")) and bool(i_loc) and not re.search(r"(?:^|/)(?:login|signin|auth|error)(?:[/?#]|$)", i_loc, re.I)
         if pred_ok and b_denied and c_denied and (i_usable_2xx or i_sess_3xx):
-            p_name = str(diff.get("param") or "").strip() or "注入参数"
-            return (
-                True,
-                "布尔差分成立：固定同组其余字段下，基线（HTTP %s）与假值对照（HTTP %s）均被拒绝，"
-                "真值布尔谓词（%s）返回 HTTP %s 有效业务响应"
-                % (b_st, c_st, p_name, i_st),
-            )
+            return True, "布尔差分成立：固定同组其余字段下，基线（HTTP %s）与假值对照（HTTP %s）均被拒绝，真值布尔谓词（%s）返回 HTTP %s 有效业务响应" % (b_st, c_st, p_name, i_st)
 
-    # ── ④c 对称双代数对二元等价类布尔差分判据（不假设真值比假值更长）────────────
-    inj2 = diff["injected2"] if isinstance(diff.get("injected2"), dict) else {}
-    ctl2 = diff["control2"] if isinstance(diff.get("control2"), dict) else {}
-    valid_base = diff["valid_base"] if isinstance(diff.get("valid_base"), dict) else {}
-    _dual_fail_triple = None
+    inj2, ctl2, valid_base = (diff[k] if isinstance(diff.get(k), dict) else {} for k in ("injected2", "control2", "valid_base"))
+    dual_fail = None
     if inj and ctl and inj2 and ctl2 and diff.get("same_sibling_fields") is not False:
-        _quad = (("injected", inj), ("control", ctl), ("injected2", inj2), ("control2", ctl2))
-        _quad_bad = [n for n, e in _quad if not _ok2xx(_status_of(e.get("status")))]
-        if _quad_bad:
-            _dual_fail_triple = (
-                False,
-                "双代数对布尔差分中 %s 不是 2xx，不能作等价类对照" % "/".join(_quad_bad),
-                False,
-            )
-        elif any(_SSRF_WAF_BLOCK_RE.search(str(e.get("body") or "")) for _, e in _quad):
-            _dual_fail_triple = (
-                False,
-                "双代数对布尔差分包含 WAF 拦截页响应，不能作业务等价类对照",
-                False,
-            )
+        quad = (("injected", inj), ("control", ctl), ("injected2", inj2), ("control2", ctl2))
+        if quad_bad := [n for n, e in quad if not _ok2xx(_status_of(e.get("status")))]:
+            dual_fail = (False, "双代数对布尔差分中 %s 不是 2xx，不能作等价类对照" % "/".join(quad_bad), False)
+        elif any(_SSRF_WAF_BLOCK_RE.search(str(e.get("body") or "")) for _, e in quad):
+            dual_fail = (False, "双代数对布尔差分包含 WAF 拦截页响应，不能作业务等价类对照", False)
         elif not valid_base and not base:
-            _dual_fail_triple = (
-                False,
-                "双代数对布尔差分缺少未注入基线对照（baseline / valid_base）",
-                False,
-            )
+            dual_fail = (False, "双代数对布尔差分缺少未注入基线对照（baseline / valid_base）", False)
         else:
-            t1_v = str(inj.get("value") or "")
-            f1_v = str(ctl.get("value") or "")
-            t2_v = str(inj2.get("value") or "")
-            f2_v = str(ctl2.get("value") or "")
-            _has_vals = any((t1_v, f1_v, t2_v, f2_v))
-            _distinct_pairs = (
-                (not _has_vals and diff.get("dual_boolean_pair_verified") is True)
-                or (
-                    bool(t1_v and f1_v and t2_v and f2_v)
-                    and t1_v != f1_v
-                    and t2_v != f2_v
-                    and t1_v != t2_v
-                    and f1_v != f2_v
-                )
-            )
-            _preds_valid = (
-                diff.get("dual_boolean_pair_verified") is True
-                or (
-                    bool(_SQLI_BOOL_TAUTOLOGY_RE.search(t1_v))
-                    and bool(_SQLI_BOOL_TAUTOLOGY_RE.search(t2_v))
-                    and bool(_SQLI_BOOL_CONTRADICTION_RE.search(f1_v))
-                    and bool(_SQLI_BOOL_CONTRADICTION_RE.search(f2_v))
-                )
-            )
-            if not _distinct_pairs or not _preds_valid:
-                _dual_fail_triple = (
-                    False,
-                    "双代数对布尔差分缺少两组独立合法的恒真/恒假谓词对",
-                    False,
-                )
+            t1_v, f1_v, t2_v, f2_v = (str(e.get("value") or "") for _, e in quad)
+            if not _dual_algebraic_preds_ok(t1_v, f1_v, t2_v, f2_v, verified=diff.get("dual_boolean_pair_verified") is True):
+                dual_fail = (False, "双代数对布尔差分缺少两组独立合法的恒真/恒假谓词对", False)
             else:
-                nt1 = _norm_bool_template(str(inj.get("body") or ""), t1_v)
-                nf1 = _norm_bool_template(str(ctl.get("body") or ""), f1_v)
-                nt2 = _norm_bool_template(str(inj2.get("body") or ""), t2_v)
-                nf2 = _norm_bool_template(str(ctl2.get("body") or ""), f2_v)
+                nt1, nf1, nt2, nf2 = (_norm_bool_template(str(e.get("body") or ""), v) for (_, e), v in zip(quad, (t1_v, f1_v, t2_v, f2_v)))
                 if not (nt1 or nf1) or nt1 != nt2 or nf1 != nf2:
-                    _dual_fail_triple = (
-                        False,
-                        "双代数布尔对响应骨架不一致（T1!=T2 或 F1!=F2），疑似动态页面波动",
-                        False,
-                    )
+                    dual_fail = (False, "双代数布尔对响应骨架不一致（T1!=T2 或 F1!=F2），疑似动态页面波动", False)
                 elif nt1 == nf1:
-                    _dual_fail_triple = (
-                        False,
-                        "双代数布尔对真值与假值响应骨架相同 —— 谓词未改变响应等价类",
-                        True,
-                    )
+                    dual_fail = (False, "双代数布尔对真值与假值响应骨架相同 —— 谓词未改变响应等价类", True)
                 else:
-                    _anchor_ok = True
-                    _anchor_err = ""
+                    anchor_err = ""
                     if valid_base:
                         if not _ok2xx(_status_of(valid_base.get("status"))):
-                            _anchor_ok = False
-                            _anchor_err = "有效基准 valid_base 不是 2xx"
-                        else:
-                            nvb = _norm_bool_template(
-                                str(valid_base.get("body") or ""),
-                                str(valid_base.get("value") or ""),
-                            )
-                            if nvb != nt1:
-                                _anchor_ok = False
-                                _anchor_err = "真值布尔响应未回到有效基准 valid_base 等价簇"
-                    if _anchor_ok and base:
+                            anchor_err = "有效基准 valid_base 不是 2xx"
+                        elif _norm_bool_template(str(valid_base.get("body") or ""), str(valid_base.get("value") or "")) != nt1:
+                            anchor_err = "真值布尔响应未回到有效基准 valid_base 等价簇"
+                    if not anchor_err and base:
                         if not _ok2xx(_status_of(base.get("status"))):
-                            _anchor_ok = False
-                            _anchor_err = "未注入基线 baseline 不是 2xx"
+                            anchor_err = "未注入基线 baseline 不是 2xx"
                         else:
-                            nb = _norm_bool_template(
-                                str(base.get("body") or ""),
-                                str(base.get("value") or ""),
-                            )
+                            nb = _norm_bool_template(str(base.get("body") or ""), str(base.get("value") or ""))
+                            b_v_s = str(base.get("value") or "").strip()
                             if valid_base or diff.get("expect_invalid_baseline") is True:
-                                if nf1 != nb:
-                                    _anchor_ok = False
-                                    _anchor_err = "假值布尔对照未回到无效基线响应簇"
+                                anchor_err = "" if nf1 == nb else "假值布尔对照未回到无效基线响应簇"
                             elif diff.get("baseline_is_valid") is True:
-                                if nt1 != nb:
-                                    _anchor_ok = False
-                                    _anchor_err = "真值布尔响应未保持有效基线响应簇"
+                                anchor_err = "" if nt1 == nb else "真值布尔响应未保持有效基线响应簇"
                             elif t1_v and re.search(r"\bOR\b|\|\|", t1_v, re.I):
-                                if nf1 != nb:
-                                    _anchor_ok = False
-                                    _anchor_err = "OR 布尔差分假值对照未回到无效基线响应簇"
-                            elif (
-                                t1_v
-                                and re.search(r"\bAND\b|&&", t1_v, re.I)
-                                and str(base.get("value") or "").strip()
-                                and t1_v.startswith(str(base.get("value") or "").strip())
-                            ):
-                                if nt1 != nb:
-                                    _anchor_ok = False
-                                    _anchor_err = "同前缀 AND 布尔恒真响应未保持基线响应簇（疑似输入校验拦截恒真式）"
-                            elif nb != nf1 and nb != nt1:
-                                _anchor_ok = False
-                                _anchor_err = "布尔差分假值/真值均未锚定至基线响应簇"
-                    if _anchor_ok:
-                        p_name = str(diff.get("param") or "").strip() or "注入参数"
-                        return (
-                            True,
-                            "布尔差分成立：参数 %s 两组独立代数布尔对严格二元等价类翻转"
-                            "（真值簇 %d 字节 vs 假值簇 %d 字节）"
-                            % (p_name, len(str(inj.get("body") or "")), len(str(ctl.get("body") or ""))),
-                        )
-                    _dual_fail_triple = (False, _anchor_err, False)
+                                anchor_err = "" if nf1 == nb else "OR 布尔差分假值对照未回到无效基线响应簇"
+                            elif t1_v and re.search(r"\bAND\b|&&", t1_v, re.I) and b_v_s and t1_v.startswith(b_v_s):
+                                anchor_err = "" if nt1 == nb else "同前缀 AND 布尔恒真响应未保持基线响应簇（疑似输入校验拦截恒真式）"
+                            elif nb not in (nf1, nt1):
+                                anchor_err = "布尔差分假值/真值均未锚定至基线响应簇"
+                    if not anchor_err:
+                        return True, "布尔差分成立：参数 %s 两组独立代数布尔对严格二元等价类翻转（真值簇 %d 字节 vs 假值簇 %d 字节）" % (p_name, len(str(inj.get("body") or "")), len(str(ctl.get("body") or "")))
+                    dual_fail = (False, anchor_err, False)
 
-    # ── ④d 同关键字双代数 OR 对非 2xx 等价类布尔差分判据 ──────────────
-    qt1 = diff["quad_t1"] if isinstance(diff.get("quad_t1"), dict) else {}
-    qf1 = diff["quad_f1"] if isinstance(diff.get("quad_f1"), dict) else {}
-    qt2 = diff["quad_t2"] if isinstance(diff.get("quad_t2"), dict) else {}
-    qf2 = diff["quad_f2"] if isinstance(diff.get("quad_f2"), dict) else {}
+    qt1, qf1, qt2, qf2 = (diff[k] if isinstance(diff.get(k), dict) else {} for k in ("quad_t1", "quad_f1", "quad_t2", "quad_f2"))
     if base and qt1 and qf1 and qt2 and qf2 and diff.get("same_sibling_fields") is not False:
-        _q_bad_statuses = (None, 405, 406, 429, 501, 502, 503, 504)
-        _q_entries = (base, qt1, qf1, qt2, qf2)
-        _q_st_ok = all(_status_of(e.get("status")) not in _q_bad_statuses for e in _q_entries)
-        _q_no_waf = all(not _SSRF_WAF_BLOCK_RE.search(str(e.get("body") or "")) for e in _q_entries)
-        t1_qv = str(qt1.get("value") or "")
-        f1_qv = str(qf1.get("value") or "")
-        t2_qv = str(qt2.get("value") or "")
-        f2_qv = str(qf2.get("value") or "")
-        _q_vals = (t1_qv, f1_qv, t2_qv, f2_qv)
-        _q_distinct = all(_q_vals) and len(set(_q_vals)) == 4
-        _q_same_or = all(re.search(r"\bOR\b|\|\|", v, re.I) for v in _q_vals)
-        _q_preds_ok = (
-            _q_distinct
-            and _q_same_or
-            and bool(_SQLI_BOOL_TAUTOLOGY_RE.search(t1_qv))
-            and bool(_SQLI_BOOL_TAUTOLOGY_RE.search(t2_qv))
-            and bool(_SQLI_BOOL_CONTRADICTION_RE.search(f1_qv))
-            and bool(_SQLI_BOOL_CONTRADICTION_RE.search(f2_qv))
-        )
-        if _q_st_ok and _q_no_waf and _q_preds_ok:
-            def _quad_eq_sig(entry):
-                return (
-                    _status_of(entry.get("status")) or 0,
-                    _norm_bool_template(str(entry.get("body") or ""), str(entry.get("value") or "")),
-                )
-            _sig_b = _quad_eq_sig(base)
-            _sig_t1 = _quad_eq_sig(qt1)
-            _sig_f1 = _quad_eq_sig(qf1)
-            _sig_t2 = _quad_eq_sig(qt2)
-            _sig_f2 = _quad_eq_sig(qf2)
-            if _sig_t1 == _sig_t2 and _sig_f1 == _sig_f2 == _sig_b and _sig_t1 != _sig_f1:
-                p_name = str(diff.get("param") or "").strip() or "注入参数"
-                return (
-                    True,
-                    "布尔差分成立：参数 %s 同关键字双代数 OR 对严格等价类翻转（真值 HTTP %s vs 假值/基线 HTTP %s）"
-                    % (p_name, _status_of(qt1.get("status")), _status_of(qf1.get("status"))),
-                )
+        q_entries = (base, qt1, qf1, qt2, qf2)
+        q_st_ok = (all(_status_of(e.get("status")) not in (None, 405, 406, 429, 501, 502, 503, 504) for e in q_entries)
+                   and _status_of(qt1.get("status")) not in (400, 403, 404, 422) and _status_of(qt2.get("status")) not in (400, 403, 404, 422))
+        if q_st_ok and all(not _SSRF_WAF_BLOCK_RE.search(str(e.get("body") or "")) for e in q_entries):
+            t1_qv, f1_qv, t2_qv, f2_qv = (str(e.get("value") or "") for e in (qt1, qf1, qt2, qf2))
+            if _dual_algebraic_preds_ok(t1_qv, f1_qv, t2_qv, f2_qv, require_or=True):
+                sigs = [(_status_of(e.get("status")) or 0, _norm_bool_template(str(e.get("body") or ""), str(e.get("value") or ""))) for e in q_entries]
+                if sigs[1] == sigs[3] and sigs[2] == sigs[4] == sigs[0] and sigs[1] != sigs[2]:
+                    return True, "布尔差分成立：参数 %s 同关键字双代数 OR 对严格等价类翻转（真值 HTTP %s vs 假值/基线 HTTP %s）" % (p_name, _status_of(qt1.get("status")), _status_of(qf1.get("status")))
 
-    _vol_fail_triple = None
+    vol_fail = None
+    v_base, v_inj, v_ctl = (_sqli_volume(e) if e else None for e in (base, inj, ctl))
     if v_base is not None and v_inj is not None and v_ctl is not None:
-        bad = [n for n, e in (("baseline", base), ("injected", inj), ("control", ctl))
-               if not _ok2xx(e.get("status"))]
-        if bad:
-            _vol_fail_triple = (
-                False, "差分观测里 %s 不是 2xx，不能作对照" % "/".join(bad), False,
-            )
+        if bad := [n for n, e in (("baseline", base), ("injected", inj), ("control", ctl)) if not _ok2xx(e.get("status"))]:
+            vol_fail = (False, "差分观测里 %s 不是 2xx，不能作对照" % "/".join(bad), False)
         else:
-            ctl_tol = max(1, v_base // 5)
-            grew = v_inj > v_ctl and v_inj >= v_base + 1
-            ctl_flat = v_ctl <= v_base + ctl_tol
+            grew, ctl_flat = (v_inj > v_ctl and v_inj >= v_base + 1), (v_ctl <= v_base + max(1, v_base // 5))
             if grew and ctl_flat:
-                # 保持固定前缀，供调用方区分差分确认与其他 SQLi 确认方式
-                return (True,
-                        "布尔差分成立：基线 %d 条，注入真值 %d 条，注入假值 %d 条 —— "
-                        "真值严格多于假值，且假值回到基线附近" %
-                        (v_base, v_inj, v_ctl))
+                return True, "布尔差分成立：基线 %d 条，注入真值 %d 条，注入假值 %d 条 —— 真值严格多于假值，且假值回到基线附近" % (v_base, v_inj, v_ctl)
             if v_inj > v_base and not ctl_flat:
-                _vol_fail_triple = (
-                    False,
-                    "注入真值 %d 条但假值 %d 条（基线 %d）—— 假值没回到基线，"
-                    "更像输入变化导致的返回量波动，不判定为注入"
-                    % (v_inj, v_ctl, v_base),
-                    False,
-                )
+                vol_fail = (False, "注入真值 %d 条但假值 %d 条（基线 %d）—— 假值没回到基线，更像输入变化导致的返回量波动，不判定为注入" % (v_inj, v_ctl, v_base), False)
             elif v_inj <= v_ctl:
-                _vol_fail_triple = (
-                    False,
-                    "注入真值未高于假值对照（%d vs %d）—— 单对返回量增长判据不满足"
-                    % (v_inj, v_ctl),
-                    False,
-                )
+                vol_fail = (False, "注入真值未高于假值对照（%d vs %d）—— 单对返回量增长判据不满足" % (v_inj, v_ctl), False)
 
-    # ── ⑤ 无害元数据/算术拼接标记回显判据（safe_proof 只读验证）────────
-    if isinstance(diff, dict) and diff:
-        b_body = str(base.get("body") or "") if isinstance(base, dict) else ""
-        i_body = str(inj.get("body") or ev or "") if isinstance(inj, dict) else str(ev or "")
-        i_st = _status_of(inj.get("status", st) if isinstance(inj, dict) else st)
-        req_lit = str(diff.get("raw_input") or args or "")
-        marker = str(diff.get("marker") or "").strip()
-        if (i_st is None or 200 <= i_st < 300) and marker and len(marker) >= 8:
-            if marker in i_body and marker not in b_body and marker not in req_lit and marker not in str(args or ""):
-                return (True, "受控 SQL 表达式求值回显确认注入（计算标记 %s 仅在注入响应中出现）" % marker[:32])
+    if diff:
+        if mk := _check_computed_marker_diff(diff, ev, args, st, min_len=8):
+            return True, "受控 SQL 表达式求值回显确认注入（计算标记 %s 仅在注入响应中出现）" % mk[:32]
+        b_body, i_body = str(base.get("body") or ""), str(inj.get("body") or ev or "")
+        i_st, req_lit = _status_of(inj.get("status", st)), str(diff.get("raw_input") or args or "")
         if (i_st is None or 200 <= i_st < 300) and re.search(r"version\s*\(\)|sqlite_version\s*\(\)|@@version", req_lit, re.I):
-            for v_pat, v_label in (
-                (r"PostgreSQL\s+\d+\.\d+", "PostgreSQL version()"),
-                (r"\b\d+\.\d+\.\d+-MariaDB\b|\b[589]\.\d+\.\d+-(?:MySQL|0ubuntu|deb|log)\b", "MySQL/MariaDB version()"),
-                (r"Microsoft SQL Server\s+20\d{2}", "SQL Server @@version"),
-            ):
+            for v_pat, v_label in ((r"PostgreSQL\s+\d+\.\d+", "PostgreSQL version()"), (r"\b\d+\.\d+\.\d+-MariaDB\b|\b[589]\.\d+\.\d+-(?:MySQL|0ubuntu|deb|log)\b", "MySQL/MariaDB version()"), (r"Microsoft SQL Server\s+20\d{2}", "SQL Server @@version")):
                 if re.search(v_pat, i_body, re.I) and not (b_body and re.search(v_pat, b_body, re.I)):
-                    return (True, "只读数据库版本函数回显确认 SQL 注入（%s）" % v_label)
+                    return True, "只读数据库版本函数回显确认 SQL 注入（%s）" % v_label
+        if t_hit := _check_three_point_timing_diff(diff, st, check_base_2xx=True):
+            return True, "受控时延差分确认 SQL 盲注（基线 %.0fms / 延时注入 %.0fms / 零延时对照 %.0fms）" % t_hit
 
-        # ── ⑥ 受控三点时延差分判据（基线 + 延时注入 + 0延时对照）────────
-        b_ms = base.get("elapsed_ms") if isinstance(base, dict) else None
-        i_ms = inj.get("elapsed_ms") if isinstance(inj, dict) else None
-        c_ms = ctl.get("elapsed_ms") if isinstance(ctl, dict) else None
-        delay_ms = diff.get("delay_ms")
-        if all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in (b_ms, i_ms, c_ms, delay_ms)):
-            b_st = _status_of(base.get("status"))
-            c_st = _status_of(ctl.get("status"))
-            if (
-                delay_ms >= 1500
-                and (b_st is None or 200 <= b_st < 300)
-                and (i_st is None or 200 <= i_st < 300)
-                and (c_st is None or 200 <= c_st < 300)
-                and i_ms >= b_ms + delay_ms * 0.8
-                and c_ms < b_ms + delay_ms * 0.4
-            ):
-                return (
-                    True,
-                    "受控时延差分确认 SQL 盲注（基线 %.0fms / 延时注入 %.0fms / 零延时对照 %.0fms）"
-                    % (b_ms, i_ms, c_ms),
-                )
+    if dual_fail is not None:
+        return dual_fail
+    if vol_fail is not None:
+        return vol_fail
+    return False, "响应里没有数据库报错特征；也没有 baseline/injected/control 三组差分观测", False
 
-    if _dual_fail_triple is not None:
-        return _dual_fail_triple
-    if _vol_fail_triple is not None:
-        return _vol_fail_triple
-
-    # 布尔/时间盲注缺乏差分观测时无法判定
-    return (False,
-            "响应里没有数据库报错特征；也没有 baseline/injected/control 三组差分观测",
-            False)
-
-
-_XSS_RENDERABLE_MIMES = frozenset({
-    "text/html",
-    "application/xhtml+xml",
-    "image/svg+xml",
-})
-
-
-def _scan_top_level_json_string_field(text, target_key="content_type"):
-    """扫描可能被截断的 JSON 对象顶层字符串字段，忽略嵌套键与正文字符串内容。"""
-    s = str(text or "")
-    n = len(s)
-    pos = 0
-    while pos < n and s[pos].isspace():
-        pos += 1
-    if pos >= n or s[pos] != "{":
-        return ""
-    decoder = json.JSONDecoder()
-    depth = 1
-    expect_key = True
-    pos += 1
-    while pos < n:
-        ch = s[pos]
-        if ch.isspace():
-            pos += 1
-            continue
-        if ch == '"':
-            try:
-                val, end_pos = decoder.raw_decode(s, pos)
-            except Exception:                                    # noqa: BLE001
-                break
-            if depth == 1 and expect_key and isinstance(val, str):
-                pos = end_pos
-                while pos < n and s[pos].isspace():
-                    pos += 1
-                if pos < n and s[pos] == ":":
-                    pos += 1
-                    while pos < n and s[pos].isspace():
-                        pos += 1
-                    if val == target_key:
-                        if pos < n and s[pos] == '"':
-                            try:
-                                v2, _ = decoder.raw_decode(s, pos)
-                                return v2 if isinstance(v2, str) else ""
-                            except Exception:                    # noqa: BLE001
-                                return ""
-                        return ""
-                    expect_key = False
-                    continue
-            pos = end_pos
-            continue
-        if ch in "{[":
-            depth += 1
-            pos += 1
-        elif ch in "}]":
-            depth -= 1
-            pos += 1
-            if depth <= 0:
-                break
-        elif ch == ",":
-            if depth == 1:
-                expect_key = True
-            pos += 1
-        else:
-            pos += 1
-    return ""
-
+_XSS_RENDERABLE_MIMES = frozenset({"text/html", "application/xhtml+xml", "image/svg+xml"})
 
 def _extract_content_type(result_head):
-    """从 result_head 顶层元数据提取规范 MIME（小写，不含参数）；缺失返回空串。"""
-    if not isinstance(result_head, str) or not result_head.strip():
-        return ""
-    raw_ct = ""
-    try:
-        obj = json.loads(result_head)
-    except Exception:                                            # noqa: BLE001
-        obj = None
-    if isinstance(obj, dict):
-        ct_val = obj.get("content_type")
-        if isinstance(ct_val, str):
-            raw_ct = ct_val
-    elif obj is None:
-        raw_ct = _scan_top_level_json_string_field(result_head, "content_type")
-    if not raw_ct:
-        return ""
-    return raw_ct.split(";", 1)[0].strip().lower()
-
-
-# result_head 可能被日志截断（不是完整 JSON），用正则兜底取 MIME。
-_RESULT_HEAD_CONTENT_TYPE_RE = re.compile(
-    r'"content_type"\s*:\s*"([^"\\]*)"')
-
-
-def _result_head_top_level_prefix(result_head):
-    """截取被截断 result_head 的顶层前缀（首个 `{` 至首个嵌套 `{`），避免正则误命中嵌套字段。"""
-    text = str(result_head or "")
-    start = text.find("{")
-    if start < 0:
-        return ""
-    nested = text.find("{", start + 1)
-    return text[start:] if nested < 0 else text[start:nested]
-
+    raw_ct = slot_asserts.scan_result_head_str(result_head, "content_type")
+    return raw_ct.split(";", 1)[0].strip().lower() if raw_ct else ""
 
 def _inject_result_head_content_type(context, result_head):
-    """当 context.response.content_type 为空时，从 result_head 顶层补全 MIME（不覆盖已有声明）。
-
-    优先按 JSON 解析顶层字段；截断失败时退回顶层前缀正则，忽略嵌套对象同名键。
-    """
-    if not isinstance(context, dict):
-        return
-    response = context.get("response")
-    if not isinstance(response, dict):
-        return
-    if str(response.get("content_type") or "").strip():
-        return
-    raw = str(result_head or "")
-    content_type = ""
-    try:
-        parsed = json.loads(raw)
-    except (ValueError, TypeError, RecursionError):
-        parsed = None
-    if isinstance(parsed, dict):
-        value = parsed.get("content_type")
-        if isinstance(value, str):
-            content_type = value.strip()
-    elif parsed is None:
-        match = _RESULT_HEAD_CONTENT_TYPE_RE.search(
-            _result_head_top_level_prefix(raw))
-        if match:
-            content_type = match.group(1).strip()
-    if content_type:
-        response["content_type"] = content_type
-
+    if isinstance(context, dict) and isinstance(resp := context.get("response"), dict) and not str(resp.get("content_type") or "").strip():
+        if ct := slot_asserts.scan_result_head_str(result_head, "content_type").strip():
+            resp["content_type"] = ct
 
 def _is_json_like_body(ev):
-    """判断无头响应正文是否为完整 JSON（含字符串）或明显截断的 JSON 对象/数组。"""
     s = str(ev or "").strip()
     if not s or s[0] not in '{["':
         return False
     try:
-        obj = json.loads(s)
-        return isinstance(obj, (dict, list, str))
-    except Exception:                                            # noqa: BLE001
+        return isinstance(json.loads(s), (dict, list, str))
+    except Exception:  # noqa: BLE001
         pass
-    if s[0] in "{[":
-        if s.endswith("…[TRUNCATED]") or s.endswith("...[TRUNCATED]"):
-            return True
-        if re.match(r'^\{\s*"(?:[^"\\]|\\.)+"\s*:', s):
-            return True
-        if re.match(r'^\[\s*(?:\{\s*"|"(?:[^"\\]|\\.)*"|true\b|false\b|null\b|-?\d)', s):
-            return True
-    return False
-
+    return s[0] in "{[" and (
+        s.endswith(("…[TRUNCATED]", "...[TRUNCATED]"))
+        or bool(re.match(r'^\{\s*"(?:[^"\\]|\\.)+"\s*:', s))
+        or bool(re.match(r'^\[\s*(?:\{\s*"|"(?:[^"\\]|\\.)*"|true\b|false\b|null\b|-?\d)', s))
+    )
 
 _BARE_OPEN_OR_CLOSE_TAG_RE = re.compile(r"\A</?[a-zA-Z][a-zA-Z0-9]{0,16}\s*/?>\Z")
 _XSS_ELEM_WITH_BODY_RE = re.compile(
     r"<(script|svg|iframe|object|embed|math|style|details|video|audio|marquee|textarea|title|noscript)\b[^>]{0,80}>[^<]{1,80}</\1>"
     r"|<[a-zA-Z][a-zA-Z0-9]{0,16}(?:[\s/]+[^>]{0,80})?(?:\bon\w+\s*=|\b(?:src|href|action|formaction|data|srcdoc)\s*=)[^>]{0,80}>"
-    r"|on\w+\s*=\s*[\"']?[^\"'>\s]{1,60}"
-    r"|javascript:[^\"'\s<]{4,}",
-    re.I,
+    r"|on\w+\s*=\s*[\"']?[^\"'>\s]{1,60}|javascript:[^\"'\s<]{4,}", re.I,
 )
-_XSS_EXEC_URL_ATTRS = frozenset({
-    "href", "src", "action", "formaction", "data", "srcdoc",
-    "poster", "background", "xlink:href",
-})
-_XSS_RAWTEXT_TAGS = frozenset({
-    "textarea", "title", "style", "xmp", "noembed", "iframe", "noframes", "noscript",
-})
+_XSS_EXEC_URL_ATTRS = frozenset({"href", "src", "action", "formaction", "data", "srcdoc", "poster", "background", "xlink:href"})
+_XSS_RAWTEXT_TAGS = frozenset({"textarea", "title", "style", "xmp", "noembed", "iframe", "noframes", "noscript"})
 _XSS_COMMENT_END_RE = re.compile(r"--!?>")
 _XSS_BARE_EVENT_RE = re.compile(r"\Aon\w+\s*=", re.I)
 _XSS_EVENT_IN_TAG_RE = re.compile(r"\bon\w+\s*=", re.I)
 _XSS_MAX_SCAN_CHARS = 262144
 _XSS_ASCII_WS = " \t\n\r\f"
-_XSS_NON_EXEC_CTX_REASON = (
-    "payload 片段虽出现在响应文本或属性值内，但未突破 HTML 转义/引号上下文，不构成可执行 XSS"
-)
+_XSS_NON_EXEC_CTX_REASON = "payload 片段虽出现在响应文本或属性值内，但未突破 HTML 转义/引号上下文，不构成可执行 XSS"
 _XSS_BASELINE_REASON = "本次响应与基线均含该片段，可执行出现次数没有增加"
-
 
 def _is_ascii_alpha(ch: str) -> bool:
     return ("a" <= ch <= "z") or ("A" <= ch <= "Z")
 
-
 def _count_executable_xss_occurrences(body_text: str, frag: str) -> int:
-    """在 HTML 文档词法结构中统计 frag 处于真实可执行上下文的出现次数。
-    对非 str 输入安全返回 0，永不抛异常。
-    """
+    """在 HTML 文档词法结构中统计 frag 处于真实可执行上下文的出现次数（非 str 安全返回 0）。"""
     if not isinstance(body_text, str) or not isinstance(frag, str) or not body_text or not frag:
         return 0
     text = body_text[:_XSS_MAX_SCAN_CHARS]
     if frag not in text:
         return 0
-
     frag_low = frag.lower()
+    event_offsets, has_script_url, event_name = set(), False, ""
     if frag.startswith("<"):
         if len(frag) < 2 or not _is_ascii_alpha(frag[1]):
             return 0
         frag_kind = "tag"
-        # 完整标签命中时，属性值里的事件拼写仍然只是文本。
         event_offsets = {m.start() for m in _XSS_EVENT_IN_TAG_RE.finditer(frag.split(">", 1)[0])}
-        has_script_url = "javascript:" in frag_low and bool(
-            _count_executable_xss_occurrences(frag_low, "javascript:")
-        )
+        has_script_url = "javascript:" in frag_low and bool(_count_executable_xss_occurrences(frag_low, "javascript:"))
     elif _XSS_BARE_EVENT_RE.match(frag):
-        frag_kind = "event"
-        event_name = frag_low.split("=", 1)[0].rstrip()
+        frag_kind, event_name = "event", frag_low.split("=", 1)[0].rstrip()
     elif frag_low.startswith("javascript:"):
         frag_kind = "js_url"
     else:
         return 0
 
-    match_set = set()
-    max_match_start = -1
-    pos = 0
-    flen = len(frag)
-    while True:
-        idx_m = text.find(frag, pos)
-        if idx_m < 0:
-            break
+    match_set, max_match_start, pos, flen = set(), -1, 0, len(frag)
+    while (idx_m := text.find(frag, pos)) >= 0:
         match_set.add(idx_m)
-        max_match_start = idx_m
-        pos = idx_m + 1
+        max_match_start, pos = idx_m, idx_m + 1
     if not match_set:
         return 0
 
-    n = len(text)
-    i = 0
-    state = "DATA"
-    is_end_tag = False
-    tag_name = ""
-    attr_name = ""
+    n, i, state = len(text), 0, "DATA"
+    is_end_tag = needs_event_attr = attr_val_only_ws = False
+    tag_name = attr_name = raw_tag = attr_quote = ""
     seen_attrs = set()
-    tag_start = attr_start = 0
-    needs_event_attr = False
-    attr_val_only_ws = False
-    raw_tag = ""
+    tag_start = attr_start = pending_tag_hits = next_allowed_match = count = 0
     js_mode = "CODE"
-    pending_tag_hits = 0
-    next_allowed_match = 0
-    count = 0
 
     while i < n:
         if i > max_match_start and pending_tag_hits == 0:
             break
-
         if state == "DATA":
             if text[i] != "<":
                 nxt = text.find("<", i + 1)
@@ -1564,129 +765,75 @@ def _count_executable_xss_occurrences(body_text: str, frag: str) -> int:
                 i = nxt
                 continue
             if text.startswith("<!--", i):
-                if text.startswith("<!-->", i):
-                    i += 5
+                if text.startswith(("<!-->", "<!--->"), i):
+                    i += 5 if text.startswith("<!-->", i) else 6
                     continue
-                if text.startswith("<!--->", i):
-                    i += 6
-                    continue
-                end = _XSS_COMMENT_END_RE.search(text, i + 4)
-                if end is None:
+                if (end := _XSS_COMMENT_END_RE.search(text, i + 4)) is None:
                     break
                 i = end.end()
                 continue
             if i + 1 < n and text[i + 1] in ("!", "?"):
-                if text[i:i + 9].upper() == "<![CDATA[":
-                    end_cd = text.find("]]>", i + 9)
-                    if end_cd < 0:
-                        break
-                    i = end_cd + 3
-                    continue
-                end_decl = text.find(">", i + 2)
-                if end_decl < 0:
+                is_cd = text[i:i + 9].upper() == "<![CDATA["
+                end_pos = text.find("]]>" if is_cd else ">", i + (9 if is_cd else 2))
+                if end_pos < 0:
                     break
-                i = end_decl + 1
+                i = end_pos + (3 if is_cd else 1)
                 continue
             if i + 1 < n and text[i + 1] == "/":
                 if i + 2 < n and text[i + 2] == ">":
                     i += 3
-                    continue
-                if i + 2 < n and _is_ascii_alpha(text[i + 2]):
-                    state = "TAG_NAME"
-                    is_end_tag = True
-                    tag_name = ""
-                    attr_name = ""
-                    pending_tag_hits = 0
-                    i += 2
-                    continue
-                end_bogus = text.find(">", i + 2)
-                if end_bogus < 0:
-                    break
-                i = end_bogus + 1
+                elif i + 2 < n and _is_ascii_alpha(text[i + 2]):
+                    state, is_end_tag, tag_name, attr_name, pending_tag_hits, i = "TAG_NAME", True, "", "", 0, i + 2
+                else:
+                    end_bogus = text.find(">", i + 2)
+                    if end_bogus < 0:
+                        break
+                    i = end_bogus + 1
                 continue
             if i + 1 < n and _is_ascii_alpha(text[i + 1]):
-                state = "TAG_NAME"
-                is_end_tag = False
-                tag_name = ""
-                attr_name = ""
+                state, is_end_tag, tag_name, attr_name, tag_start = "TAG_NAME", False, "", "", i
                 seen_attrs.clear()
-                tag_start = i
                 pending_tag_hits = int(frag_kind == "tag" and i in match_set and i >= next_allowed_match)
                 needs_event_attr = bool(pending_tag_hits and event_offsets)
                 if pending_tag_hits:
                     next_allowed_match = i + flen
-                i += 1
-                continue
             i += 1
             continue
 
         if state == "RAWTEXT":
-            close_prefix = "</" + raw_tag
+            close_prefix, search_pos, closed = "</" + raw_tag, i, False
             plen = len(close_prefix)
-            search_pos = i
-            closed = False
-            while True:
-                lt_pos = text.find("</", search_pos)
-                if lt_pos < 0:
-                    break
+            while (lt_pos := text.find("</", search_pos)) >= 0:
                 after_pos = lt_pos + plen
-                if text[lt_pos:after_pos].lower() == close_prefix:
-                    if after_pos < n and text[after_pos] in " \t\n\r\f/>":
-                        is_end_tag = True
-                        tag_name = raw_tag
-                        state = "TAG_NAME"
-                        i = after_pos
-                        closed = True
-                        break
+                if text[lt_pos:after_pos].lower() == close_prefix and after_pos < n and text[after_pos] in " \t\n\r\f/>":
+                    is_end_tag, tag_name, state, i, closed = True, raw_tag, "TAG_NAME", after_pos, True
+                    break
                 search_pos = lt_pos + 2
             if not closed:
                 break
             continue
 
         if state == "SCRIPT_DATA":
-            if (
-                text[i] == "<"
-                and text[i:i + 8].lower() == "</script"
-                and i + 8 < n
-                and text[i + 8] in " \t\n\r\f/>"
-            ):
-                is_end_tag = True
-                tag_name = "script"
-                state = "TAG_NAME"
-                i += 8
+            if text[i] == "<" and text[i:i + 8].lower() == "</script" and i + 8 < n and text[i + 8] in " \t\n\r\f/>":
+                is_end_tag, tag_name, state, i = True, "script", "TAG_NAME", i + 8
                 continue
             ch = text[i]
-            if i in match_set and i >= next_allowed_match:
-                prev_ident = i > 0 and (text[i - 1].isalnum() or text[i - 1] in "_$")
-                if frag_kind in ("event", "js_url") and js_mode == "CODE" and not prev_ident:
-                    count += 1
-                    next_allowed_match = i + flen
+            if i in match_set and i >= next_allowed_match and frag_kind in ("event", "js_url") and js_mode == "CODE" and not (i > 0 and (text[i - 1].isalnum() or text[i - 1] in "_$")):
+                count += 1
+                next_allowed_match = i + flen
             if js_mode == "CODE":
-                if ch == "'":
-                    js_mode = "SQ"
-                    i += 1
-                elif ch == '"':
-                    js_mode = "DQ"
-                    i += 1
-                elif ch == "`":
-                    js_mode = "TPL"
-                    i += 1
-                elif ch == "/" and i + 1 < n and text[i + 1] == "/":
-                    js_mode = "LINE_CMT"
-                    i += 2
-                elif ch == "/" and i + 1 < n and text[i + 1] == "*":
-                    js_mode = "BLOCK_CMT"
-                    i += 2
+                if ch in ("'", '"', "`"):
+                    js_mode, i = ch, i + 1
+                elif ch == "/" and i + 1 < n and text[i + 1] in ("/", "*"):
+                    js_mode, i = ("LINE_CMT" if text[i + 1] == "/" else "BLOCK_CMT"), i + 2
                 else:
                     i += 1
-            elif js_mode in ("SQ", "DQ", "TPL"):
-                quote_ch = "'" if js_mode == "SQ" else ('"' if js_mode == "DQ" else "`")
+            elif js_mode in ("'", '"', "`"):
                 if ch == "\\":
                     i += 2 if (i + 1 < n and text[i + 1] != "<") else 1
-                elif ch == quote_ch or (js_mode != "TPL" and ch in ("\r", "\n")):
-                    js_mode = "CODE"
-                    i += 1
                 else:
+                    if ch == js_mode or (js_mode != "`" and ch in ("\r", "\n")):
+                        js_mode = "CODE"
                     i += 1
             elif js_mode == "LINE_CMT":
                 if ch in ("\r", "\n"):
@@ -1694,28 +841,22 @@ def _count_executable_xss_occurrences(body_text: str, frag: str) -> int:
                 i += 1
             elif js_mode == "BLOCK_CMT":
                 if ch == "*" and i + 1 < n and text[i + 1] == "/":
-                    js_mode = "CODE"
-                    i += 2
+                    js_mode, i = "CODE", i + 2
                 else:
                     i += 1
             continue
 
         ch = text[i]
         if state in ("TAG_NAME", "BEFORE_ATTR_NAME", "ATTR_NAME", "AFTER_ATTR_NAME", "BEFORE_ATTR_VAL", "ATTR_VAL_UQ") and ch == ">":
-            # 普通链接、图片或文本元素即使确实生成了 DOM 节点，也不足以证明脚本执行。
-            if (frag_kind == "tag" and not event_offsets and not has_script_url
-                    and tag_name not in ("script", "iframe", "object", "embed")):
+            if frag_kind == "tag" and not event_offsets and not has_script_url and tag_name not in ("script", "iframe", "object", "embed"):
                 pending_tag_hits = 0
             if not is_end_tag and pending_tag_hits and not needs_event_attr:
                 count += pending_tag_hits
-            pending_tag_hits = 0
-            i += 1
+            pending_tag_hits, i = 0, i + 1
             if not is_end_tag and tag_name == "script":
-                state = "SCRIPT_DATA"
-                js_mode = "CODE"
+                state, js_mode = "SCRIPT_DATA", "CODE"
             elif not is_end_tag and tag_name in _XSS_RAWTEXT_TAGS:
-                state = "RAWTEXT"
-                raw_tag = tag_name
+                state, raw_tag = "RAWTEXT", tag_name
             else:
                 state = "DATA"
             continue
@@ -1726,24 +867,21 @@ def _count_executable_xss_occurrences(body_text: str, frag: str) -> int:
             else:
                 tag_name += ch.lower()
             i += 1
-        elif state == "BEFORE_ATTR_NAME":
-            if ch in _XSS_ASCII_WS or ch == "/":
+        elif state in ("BEFORE_ATTR_NAME", "AFTER_ATTR_NAME"):
+            if ch in _XSS_ASCII_WS or (state == "BEFORE_ATTR_NAME" and ch == "/"):
                 i += 1
+            elif state == "AFTER_ATTR_NAME" and ch == "/":
+                state, attr_name, i = "BEFORE_ATTR_NAME", "", i + 1
+            elif state == "AFTER_ATTR_NAME" and ch == "=":
+                if needs_event_attr and attr_name and attr_start - tag_start in event_offsets:
+                    needs_event_attr = False
+                state, i = "BEFORE_ATTR_VAL", i + 1
             else:
                 attr_start = i
-                if (
-                    frag_kind == "event"
-                    and event_name not in seen_attrs
-                    and not is_end_tag
-                    and tag_name
-                    and i in match_set
-                    and i >= next_allowed_match
-                ):
+                if frag_kind == "event" and event_name not in seen_attrs and not is_end_tag and tag_name and i in match_set and i >= next_allowed_match:
                     pending_tag_hits += 1
                     next_allowed_match = i + flen
-                attr_name = ch.lower()
-                state = "ATTR_NAME"
-                i += 1
+                attr_name, state, i = ch.lower(), "ATTR_NAME", i + 1
         elif state == "ATTR_NAME":
             if ch in _XSS_ASCII_WS or ch in "/=":
                 if attr_name in seen_attrs:
@@ -1753,8 +891,7 @@ def _count_executable_xss_occurrences(body_text: str, frag: str) -> int:
             if ch in _XSS_ASCII_WS:
                 state = "AFTER_ATTR_NAME"
             elif ch == "/":
-                state = "BEFORE_ATTR_NAME"
-                attr_name = ""
+                state, attr_name = "BEFORE_ATTR_NAME", ""
             elif ch == "=":
                 if needs_event_attr and attr_name and attr_start - tag_start in event_offsets:
                     needs_event_attr = False
@@ -1762,105 +899,27 @@ def _count_executable_xss_occurrences(body_text: str, frag: str) -> int:
             else:
                 attr_name += ch.lower()
             i += 1
-        elif state == "AFTER_ATTR_NAME":
-            if ch in _XSS_ASCII_WS:
-                i += 1
-            elif ch == "/":
-                state = "BEFORE_ATTR_NAME"
-                attr_name = ""
-                i += 1
-            elif ch == "=":
-                if needs_event_attr and attr_name and attr_start - tag_start in event_offsets:
-                    needs_event_attr = False
-                state = "BEFORE_ATTR_VAL"
-                i += 1
-            else:
-                attr_start = i
-                if (
-                    frag_kind == "event"
-                    and event_name not in seen_attrs
-                    and not is_end_tag
-                    and tag_name
-                    and i in match_set
-                    and i >= next_allowed_match
-                ):
-                    pending_tag_hits += 1
-                    next_allowed_match = i + flen
-                attr_name = ch.lower()
-                state = "ATTR_NAME"
-                i += 1
         elif state == "BEFORE_ATTR_VAL":
             if ch in _XSS_ASCII_WS:
                 i += 1
-            elif ch == '"':
-                state = "ATTR_VAL_DQ"
-                attr_val_only_ws = True
-                i += 1
-            elif ch == "'":
-                state = "ATTR_VAL_SQ"
-                attr_val_only_ws = True
-                i += 1
+            elif ch in ('"', "'"):
+                state, attr_quote, attr_val_only_ws, i = "ATTR_VAL_Q", ch, True, i + 1
             else:
-                if (
-                    frag_kind == "js_url"
-                    and not is_end_tag
-                    and tag_name
-                    and attr_name in _XSS_EXEC_URL_ATTRS
-                    and i in match_set
-                    and i >= next_allowed_match
-                ):
+                if frag_kind == "js_url" and not is_end_tag and tag_name and attr_name in _XSS_EXEC_URL_ATTRS and i in match_set and i >= next_allowed_match:
                     pending_tag_hits += 1
                     next_allowed_match = i + flen
-                state = "ATTR_VAL_UQ"
-                attr_val_only_ws = False
-                i += 1
-        elif state == "ATTR_VAL_DQ":
-            if ch == '"':
-                state = "BEFORE_ATTR_NAME"
-                attr_name = ""
-                i += 1
+                state, attr_val_only_ws, i = "ATTR_VAL_UQ", False, i + 1
+        elif state == "ATTR_VAL_Q":
+            if ch == attr_quote:
+                state, attr_name, i = "BEFORE_ATTR_NAME", "", i + 1
             else:
-                if (
-                    frag_kind == "js_url"
-                    and attr_val_only_ws
-                    and not is_end_tag
-                    and tag_name
-                    and attr_name in _XSS_EXEC_URL_ATTRS
-                    and i in match_set
-                    and i >= next_allowed_match
-                ):
+                if frag_kind == "js_url" and attr_val_only_ws and not is_end_tag and tag_name and attr_name in _XSS_EXEC_URL_ATTRS and i in match_set and i >= next_allowed_match:
                     pending_tag_hits += 1
                     next_allowed_match = i + flen
                 if ch not in _XSS_ASCII_WS:
                     attr_val_only_ws = False
                 if not attr_val_only_ws:
-                    q_end = text.find('"', i + 1)
-                    if q_end < 0:
-                        break
-                    i = q_end
-                else:
-                    i += 1
-        elif state == "ATTR_VAL_SQ":
-            if ch == "'":
-                state = "BEFORE_ATTR_NAME"
-                attr_name = ""
-                i += 1
-            else:
-                if (
-                    frag_kind == "js_url"
-                    and attr_val_only_ws
-                    and not is_end_tag
-                    and tag_name
-                    and attr_name in _XSS_EXEC_URL_ATTRS
-                    and i in match_set
-                    and i >= next_allowed_match
-                ):
-                    pending_tag_hits += 1
-                    next_allowed_match = i + flen
-                if ch not in _XSS_ASCII_WS:
-                    attr_val_only_ws = False
-                if not attr_val_only_ws:
-                    q_end = text.find("'", i + 1)
+                    q_end = text.find(attr_quote, i + 1)
                     if q_end < 0:
                         break
                     i = q_end
@@ -1868,130 +927,89 @@ def _count_executable_xss_occurrences(body_text: str, frag: str) -> int:
                     i += 1
         elif state == "ATTR_VAL_UQ":
             if ch in _XSS_ASCII_WS:
-                state = "BEFORE_ATTR_NAME"
-                attr_name = ""
+                state, attr_name = "BEFORE_ATTR_NAME", ""
             i += 1
-
     return count
 
-
 def _xss_fragment_in_executable_context(body_text: str, frag: str, *, baseline_body: str = "") -> bool:
-    """判断 frag 在 body_text 中的可执行出现次数是否严格大于 baseline_body 中的可执行出现次数。"""
     body_cnt = _count_executable_xss_occurrences(body_text, frag)
     if body_cnt <= 0:
         return False
-    base_str = baseline_body if isinstance(baseline_body, str) else ""
-    base_cnt = _count_executable_xss_occurrences(base_str, frag) if base_str else 0
+    base_cnt = _count_executable_xss_occurrences(baseline_body, frag) if isinstance(baseline_body, str) and baseline_body else 0
     return body_cnt > base_cnt
 
-
 def _extract_xss_fragments(payload_text):
-    """提取可用于未编码回显校验的非平凡片段（过滤正常页面常自带的裸标签如 `<script>`）。"""
     if not isinstance(payload_text, str) or not payload_text:
         return []
     out, seen = [], set()
     for m in _XSS_ELEM_WITH_BODY_RE.finditer(payload_text):
         frag = m.group(0)
-        if len(frag) < 6 or _BARE_OPEN_OR_CLOSE_TAG_RE.fullmatch(frag):
-            continue
-        if frag not in seen:
+        if len(frag) >= 6 and not _BARE_OPEN_OR_CLOSE_TAG_RE.fullmatch(frag) and frag not in seen:
             seen.add(frag)
             out.append(frag)
     return out
 
-
-def assess_write_readback_diff(before_body, after_body, marker="", *,
-                               before_status=None, after_status=None, content_type=""):
-    """通用写前/写后回读差分判定纯函数（零靶场词）。
-
-    返回 dict:
-      {"changed": bool, "marker_added": bool, "kind": "marker"|"json_diff"|"text_diff"|"unchanged"|"dirty",
-       "changed_keys": list[str], "reason": str}
-    """
-    b_txt = before_body if isinstance(before_body, str) else ""
-    a_txt = after_body if isinstance(after_body, str) else ""
-    mk = str(marker or "").strip()
+def assess_write_readback_diff(before_body, after_body, marker="", *, before_status=None, after_status=None, content_type=""):
+    """通用写前/写后回读差分判定纯函数。"""
+    b_txt, a_txt, mk = (before_body if isinstance(before_body, str) else ""), (after_body if isinstance(after_body, str) else ""), str(marker or "").strip()
     a_st = _status_of(after_status)
     if after_status is not None and (a_st is None or not (200 <= a_st < 300)):
-        return {"changed": False, "marker_added": False, "kind": "unchanged",
-                "changed_keys": [], "reason": f"回读状态码 {after_status} 非 2xx"}
+        return {"changed": False, "marker_added": False, "kind": "unchanged", "changed_keys": [], "reason": f"回读状态码 {after_status} 非 2xx"}
     if mk:
         if mk in b_txt:
-            return {"changed": False, "marker_added": False, "kind": "dirty",
-                    "changed_keys": [], "reason": "写前基线已存在相同受控标记，无法归因本次写入"}
+            return {"changed": False, "marker_added": False, "kind": "dirty", "changed_keys": [], "reason": "写前基线已存在相同受控标记，无法归因本次写入"}
         if mk in a_txt:
-            return {"changed": True, "marker_added": True, "kind": "marker",
-                    "changed_keys": [], "reason": "写前基线不含受控标记，写后回读新增该标记"}
+            return {"changed": True, "marker_added": True, "kind": "marker", "changed_keys": [], "reason": "写前基线不含受控标记，写后回读新增该标记"}
     if b_txt == a_txt:
-        return {"changed": False, "marker_added": False, "kind": "unchanged",
-                "changed_keys": [], "reason": "写前与写后回读正文完全一致"}
-    ct_low = str(content_type or "").lower()
-    if "json" in ct_low or (b_txt.lstrip().startswith(("{", "[")) and a_txt.lstrip().startswith(("{", "["))):
-        try:
-            b_obj = json.loads(b_txt)
-            a_obj = json.loads(a_txt)
-        except (TypeError, ValueError):
-            b_obj = a_obj = None
+        return {"changed": False, "marker_added": False, "kind": "unchanged", "changed_keys": [], "reason": "写前与写后回读正文完全一致"}
+    if "json" in str(content_type or "").lower() or (b_txt.lstrip().startswith(("{", "[")) and a_txt.lstrip().startswith(("{", "["))):
+        b_obj, a_obj = _try_parse_json(b_txt), _try_parse_json(a_txt)
         if isinstance(b_obj, dict) and isinstance(a_obj, dict):
             volatile = {"timestamp", "updated_at", "created_at", "ts", "time", "date", "nonce", "request_id", "etag"}
-            keys = sorted(set(b_obj.keys()) | set(a_obj.keys()))
             changed_keys = [
-                k for k in keys
-                if str(k).lower() not in volatile
-                and json.dumps(b_obj.get(k), sort_keys=True, ensure_ascii=False)
-                != json.dumps(a_obj.get(k), sort_keys=True, ensure_ascii=False)
+                k for k in sorted(set(b_obj) | set(a_obj))
+                if str(k).lower() not in volatile and json.dumps(b_obj.get(k), sort_keys=True, ensure_ascii=False) != json.dumps(a_obj.get(k), sort_keys=True, ensure_ascii=False)
             ]
             if changed_keys:
-                return {"changed": True, "marker_added": False, "kind": "json_diff",
-                        "changed_keys": changed_keys[:12],
-                        "reason": "写后回读 JSON 字段发生实质变化：" + ",".join(changed_keys[:6])}
-            return {"changed": False, "marker_added": False, "kind": "unchanged",
-                    "changed_keys": [], "reason": "仅易变时间戳/请求字段变化，业务状态未改变"}
+                return {"changed": True, "marker_added": False, "kind": "json_diff", "changed_keys": changed_keys[:12], "reason": "写后回读 JSON 字段发生实质变化：" + ",".join(changed_keys[:6])}
+            return {"changed": False, "marker_added": False, "kind": "unchanged", "changed_keys": [], "reason": "仅易变时间戳/请求字段变化，业务状态未改变"}
         if isinstance(b_obj, list) and isinstance(a_obj, list) and len(a_obj) != len(b_obj):
-            return {"changed": True, "marker_added": False, "kind": "json_diff",
-                    "changed_keys": ["length"],
-                    "reason": f"写后回读数组长度由 {len(b_obj)} 变为 {len(a_obj)}"}
-    return {"changed": True, "marker_added": False, "kind": "text_diff",
-            "changed_keys": [], "reason": f"写后回读正文长度由 {len(b_txt)} 变为 {len(a_txt)}"}
+            return {"changed": True, "marker_added": False, "kind": "json_diff", "changed_keys": ["length"], "reason": f"写后回读数组长度由 {len(b_obj)} 变为 {len(a_obj)}"}
+    return {"changed": True, "marker_added": False, "kind": "text_diff", "changed_keys": [], "reason": f"写后回读正文长度由 {len(b_txt)} 变为 {len(a_txt)}"}
 
+def _scan_xss_payload_list(body_text, payloads, base_body):
+    saw_non_exec_raw = saw_baseline = False
+    for p in payloads:
+        for frag in _extract_xss_fragments(p):
+            if _xss_fragment_in_executable_context(body_text, frag, baseline_body=base_body):
+                return frag, False, False
+            if frag in body_text:
+                if frag in base_body and _xss_fragment_in_executable_context(body_text, frag):
+                    saw_baseline = True
+                else:
+                    saw_non_exec_raw = True
+    return None, saw_baseline, saw_non_exec_raw
 
 def _assert_xss(ev, args, status, result_head="", *, context=None):
-    """XSS：**请求里的非平凡危险片段必须原样出现在可渲染响应里**，且未被编码、非页面基线既有标签。
-
-    支持两种证据路径：
-    1. 单步反射：比对请求 args 中的非平凡片段与当前可渲染响应；若提供 context.baseline，拒绝基线已存在的相同计数片段；
-    2. 通用写后回读差分（context.write_readback）：核验写前基线无受控标记、写入成功、写后回读页面可渲染且未编码呈现该标记与探针片段。
-    """
+    """XSS：请求里的非平凡危险片段必须原样出现在可渲染响应的可执行上下文里。"""
     ctx = context if isinstance(context, dict) else {}
     wr = ctx.get("write_readback") if isinstance(ctx.get("write_readback"), dict) else None
     raw_body = wr.get("after_body") if (wr and wr.get("after_body") is not None) else ev
     body_text = raw_body if isinstance(raw_body, str) else ""
     if not body_text:
         return False, "无证据片段"
-
-    mime = ""
-    if wr is not None and isinstance(wr.get("content_type"), str) and wr["content_type"].strip():
-        mime = wr["content_type"].split(";", 1)[0].strip().lower()
-    if not mime:
-        mime = _extract_content_type(result_head)
+    mime = wr["content_type"].split(";", 1)[0].strip().lower() if (wr is not None and isinstance(wr.get("content_type"), str) and wr["content_type"].strip()) else _extract_content_type(result_head)
     if mime and mime not in _XSS_RENDERABLE_MIMES:
-        return (False,
-                "响应 Content-Type 为 %s，该响应上下文中的原样回显不足以证明反射型 XSS" % mime)
+        return False, "响应 Content-Type 为 %s，该响应上下文中的原样回显不足以证明反射型 XSS" % mime
     if not mime and _is_json_like_body(body_text):
-        return (False,
-                "响应缺少 Content-Type 且正文为 JSON（或截断 JSON），原样回显不足以证明反射型 XSS",
-                False)
+        return False, "响应缺少 Content-Type 且正文为 JSON（或截断 JSON），原样回显不足以证明反射型 XSS", False
 
-    # 路径 1：显式写后回读差分契约（stored XSS 写前基线 → 写入 → 写后回读）
     if wr is not None:
-        before_raw = wr.get("before_body")
-        if not isinstance(before_raw, str):
+        before_body = wr.get("before_body")
+        if not isinstance(before_body, str):
             return False, "写前基线缺少可核对的响应正文", False
-        before_body = before_raw
-        marker_raw = wr.get("marker")
-        marker = marker_raw.strip() if isinstance(marker_raw, str) else ""
-        wr_payload_raw = wr.get("payload")
-        wr_payload = wr_payload_raw.strip() if isinstance(wr_payload_raw, str) else ""
+        marker = wr["marker"].strip() if isinstance(wr.get("marker"), str) else ""
+        wr_payload = wr["payload"].strip() if isinstance(wr.get("payload"), str) else ""
         if not wr_payload:
             pl_list = _args_payloads(args)
             wr_payload = pl_list[0] if pl_list else ""
@@ -2002,107 +1020,53 @@ def _assert_xss(ev, args, status, result_head="", *, context=None):
                 return False, "写前基线已存在本次受控标记，无法归因存储型 XSS"
             if marker not in body_text:
                 return False, "写后回读响应未出现本次写入的受控标记"
-        frags = _extract_xss_fragments(wr_payload)
-        saw_non_exec_raw = False
-        saw_baseline = False
-        for frag in frags:
-            if _xss_fragment_in_executable_context(body_text, frag, baseline_body=before_body):
-                rb_raw = wr.get("readback_url")
-                rb_hint = rb_raw if isinstance(rb_raw, str) else ""
-                suffix = f"（回读页 {rb_hint}）" if rb_hint else ""
-                return True, "写后回读差分确认：payload 片段 %r 未编码回显%s" % (frag[:40], suffix)
-            if frag in body_text:
-                if frag in before_body and _xss_fragment_in_executable_context(body_text, frag):
-                    saw_baseline = True
-                else:
-                    saw_non_exec_raw = True
-        if saw_baseline:
-            return False, _XSS_BASELINE_REASON
-        if saw_non_exec_raw:
-            return False, _XSS_NON_EXEC_CTX_REASON
-        return False, "写后回读页面未出现未编码的危险标签或事件属性（可能被转义）"
+        hit, saw_base, saw_non_exec = _scan_xss_payload_list(body_text, [wr_payload], before_body)
+        if hit:
+            rb_hint = wr["readback_url"] if isinstance(wr.get("readback_url"), str) else ""
+            return True, "写后回读差分确认：payload 片段 %r 未编码回显%s" % (hit[:40], f"（回读页 {rb_hint}）" if rb_hint else "")
+        return False, (_XSS_BASELINE_REASON if saw_base else (_XSS_NON_EXEC_CTX_REASON if saw_non_exec else "写后回读页面未出现未编码的危险标签或事件属性（可能被转义）"))
 
-    # 路径 2：单步反射 / 带基线对照
     payloads = _args_payloads(args)
     if not payloads:
-        # 数据不可用（非证据不支持）
         return False, "该调用没有可提取的请求 payload，无法做反射比对", False
     base_obj = ctx.get("baseline") if isinstance(ctx.get("baseline"), dict) else None
-    base_raw = base_obj.get("body") if base_obj else ""
-    base_body = base_raw if isinstance(base_raw, str) else ""
-    saw_non_exec_raw = False
-    saw_baseline = False
-    for p in payloads:
-        frags = _extract_xss_fragments(p)
-        for frag in frags:
-            if _xss_fragment_in_executable_context(body_text, frag, baseline_body=base_body):
-                return True, "payload 片段 %r 原样回显（未编码）" % frag[:40]
-            if frag in body_text:
-                if frag in base_body and _xss_fragment_in_executable_context(body_text, frag):
-                    saw_baseline = True
-                else:
-                    saw_non_exec_raw = True
-                continue
-            enc = (frag.replace("<", "&lt;").replace(">", "&gt;")
-                       .replace('"', "&quot;").replace("'", "&#"))
-            if enc and enc in body_text:
-                continue                                            # 仅编码形式回显不算 XSS
-    if saw_baseline:
-        return False, _XSS_BASELINE_REASON
-    if saw_non_exec_raw:
-        return False, _XSS_NON_EXEC_CTX_REASON
-    return False, "payload 未在响应中原样回显（可能被编码或未反射）"
+    base_body = base_obj["body"] if (base_obj and isinstance(base_obj.get("body"), str)) else ""
+    hit, saw_base, saw_non_exec = _scan_xss_payload_list(body_text, payloads, base_body)
+    if hit:
+        return True, "payload 片段 %r 原样回显（未编码）" % hit[:40]
+    return False, (_XSS_BASELINE_REASON if saw_base else (_XSS_NON_EXEC_CTX_REASON if saw_non_exec else "payload 未在响应中原样回显（可能被编码或未反射）"))
 
-
-_OWNER_RE = re.compile(
-    r'"(owner|owner_id|user|user_id|uid|tenant|tenant_id|account|email)"\s*:\s*"?'
-    r'([A-Za-z0-9_.@\-]{2,64})', re.I)
-
-
-# 可审计的主管类角色声明；按完整声明匹配，忽略大小写。
-_IDOR_SUPERVISOR_ROLES = frozenset({
-    "supervisor", "manager", "admin", "owner", "approver", "reviewer", "lead",
-})
+_OWNER_RE = re.compile(r'"(owner|owner_id|user|user_id|uid|tenant|tenant_id|account|email)"\s*:\s*"?([A-Za-z0-9_.@\-]{2,64})', re.I)
+_IDOR_SUPERVISOR_ROLES = frozenset({"supervisor", "manager", "admin", "owner", "approver", "reviewer", "lead"})
 _TEAM_RE = re.compile(r'"team"\s*:\s*"([^"\\]+)"', re.I)
-# 统一租户键集（响应正文顶层、viewer/claims 与 URL query 共用）
 _TENANT_KEYS = ("team", "tenant", "tenant_id", "org", "organization", "workspace", "department")
-
-# 个人属主顶层键集（不含 tenant/tenant_id，租户归属由 _TENANT_KEYS 处理）
 _OWNER_KEYS = ("owner", "owner_id", "user", "user_id", "uid", "account", "email", "created_by")
-
-# 跨租户响应中允许出现的摘要/目录字段集合
-_SUMMARY_FIELDS = frozenset({
-    "id", "name", "team", "tenant", "org", "organization",
-    "public", "workspace", "department",
+_SUMMARY_FIELDS = frozenset({"id", "name", "team", "tenant", "org", "organization", "public", "workspace", "department"})
+_PRESENT_FILL_KEYS = frozenset(_OWNER_KEYS) | frozenset(_TENANT_KEYS)
+_IDENTITY_FIELDS = _SUMMARY_FIELDS | frozenset({
+    "name", "username", "email", "display_name", "displayname", "full_name", "fullname", "first_name", "last_name", "login",
+    "account", "account_id", "uid", "user", "user_id", "owner", "owner_id", "created_by", "role", "phone",
+    "tenant_id", "org_id", "organization_id", "workspace_id", "department_id", "count", "total", "total_count",
 })
-
+_REDACTED_VALUES = frozenset({"<redacted>", "[redacted]", "redacted", "***", "******", "…", "<jwt_redacted>", "none"})
+_IDENTITY_ALIAS_KEYS = frozenset({"sub", "user", "username", "email", "id", "uid", "user_id", "account", "account_id", "login", "identity", "identity_id"})
+_PERSON_KEYS = ("name", "username", "user", "email", "account", "login", "display_name", "displayname", "full_name", "fullname")
 
 def _try_parse_json(text):
-    """安全解析 JSON 文本，空串、非 JSON 或类型异常时返回 None。"""
     try:
         return json.loads(text or "")
     except (ValueError, TypeError):
         return None
 
-
 def _item_team(item):
-    """仅从单个 dict 的顶层字段提取租户（小写），不递归以避开 error.team 等嵌套遮挡。"""
     if not isinstance(item, dict):
         return None
     for key in _TENANT_KEYS:
-        val = item.get(key)
-        # 只接受非空字符串，避免布尔/数字/嵌套对象干扰租户识别。
-        if isinstance(val, str) and val.strip():
+        if isinstance(val := item.get(key), str) and val.strip():
             return val.strip().lower()
     return None
 
-
 def _item_owner(item, *, keys=_OWNER_KEYS):
-    """仅从单个 dict 的顶层提取个人属主，返回 (key, value_str) 或 None。
-
-    不递归读取嵌套对象，规避 error.owner / metadata.owner 干扰；
-    接受非空字符串或非布尔整数，租户字段统一由 _item_team 处理。
-    """
     if not isinstance(item, dict):
         return None
     for key in keys:
@@ -2113,125 +1077,53 @@ def _item_owner(item, *, keys=_OWNER_KEYS):
             return key, str(val)
     return None
 
-
 def _has_owner_field(item):
-    """判断记录是否声明了属主字段（无论值是否为 null、空串或脱敏占位）。"""
-    if not isinstance(item, dict):
-        return False
-    return any(key in item for key in _OWNER_KEYS)
-
-
-# 保留归一化层记录在 present_fields 中的空属主/租户字段，避免退回无归属分支
-_PRESENT_FILL_KEYS = frozenset(_OWNER_KEYS) | frozenset(_TENANT_KEYS)
-
+    return isinstance(item, dict) and any(key in item for key in _OWNER_KEYS)
 
 def _item_with_present_fields(record):
-    """返回补齐了空属主/租户字段的记录 data（不修改原 Record）。"""
-    if not isinstance(record, dict):
-        return None
-    item = record.get("data")
-    if not isinstance(item, dict):
+    if not isinstance(record, dict) or not isinstance(item := record.get("data"), dict):
         return None
     present = record.get("present_fields")
     if not isinstance(present, list):
         return item
-    existing = {str(key).strip().lower() for key in item}
-    filled = None
+    existing, filled = {str(k).strip().lower() for k in item}, None
     for raw_key in present:
-        if not isinstance(raw_key, str):
-            continue
-        key = raw_key.strip().lower()
-        if key not in _PRESENT_FILL_KEYS or key in existing:
-            continue
-        if filled is None:
-            filled = dict(item)
-        filled[key] = ""
-        existing.add(key)
+        if isinstance(raw_key, str) and (key := raw_key.strip().lower()) in _PRESENT_FILL_KEYS and key not in existing:
+            if filled is None:
+                filled = dict(item)
+            filled[key] = ""
+            existing.add(key)
     return item if filled is None else filled
 
-
 def _unwrap_data_envelope(obj):
-    """解包单层无错误的 REST 数据信封（仅在顶层无 error、无归属/公开字段且 data 为 dict 时剥离一层）。"""
-    if (isinstance(obj, dict)
-            and "error" not in obj
-            and "public" not in obj
-            and _item_owner(obj) is None
-            and _item_team(obj) is None
-            and isinstance(obj.get("data"), dict)):
+    if isinstance(obj, dict) and "error" not in obj and "public" not in obj and _item_owner(obj) is None and _item_team(obj) is None and isinstance(obj.get("data"), dict):
         return obj["data"]
     return obj
 
-
 def _query_tenant_selector(request_args):
-    """从 request_args 的 URL query 里提取显式租户选择器，返回 (参数名, 值小写)。"""
-    args_dict = None
-    if isinstance(request_args, dict):
-        args_dict = request_args
-    elif isinstance(request_args, str) and request_args.strip():
-        parsed = _try_parse_json(request_args)
-        if isinstance(parsed, dict):
-            args_dict = parsed
-    if not args_dict:
-        return None
-    url = args_dict.get("url") or args_dict.get("path") or ""
+    args_dict = request_args if isinstance(request_args, dict) else (_try_parse_json(request_args) if isinstance(request_args, str) and request_args.strip() else None)
+    url = (args_dict.get("url") or args_dict.get("path") or "") if isinstance(args_dict, dict) else ""
     if not isinstance(url, str) or not url:
         return None
-    # 防止畸形 URL（例如 "http://["）触发 urlsplit 抛 ValueError。
     try:
-        query = urllib.parse.urlsplit(url).query
+        qs = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)
     except ValueError:
         return None
-    qs = urllib.parse.parse_qs(query)
     for key in _TENANT_KEYS:
-        vals = qs.get(key)
-        if vals:
-            val = vals[0]
-            if isinstance(val, str) and val.strip():
-                return key, val.strip().lower()
+        if (vals := qs.get(key)) and isinstance(vals[0], str) and vals[0].strip():
+            return key, vals[0].strip().lower()
     return None
 
-
 def _is_public(item):
-    """判断单条记录是否明确标记为公开资源（兼容布尔 true、整数 1 及字符串 true/1/yes）。"""
     if not isinstance(item, dict):
         return False
-    value = item.get("public")
-    if value is True:
-        return True
-    if isinstance(value, int) and not isinstance(value, bool):
-        return value == 1
-    if isinstance(value, str):
-        return value.strip().lower() in ("true", "1", "yes")
-    return False
-
+    v = item.get("public")
+    return v is True or (isinstance(v, int) and not isinstance(v, bool) and v == 1) or (isinstance(v, str) and v.strip().lower() in ("true", "1", "yes"))
 
 def _has_beyond_summary_fields(item):
-    """判断记录是否包含摘要白名单之外的业务字段（如 brief、dispatch_code 等）。"""
     return isinstance(item, dict) and any(str(k).lower() not in _SUMMARY_FIELDS for k in item)
 
-
-# 身份/联系/归属字段集合（status 可能携带业务结论，不视作摘要）
-_IDENTITY_FIELDS = _SUMMARY_FIELDS | frozenset({
-    "name", "username", "email", "display_name", "displayname",
-    "full_name", "fullname", "first_name", "last_name", "login",
-    "account", "account_id", "uid", "user", "user_id", "owner",
-    "owner_id", "created_by", "role", "phone",
-    "tenant_id", "org_id", "organization_id", "workspace_id",
-    "department_id",
-    # 信封元数据计数键，不视作业务数据字段
-    "count", "total", "total_count",
-})
-
-
-# 完整脱敏占位值不视作可读敏感数据
-_REDACTED_VALUES = frozenset({
-    "<redacted>", "[redacted]", "redacted", "***", "******", "…",
-    "<jwt_redacted>", "none",
-})
-
-
 def _is_redacted_value(value):
-    """判断字段值是否为空或已被完整脱敏（非部分掩码）。"""
     if value is None:
         return True
     if isinstance(value, (list, dict)):
@@ -2239,652 +1131,353 @@ def _is_redacted_value(value):
     if not isinstance(value, str):
         return False
     text = value.strip()
-    if not text:
-        return True
-    lower = text.lower()
-    if lower in _REDACTED_VALUES:
-        return True
-    if re.fullmatch(r"bearer\s+<redacted>", lower):
-        return True
-    return bool(re.fullmatch(r"\*{3,}", text))
-
+    return not text or text.lower() in _REDACTED_VALUES or bool(re.fullmatch(r"bearer\s+<redacted>", text.lower())) or bool(re.fullmatch(r"\*{3,}", text))
 
 def _effective_owner(item):
-    """提取可用于归属判断的属主值；若为 null、空串或完整脱敏占位则返回 None。"""
     hit = _item_owner(item)
-    if hit is None:
-        return None
-    if _is_redacted_value(hit[1]):
-        return None
-    return hit
-
+    return None if (hit is None or _is_redacted_value(hit[1])) else hit
 
 def _is_summary_record(item):
-    """所有字段要么是身份/归属摘要，要么是完整脱敏值。
-
-    身份键的值若本身是非空 dict/list（如 account:{balance:500}），
-    说明摘要字段里还夹带了业务数据，不能整行当摘要。
-    """
     if not isinstance(item, dict) or not item:
         return False
     for key, value in item.items():
         if str(key).strip().lower() in _IDENTITY_FIELDS:
             if isinstance(value, (dict, list)) and value:
                 return False
-            continue
-        if _is_redacted_value(value):
-            continue
-        return False
+        elif not _is_redacted_value(value):
+            return False
     return True
 
-
 def _non_identity_field_refs(record):
-    """记录里非身份、非脱敏字段的原文引用列表（用于 foreign_sensitive_refs）。
-
-    身份键通常不算数据，但身份键下挂着非空 dict/list 时，数据就在这个字段里，
-    引用要指到该字段（如 $.users[0].account）。
-    """
+    if not isinstance(record, dict) or not isinstance(data := record.get("data"), dict):
+        return []
+    field_refs = record["field_refs"] if isinstance(record.get("field_refs"), dict) else {}
+    row_ref = record["ref"] if isinstance(record.get("ref"), str) else ""
     refs = []
-    if not isinstance(record, dict):
-        return refs
-    data = record.get("data")
-    field_refs = record.get("field_refs")
-    if not isinstance(data, dict):
-        return refs
-    if not isinstance(field_refs, dict):
-        field_refs = {}
-    row_ref = record.get("ref") if isinstance(record.get("ref"), str) else ""
-
-    def _ref_for(key):
-        ref = field_refs.get(key)
-        if isinstance(ref, str) and ref:
-            return ref
-        if row_ref:
-            return "%s.%s" % (row_ref, key)
-        return None
-
     for key, value in data.items():
-        if str(key).strip().lower() in _IDENTITY_FIELDS:
-            if isinstance(value, (dict, list)) and value:
-                nested_ref = _ref_for(key)
-                if nested_ref:
-                    refs.append(nested_ref)
-            continue
-        if _is_redacted_value(value):
-            continue
-        ref = _ref_for(key)
-        if ref:
-            refs.append(ref)
+        is_id = str(key).strip().lower() in _IDENTITY_FIELDS
+        if (is_id and isinstance(value, (dict, list)) and value) or (not is_id and not _is_redacted_value(value)):
+            ref = field_refs.get(key) if isinstance(field_refs.get(key), str) and field_refs.get(key) else (f"{row_ref}.{key}" if row_ref else None)
+            if ref:
+                refs.append(ref)
     return refs
 
-
 def viewer_team(viewer):
-    """从 viewer 顶层或 claims 提取执行者所属租户（小写），取不到返回 None。
-
-    兼容 pipeline/l2_execute.py 传入的扁平字典与单测常用的 claims 嵌套结构；
-    只接受非空字符串，避免 team=0 等非字符串值遮住 claims 里的有效租户。
-    """
     if not isinstance(viewer, dict):
         return None
     for src in (viewer, viewer.get("claims")):
-        if not isinstance(src, dict):
-            continue
-        for key in _TENANT_KEYS:
-            val = src.get(key)
-            if isinstance(val, str) and val.strip():
-                return val.strip().lower()
+        if isinstance(src, dict):
+            for key in _TENANT_KEYS:
+                if isinstance(val := src.get(key), str) and val.strip():
+                    return val.strip().lower()
     return None
-
 
 def _relationship_conflicts(viewer):
     if not isinstance(viewer, dict):
         return []
     found = set()
-    for conflict in (viewer.get("conflicts") or ()):
-        if isinstance(conflict, dict):
-            f = str(conflict.get("field") or "").strip().lower()
-            if f in ("role", "team"):
-                found.add(f)
-        elif isinstance(conflict, str):
-            f = conflict.strip().lower()
-            if f in ("role", "team"):
-                found.add(f)
+    for c in (viewer.get("conflicts") or ()):
+        f = (str(c.get("field") or "") if isinstance(c, dict) else (c if isinstance(c, str) else "")).strip().lower()
+        if f in ("role", "team"):
+            found.add(f)
     return sorted(found)
 
-
 def _idor_conflict_result(observed, fields):
-    return False, observed, True, _tier_hint(
-        TIER_T2, ["角色/团队声明冲突，需核实 %s" % "、".join(fields)], observed)
-
+    return False, observed, True, _tier_hint(TIER_T2, ["角色/团队声明冲突，需核实 %s" % "、".join(fields)], observed)
 
 def _relationship_explains_access(viewer, owner_value, evidence, owner_team_hint=None):
-    """只用请求身份声明和同一响应里的团队判断关系。"""
-    identity_id = viewer.get("identity_id")
-    if _same_identity(identity_id, owner_value, viewer):
+    if _same_identity(viewer.get("identity_id"), owner_value, viewer):
         return True, "owner is the viewer"
-    conflict_fields = _relationship_conflicts(viewer)
-    if conflict_fields:
+    if conflict_fields := _relationship_conflicts(viewer):
         return None, "identity declarations conflict: %s" % ",".join(conflict_fields)
-    role = str(viewer.get("role") or "").strip()
-    # 兼容非 team 命名的租户声明（org/department 等）
-    team = viewer_team(viewer)
-    # 允许调用方传入从集合行提取的属主团队提示
-    # 结构化 JSON 对象仅取顶层 _item_team，避免嵌套字段冒充资源团队
+    role, team = str(viewer.get("role") or "").strip(), viewer_team(viewer)
     if isinstance(evidence, dict):
         owner_team_value = _item_team(_unwrap_data_envelope(evidence)) or owner_team_hint
     else:
         parsed = _try_parse_json(evidence)
-        if isinstance(parsed, dict):
-            owner_team_value = _item_team(_unwrap_data_envelope(parsed)) or owner_team_hint
-        elif parsed is None:
-            owner_team = _TEAM_RE.search(evidence or "")
-            owner_team_value = owner_team.group(1) if owner_team else owner_team_hint
-        else:
-            owner_team_value = owner_team_hint
+        owner_team_value = (_item_team(_unwrap_data_envelope(parsed)) or owner_team_hint) if isinstance(parsed, dict) else (
+            (m.group(1) if (m := _TEAM_RE.search(evidence or "")) else owner_team_hint) if parsed is None else owner_team_hint
+        )
     supervisor = role.casefold() in _IDOR_SUPERVISOR_ROLES
-    # 团队名比较忽略大小写
-    if (supervisor and team and owner_team_value
-            and str(team).strip().casefold() == str(owner_team_value).strip().casefold()):
+    same_team = bool(team and owner_team_value and str(team).strip().casefold() == str(owner_team_value).strip().casefold())
+    if supervisor and same_team:
         return True, "role %s in team %s explains access" % (role, team)
     if not role:
         return None, "role unknown"
     if supervisor:
-        # 主管只有在团队与属主团队一致时才免责；团队任一侧未知则不判。
-        if team and owner_team_value:
-            return False, "supervisor in a different team"
-        return None, "supervisor with unknown team or owner team"
-    # 非主管角色缺失 team 时不免责；仅已知同团队时拒判
-    if team and owner_team_value and str(team).strip().casefold() == str(owner_team_value).strip().casefold():
-        return None, "same team; relationship to owner unknown"
-    return False, "role %s has no relationship to owner" % role
-
-
-# 仅允许身份类声明作为别名，排除 role/team 等非身份属性
-_IDENTITY_ALIAS_KEYS = frozenset({
-    "sub", "user", "username", "email", "id", "uid", "user_id",
-    "account", "account_id", "login", "identity", "identity_id",
-})
-
+        return (False, "supervisor in a different team") if (team and owner_team_value) else (None, "supervisor with unknown team or owner team")
+    return (None, "same team; relationship to owner unknown") if same_team else (False, "role %s has no relationship to owner" % role)
 
 def _identity_aliases(viewer):
-    """执行者的身份别名集合（仅身份类 claims 键）。"""
     claims = (viewer or {}).get("claims") if isinstance(viewer, dict) else None
     if not isinstance(claims, dict):
         return set()
-    return {
-        str(v).strip().lower()
-        for k, v in claims.items()
-        if str(k).strip().lower() in _IDENTITY_ALIAS_KEYS
-        and isinstance(v, (str, int)) and not isinstance(v, bool) and str(v).strip()
-    }
-
+    return {str(v).strip().lower() for k, v in claims.items() if str(k).strip().lower() in _IDENTITY_ALIAS_KEYS and isinstance(v, (str, int)) and not isinstance(v, bool) and str(v).strip()}
 
 def _same_identity(left, right, viewer=None):
-    """字面相等、两侧均绑定执行者，或执行者的短名加数字后缀。"""
-    a = str(left if left is not None else "").strip().lower()
-    b = str(right if right is not None else "").strip().lower()
+    a, b = str(left if left is not None else "").strip().lower(), str(right if right is not None else "").strip().lower()
     if not a or not b:
         return False
     if a == b:
         return True
     if not isinstance(viewer, dict):
         return False
-    aliases = _identity_aliases(viewer)
-    if viewer.get("identity_id") is not None:
-        aliases.add(str(viewer["identity_id"]).strip().lower())
+    aliases = _identity_aliases(viewer) | ({str(viewer["identity_id"]).strip().lower()} if viewer.get("identity_id") is not None else set())
     if a in aliases and b in aliases:
         return True
     shorter, longer = (a, b) if len(a) <= len(b) else (b, a)
-    return (shorter in aliases and longer.startswith(shorter)
-            and longer[len(shorter):].isdigit())
-
+    return shorter in aliases and longer.startswith(shorter) and longer[len(shorter):].isdigit()
 
 def _owner_from_siblings(context, parsed):
-    """使用集合响应中精确匹配对象 ID 的记录判定归属。
-
-    支持三种形态：单条映射 dict、含 status/observations 的归属索引（ambiguous 时返回 None），
-    以及按集合作用域隔离的复合键索引 `context["ownership"]`。
-    """
     ctx = context if isinstance(context, dict) else {}
-    own_idx = ctx.get("ownership")
-    siblings = ctx.get("sibling_ownership")
+    own_idx, siblings = ctx.get("ownership"), ctx.get("sibling_ownership")
     if not isinstance(own_idx, dict) and not isinstance(siblings, dict):
         return None
     own_id = None
     if isinstance(parsed, dict):
         unwrapped = _unwrap_data_envelope(parsed)
-        cand_dicts = [unwrapped, parsed] if (isinstance(unwrapped, dict) and unwrapped is not parsed) else [parsed]
-        for d_cand in cand_dicts:
+        for d_cand in ([unwrapped, parsed] if (isinstance(unwrapped, dict) and unwrapped is not parsed) else [parsed]):
             for key in ("id", "uuid", "key", "slug", "object_id"):
                 v = d_cand.get(key)
-                if isinstance(v, str) and v.strip():
-                    own_id = v.strip()
-                    break
-                if isinstance(v, int) and not isinstance(v, bool):
-                    own_id = str(v)
+                if (isinstance(v, str) and v.strip()) or (isinstance(v, int) and not isinstance(v, bool)):
+                    own_id = str(v).strip()
                     break
             if own_id:
                 break
-    req = ctx.get("request") if isinstance(ctx.get("request"), dict) else {}
-    task = ctx.get("task") if isinstance(ctx.get("task"), dict) else {}
-    req_url = str(req.get("url") or task.get("endpoint") or "").strip()
-    if not own_id and req_url:
-        own_id = ownership.infer_object_id_from_url(req_url)
+    req_url = slot_asserts._req_url_from(None, ctx).strip()
+    own_id = own_id or (ownership.infer_object_id_from_url(req_url) if req_url else None)
     if not own_id:
         return None
     entry = None
     for source in (own_idx, siblings):
-        if not isinstance(source, dict):
-            continue
-        cand = ownership.lookup_ownership_for_url(source, req_url, object_id=own_id)
-        if cand is None and source is siblings:
-            cand = source.get(own_id)
-        if isinstance(cand, dict):
-            entry = cand
-            break
+        if isinstance(source, dict):
+            cand = ownership.lookup_ownership_for_url(source, req_url, object_id=own_id)
+            if cand is None and source is siblings:
+                cand = source.get(own_id)
+            if isinstance(cand, dict):
+                entry = cand
+                break
     if not isinstance(entry, dict):
         return None
-    # 含 status/observations 的归属索引形态
-    if isinstance(entry.get("observations"), list):
-        st = entry.get("status")
-        if st == "ambiguous":
-            if isinstance(ctx, dict):
-                ctx["sibling_ambiguity"] = str(entry.get("reason") or "ambiguous")
+    if isinstance(obs := entry.get("observations"), list):
+        if entry.get("status") == "ambiguous":
+            if isinstance(context, dict):
+                context["sibling_ambiguity"] = str(entry.get("reason") or "ambiguous")
             return None
-        if st != "confirmed":
+        if entry.get("status") != "confirmed":
             return None
-        obs = entry["observations"]
         for item in obs:
             if not isinstance(item, dict):
                 continue
             if item.get("public") is True:
-                if isinstance(ctx, dict):
-                    ctx["sibling_public"] = True
+                if isinstance(context, dict):
+                    context["sibling_public"] = True
                 return None
-            val = item.get("owner")
-            if isinstance(val, str) and val.strip() and not _is_redacted_value(val):
-                team = item.get("team")
-                if isinstance(team, str) and team.strip():
-                    ctx["owner_team"] = team.strip()
+            if isinstance(val := item.get("owner"), str) and val.strip() and not _is_redacted_value(val):
+                if isinstance(team := item.get("team"), str) and team.strip() and isinstance(context, dict):
+                    context["owner_team"] = team.strip()
                 return "owner", val.strip(), str(item.get("collection_scope") or item.get("collection_url") or "")
         return None
-    # 只认明确的属主键；team/tenant 是分组，不算属主
     for key in ("owner", "owner_id", "user_id", "created_by", "account"):
-        value = entry.get(key)
-        if isinstance(value, str) and value:
-            # 同步带出集合行中的 team 字段供关系判断使用
-            team = entry.get("team") or entry.get("tenant") or entry.get("org")
-            if isinstance(team, str) and team:
-                ctx["owner_team"] = team
+        if isinstance(value := entry.get(key), str) and value:
+            if isinstance(team := (entry.get("team") or entry.get("tenant") or entry.get("org")), str) and team and isinstance(context, dict):
+                context["owner_team"] = team
             if entry.get("public") is True:
-                ctx["sibling_public"] = True
+                if isinstance(context, dict):
+                    context["sibling_public"] = True
                 return None
             return key, value, str(entry.get("__collection") or "")
     return None
 
-
-def _record_idor_relationship(context, owner_field, owner_value, decision, reason,
-                              item_index=None, resource_team=None):
+def _record_idor_relationship(context, owner_field, owner_value, decision, reason, item_index=None, resource_team=None):
     if context is None:
         return
-    viewer = context.get("viewer")
-    viewer = viewer if isinstance(viewer, dict) else {}
-    context["owner_field"] = owner_field
-    context["owner_value"] = owner_value
+    viewer = context.get("viewer") if isinstance(context.get("viewer"), dict) else {}
+    context["owner_field"], context["owner_value"] = owner_field, owner_value
     context["idor_relationship"] = {
         "decision": {True: "explained", False: "not_explained", None: "unknown"}[decision],
-        "reason": reason, "viewer_role": viewer.get("role"),
-        "viewer_team": viewer_team(viewer) or viewer.get("team"),
-        "owner_value": owner_value,
+        "reason": reason, "viewer_role": viewer.get("role"), "viewer_team": viewer_team(viewer) or viewer.get("team"), "owner_value": owner_value,
     }
     if item_index is not None:
         context["idor_relationship"].update(item_index=item_index, resource_team=resource_team)
 
-
 def _idor_relationship(context, parsed):
-    """记录单对象归属；集合在逐条裁决时记录实际选中的条目。"""
     viewer = context.get("viewer")
     role_disabled = os.environ.get("FX_IDOR_ROLE_AWARE", "1") == "0"
     owner_field = owner_value = decision = None
     reason = "role-aware filtering disabled" if role_disabled else "relationship unknown"
+    obj_for_rel = None
     if isinstance(parsed, dict):
-        obj = _unwrap_data_envelope(parsed)
-        hit = _effective_owner(obj)
-        if hit is not None:
+        obj_for_rel = _unwrap_data_envelope(parsed)
+        if (hit := _effective_owner(obj_for_rel)) is not None:
             owner_field, owner_value = hit
-        else:
-            derived = _owner_from_siblings(context, parsed)
-            # 集合推断属主若为脱敏占位则按未知处理
-            if derived is not None and not _is_redacted_value(derived[1]):
-                owner_field, owner_value = derived[0], derived[1]
-                context["owner_source"] = "sibling_collection:%s" % derived[2]
-        if not role_disabled and isinstance(viewer, dict) and owner_value is not None:
-            decision, reason = _relationship_explains_access(
-                viewer, owner_value, obj, context.get("owner_team"))
-    elif parsed is None:
-        derived = _owner_from_siblings(context, None)
-        if derived is not None and not _is_redacted_value(derived[1]):
-            owner_field, owner_value = derived[0], derived[1]
-            context["owner_source"] = "sibling_collection:%s" % derived[2]
-            if not role_disabled and isinstance(viewer, dict):
-                decision, reason = _relationship_explains_access(
-                    viewer, owner_value, {}, context.get("owner_team"))
+        elif (derived := _owner_from_siblings(context, parsed)) is not None and not _is_redacted_value(derived[1]):
+            owner_field, owner_value, context["owner_source"] = derived[0], derived[1], "sibling_collection:%s" % derived[2]
+    elif parsed is None and (derived := _owner_from_siblings(context, None)) is not None and not _is_redacted_value(derived[1]):
+        owner_field, owner_value, obj_for_rel, context["owner_source"] = derived[0], derived[1], {}, "sibling_collection:%s" % derived[2]
+    if not role_disabled and isinstance(viewer, dict) and owner_value is not None and obj_for_rel is not None:
+        decision, reason = _relationship_explains_access(viewer, owner_value, obj_for_rel, context.get("owner_team"))
     _record_idor_relationship(context, owner_field, owner_value, decision, reason)
 
-
 def _invariant_owner(body):
-    """从解析后的响应里取属主。取不到返回 None，不猜。
-
-    字段名只认这些明确的属主键。team/tenant 是分组不是属主，
-    混进来会把「同团队可见」误判成「自己的资源」。
-    """
     hit = _item_owner(body, keys=("owner", "owner_id", "user_id", "created_by", "account", "username", "sub"))
     return hit[1] if hit else None
 
-
-_CREDENTIAL_PLACEHOLDERS = ("<ref>", "changeme", "example", "placeholder", "xxxx",
-                             "your-", "todo", "replace-me")
-VENDOR_PREFIX_TOKEN_RE = re.compile(
-    r"(?:"
-    r"\bAIza[0-9A-Za-z_\-]{24,39}\b"
-    r"|\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"
-    r"|\b(?:gh[pousr]_[A-Za-z0-9_]{30,255}|github_pat_[A-Za-z0-9_]{40,255})\b"
-    r"|\bsk-(?:proj-|live-|test-)?[A-Za-z0-9_\-]{24,200}\b"
-    r"|\bxox[baprs]-[0-9A-Za-z\-]{20,160}\b"
-    r"|\bglpat-[A-Za-z0-9_\-]{20,100}\b"
-    r"|\bSG\.[A-Za-z0-9_\-]{16,80}\.[A-Za-z0-9_\-]{20,120}\b"
-    r")"
-)
-
-
-def redact_prefix_keys_enabled() -> bool:
-    """回滚开关：FX_REDACT_PREFIX_KEYS=0 时停用云服务/平台特征前缀密钥识别与脱敏。"""
-    return os.environ.get("FX_REDACT_PREFIX_KEYS", "1").strip() != "0"
-
-
+_CREDENTIAL_PLACEHOLDERS = ("<ref>", "changeme", "example", "placeholder", "xxxx", "your-", "todo", "replace-me")
+VENDOR_PREFIX_TOKEN_RE = confidentiality.VENDOR_PREFIX_TOKEN_RE
+redact_prefix_keys_enabled = confidentiality.redact_prefix_keys_enabled
 _CREDENTIAL_PATTERNS = [
-    (r'"(?:key|secret|token|password|passwd|api[_-]?key|access[_-]?key)"'
-     r'\s*:\s*"([^"]{8,128})"', "JSON 字段"),
-    (r"'" + r'(?:key|secret|token|password|passwd)' + "'"
-     r'\s*:\s*\'([^\']{8,128})\'', "JSON 字段（单引号）"),
-    (r'\b(?:password|passwd|secret|api[_-]?key|access[_-]?key)\s*:\s*["\']([^"\'\r\n]{6,128})["\']',
-     "JS 对象属性"),
-    (r"(?:key|secret|token|password|passwd)\s*=\s*[\"']"
-     r'([^"\']{8,128})["\']', "赋值语句"),
+    (r'"(?:key|secret|token|password|passwd|api[_-]?key|access[_-]?key)"\s*:\s*"([^"]{8,128})"', "JSON 字段"),
+    (r"'(?:key|secret|token|password|passwd)'\s*:\s*'([^']{8,128})'", "JSON 字段（单引号）"),
+    (r'\b(?:password|passwd|secret|api[_-]?key|access[_-]?key)\s*:\s*["\']([^"\'\r\n]{6,128})["\']', "JS 对象属性"),
+    (r'(?:key|secret|token|password|passwd)\s*=\s*["\']([^"\']{8,128})["\']', "赋值语句"),
 ]
 
-
 def credential_candidates(text):
-    """从文本中提取形似凭据的 (字段类型, 值) 列表，排除占位值与纯字母/纯数字标识符。"""
     if not text:
         return []
-    out = []
+    out, s = [], str(text)
     for pattern, kind in _CREDENTIAL_PATTERNS:
-        for match in re.finditer(pattern, str(text), re.I):
-            value = match.group(1)
-            low = value.lower()
-            if any(word in low for word in _CREDENTIAL_PLACEHOLDERS):
-                continue
-            if not (re.search(r"[A-Za-z]", value) and re.search(r"[0-9\-_.]", value)):
-                continue
-            if (kind, value) not in out:
-                out.append((kind, value))
+        for match in re.finditer(pattern, s, re.I):
+            v = match.group(1)
+            if not any(w in v.lower() for w in _CREDENTIAL_PLACEHOLDERS) and re.search(r"[A-Za-z]", v) and re.search(r"[0-9\-_.]", v) and (kind, v) not in out:
+                out.append((kind, v))
     if redact_prefix_keys_enabled():
-        for match in VENDOR_PREFIX_TOKEN_RE.finditer(str(text)):
-            value = match.group(0)
-            low = value.lower()
-            if any(word in low for word in _CREDENTIAL_PLACEHOLDERS):
-                continue
-            if all(existing_v != value for _k, existing_v in out):
-                out.append(("云服务/平台特征密钥", value))
+        for match in VENDOR_PREFIX_TOKEN_RE.finditer(s):
+            v = match.group(0)
+            if not any(w in v.lower() for w in _CREDENTIAL_PLACEHOLDERS) and all(ev != v for _, ev in out):
+                out.append(("云服务/平台特征密钥", v))
     return out
 
-
 def credential_account(text):
-    """从同一段文本里抽账号名，抽不到返回 None。"""
     if not text:
         return None
-    m = re.search(
-        r'(?:["\'](?:account|username|user|login|sub)["\']|\b(?:account|username|user|login)\b)'
-        r'\s*:\s*["\']([A-Za-z0-9_.@\-]{2,64})["\']',
-        str(text), re.I,
-    )
+    m = re.search(r'(?:["\'](?:account|username|user|login|sub)["\']|\b(?:account|username|user|login)\b)\s*:\s*["\']([A-Za-z0-9_.@\-]{2,64})["\']', str(text), re.I)
     return m.group(1) if m else None
 
-
 def _assert_credential_in_asset(ev, args, status, context=None):
-    """静态资源硬编码凭据断言：必须同时包含疑似凭据、关联账号及真实登录成功证明（login_proof）。"""
     if not ev:
         return False, "无证据片段", False
     text = str(ev)
-    found = credential_candidates(text)
-    if not found:
+    if not (found := credential_candidates(text)):
         return False, "静态资源里没有形似凭据的字符串", True
-    account = credential_account(text)
-    proof = (context or {}).get("login_proof") or {}
+    account, proof = credential_account(text), ((context or {}).get("login_proof") or {})
     if not proof.get("attempted"):
-        return (False,
-                "资源里有形似凭据的值（%d 个），但没有验证它能不能登录 —— "
-                "不判定" % len(found), False)
-    # 须证明登录成功使用的是该候选凭据值
-    tried_values = proof.get("values") or []
-    if not tried_values:
-        return (False,
-                "登录验证没有记录用的是哪个值，无法把成功归因到这份资源 —— "
-                "不判定", False)
-    success_value = proof.get("success_value")
-    matched = []
-    for kind_name, value in found:
-        digest = hashlib.sha256(str(value).encode("utf-8")).hexdigest()[:12]
-        if success_value and success_value in (value, digest):
-            matched.append((kind_name, value))
-            continue
-        if not success_value and (value in tried_values or digest in tried_values):
-            matched.append((kind_name, value))
+        return False, "资源里有形似凭据的值（%d 个），但没有验证它能不能登录 —— 不判定" % len(found), False
+    if not (tried_values := proof.get("values") or []):
+        return False, "登录验证没有记录用的是哪个值，无法把成功归因到这份资源 —— 不判定", False
+    sv = proof.get("success_value")
+    matched = [(k, v) for k, v in found if (d := hashlib.sha256(str(v).encode("utf-8")).hexdigest()[:12]) and ((sv and sv in (v, d)) or (not sv and (v in tried_values or d in tried_values)))]
     if not matched:
-        return (False,
-                "登录验证用的值不在这份资源里 —— 成功不能归因到这里"
-                "（资源里有 %d 个形似值）" % len(found), False)
+        return False, "登录验证用的值不在这份资源里 —— 成功不能归因到这里（资源里有 %d 个形似值）" % len(found), False
     if not proof.get("ok"):
-        return (False,
-                "资源里有形似凭据的值（%d 个），但用它登录失败（%s）—— "
-                "不是有效凭据" % (len(found), str(proof.get("reason"))[:60]), True)
+        return False, "资源里有形似凭据的值（%d 个），但用它登录失败（%s）—— 不是有效凭据" % (len(found), str(proof.get("reason"))[:60]), True
     if not account:
-        return (False, "凭据可登录但资源里没有账号字段，无法确定是哪组", False)
-    return (True,
-            "静态资源里出现可用的服务账号凭据：账号 %s，登录已验证成功"
-            % account, True)
-
+        return False, "凭据可登录但资源里没有账号字段，无法确定是哪组", False
+    return True, "静态资源里出现可用的服务账号凭据：账号 %s，登录已验证成功" % account, True
 
 def _collection_relationship(item, viewer, my_team, role_aware, owner):
-    """返回该条记录的访问是否可解释，以及所用的证据。"""
-    # 统一从 item 重取属主；null/空串/完整脱敏均按未知属主处理，不回落租户判断
     owner = _effective_owner(item)
     if owner is None and _has_owner_field(item):
         return None, "属主字段为空或已脱敏，无法判断归属"
     if owner:
-        # 仅含身份/归属摘要（或完整脱敏值）的行不构成非授权数据观察
         if _is_summary_record(item):
             return True, "记录只含身份/归属摘要字段"
-        if role_aware:
-            return _relationship_explains_access(viewer, owner[1], item)
-        return None, "缺少角色关系判断"
+        return _relationship_explains_access(viewer, owner[1], item) if role_aware else (None, "缺少角色关系判断")
     team = _item_team(item)
     if not team or not my_team:
         return None, "集合记录缺少归属证据"
     if team == my_team:
         return True, "记录属于执行者租户 %s" % team
-    if _is_summary_record(item):
-        return True, "跨租户记录只含身份/归属摘要字段"
-    return False, "集合里有跨租户记录（租户 %s），含非身份字段" % team
-
-
-# 目录/成员标识字段（用于无 owner/tenant 字段的成员列表）
-_PERSON_KEYS = ("name", "username", "user", "email", "account", "login",
-                "display_name", "displayname", "full_name", "fullname")
-
+    return (True, "跨租户记录只含身份/归属摘要字段") if _is_summary_record(item) else (False, "集合里有跨租户记录（租户 %s），含非身份字段" % team)
 
 def _person_identity(item):
-    """提取记录中可用于指认具体成员/个人的非脱敏标识字段。"""
     if not isinstance(item, dict):
         return None
     for key in _PERSON_KEYS:
-        val = item.get(key)
-        if (isinstance(val, str) and val.strip()
-                and not _is_redacted_value(val)):
+        if isinstance(val := item.get(key), str) and val.strip() and not _is_redacted_value(val):
             return key, val.strip()
     return None
 
-
 def _values_contain_token(node, token):
-    """递归检查非脱敏 JSON 字符串值中是否包含完整租户 token（大小写不敏感、按词边界）。"""
     if not isinstance(token, str) or len(token.strip()) < 2:
         return False
     rx = re.compile(r"(?<![a-z0-9])%s(?![a-z0-9])" % re.escape(token.strip().lower()))
     if isinstance(node, str):
-        if _is_redacted_value(node):
-            return False
-        return bool(rx.search(node.lower()))
+        return not _is_redacted_value(node) and bool(rx.search(node.lower()))
     if isinstance(node, dict):
         return any(_values_contain_token(v, token) for v in node.values())
-    if isinstance(node, list):
-        return any(_values_contain_token(v, token) for v in node)
-    return False
-
+    return any(_values_contain_token(v, token) for v in node) if isinstance(node, list) else False
 
 def _foreign_tenant_listing(records, args, viewer, my_team):
-    """检测带外部租户选择器的无归属字段目录集合跨租户读取。
-
-    要求 URL query 含不同于执行者租户的选择器（且执行者非主管/管理员），
-    并且同一非公开记录行同时包含成员标识、非摘要数据与外部租户 token。
-    """
     selector = _query_tenant_selector(args)
-    if not selector or not my_team:
+    if not selector or not my_team or selector[1] == my_team:
         return None
     key, qteam = selector
-    if qteam == my_team:
+    v = viewer or {}
+    if str(v.get("role") or (v.get("claims") or {}).get("role") or "").strip().casefold() in _IDOR_SUPERVISOR_ROLES:
         return None
-    viewer = viewer or {}
-    role = str(viewer.get("role")
-               or (viewer.get("claims") or {}).get("role") or "").strip().casefold()
-    if role in _IDOR_SUPERVISOR_ROLES:
-        return None
-    matches = []
-    for record in records:
-        if not isinstance(record, dict):
-            continue
-        item = _item_with_present_fields(record)
-        if not isinstance(item, dict) or _is_public(item):
-            continue
-        # 跳过已声明归属字段或成员标识不可用的记录
-        if _item_team(item) or _has_owner_field(item):
-            continue
-        if not _person_identity(item):
-            continue
-        # 同一行必须同时满足：外部租户 token + 非摘要数据。
-        if _is_summary_record(item):
-            continue
-        if not _values_contain_token(item, qteam):
-            continue
-        matches.append(record)
+    matches = [
+        r for r in records if isinstance(r, dict) and isinstance(item := _item_with_present_fields(r), dict)
+        and not _is_public(item) and not _item_team(item) and not _has_owner_field(item)
+        and _person_identity(item) and not _is_summary_record(item) and _values_contain_token(item, qteam)
+    ]
     if not matches:
         return None
-    refs = []
-    for record in matches:
-        refs.extend(_non_identity_field_refs(record))
-    return (("集合接口接受外部租户选择器 %s=%s（执行者属 %s），返回 %d 条含成员标识、"
-             "无归属字段且带非摘要字段的记录 —— 跨租户目录读取"
-             % (key, qteam, my_team, len(matches))), refs)
-
-
-# 记录级归属判定接线（entities → _assert_idor）
+    refs = [ref for r in matches for ref in _non_identity_field_refs(r)]
+    return ("集合接口接受外部租户选择器 %s=%s（执行者属 %s），返回 %d 条含成员标识、无归属字段且带非摘要字段的记录 —— 跨租户目录读取" % (key, qteam, my_team, len(matches)), refs)
 
 def _response_content_type(context):
-    resp = context.get("response") if isinstance(context, dict) else None
-    return str(resp.get("content_type") or "") if isinstance(resp, dict) else ""
-
+    return str(resp.get("content_type") or "") if isinstance(context, dict) and isinstance(resp := context.get("response"), dict) else ""
 
 def _entity_observation(ents, foreign_refs=None):
-    """context["entity_observation"]：归一化状态 + 选中的行/字段引用。"""
     ents = ents if isinstance(ents, dict) else {}
-    record_refs = []
-    for record in ents.get("records") or []:
-        if isinstance(record, dict) and isinstance(record.get("ref"), str):
-            record_refs.append(record["ref"])
     return {
-        "format": ents.get("format"),
-        "parse_state": ents.get("parse_state"),
-        "selected": ents.get("selected"),
-        "ambiguity": list(ents.get("ambiguity") or []),
-        "truncated": bool(ents.get("truncated")),
-        "record_refs": record_refs,
+        "format": ents.get("format"), "parse_state": ents.get("parse_state"), "selected": ents.get("selected"),
+        "ambiguity": list(ents.get("ambiguity") or []), "truncated": bool(ents.get("truncated")),
+        "record_refs": [r["ref"] for r in (ents.get("records") or []) if isinstance(r, dict) and isinstance(r.get("ref"), str)],
         "foreign_sensitive_refs": list(foreign_refs or []),
     }
 
-
 def _note_foreign_sensitive(context, refs):
-    """把“他人行 + 非身份字段”的字段引用记进 entity_observation。"""
     if not isinstance(context, dict) or not refs:
         return
-    observation = context.get("entity_observation")
-    if not isinstance(observation, dict):
-        observation = {}
-        context["entity_observation"] = observation
-    bucket = observation.get("foreign_sensitive_refs")
+    obs = context.get("entity_observation")
+    if not isinstance(obs, dict):
+        obs = context["entity_observation"] = {}
+    bucket = obs.get("foreign_sensitive_refs")
     if not isinstance(bucket, list):
-        bucket = []
-        observation["foreign_sensitive_refs"] = bucket
+        bucket = obs["foreign_sensitive_refs"] = []
     for ref in refs:
         if isinstance(ref, str) and ref and ref not in bucket:
             bucket.append(ref)
 
+def _ambiguous_grouping_result(ambiguous):
+    shown = "、".join(str(r.get("ref")) for r in ambiguous[:3] if r.get("ref"))
+    reason = "记录分组不确定，无法把字段绑定到同一对象" + (f"（记录 {shown}）" if shown else "")
+    return False, reason, True, _tier_hint(TIER_T1, [], reason)
 
-def _judge_entity_records(records, args, viewer, my_team, role_aware,
-                          conflicts, basis, context):
-    """逐行归属判定（JSON 集合 / HTML 表格 / 分段文本共用）。
+def _is_default_conf_not_applicable(context, assessment):
+    return isinstance(context, dict) and context.get("confidentiality_baseline_source") == "default" and (assessment.get("recipient_authorization") or {}).get("status") == "not_applicable"
 
-    返回 (passed, reason, supported, hint)；行引用写进 observed/reason。
-    """
+def _judge_entity_records(records, args, viewer, my_team, role_aware, conflicts, basis, context):
     me = viewer.get("identity_id") if isinstance(viewer, dict) else None
     has_conf_baseline = _confidentiality_baseline_from(context) is not None
-    weak = None
-    unknown = None
-    conf_t2 = None
-    conf_t1 = None
-    conf_explained = None
-    summary_refs = []
-    row_records = []
-    # 存在分组不确定记录时整组封顶 T1，须先于逐行判定
-    ambiguous = [
-        record for record in records
-        if isinstance(record, dict) and record.get("grouping") == "ambiguous"
-    ]
-    if ambiguous:
-        reason = "记录分组不确定，无法把字段绑定到同一对象"
-        shown = "、".join(
-            str(record.get("ref")) for record in ambiguous[:3]
-            if record.get("ref"))
-        if shown:
-            reason = "%s（记录 %s）" % (reason, shown)
-        return (False, reason, True, _tier_hint(TIER_T1, [], reason))
+    weak = unknown = conf_t2 = conf_t1 = conf_explained = None
+    summary_refs, row_records = [], []
+    if ambiguous := [r for r in records if isinstance(r, dict) and r.get("grouping") == "ambiguous"]:
+        return _ambiguous_grouping_result(ambiguous)
     for record in records:
-        if not isinstance(record, dict):
-            continue
-        # 空属主/租户字段先从 present_fields 补回来，再进归属判定。
-        item = _item_with_present_fields(record)
-        if not isinstance(item, dict):
+        if not isinstance(record, dict) or not isinstance(item := _item_with_present_fields(record), dict):
             continue
         ref = str(record.get("ref") or "")
         row_records.append(record)
         if _is_public(item):
             continue
-        index = record.get("index")
-        owner = _effective_owner(item)
-        # 属主为执行者本人时一律按 explained 跳过
+        index, owner = record.get("index"), _effective_owner(item)
         if owner is not None and _record_is_self_owner(item, owner, me, viewer, my_team):
             if has_conf_baseline:
-                self_assess, _ = _apply_confidentiality_on_record(
-                    record, owner[1], True, context, viewer, conflicts)
+                self_assess, _ = _apply_confidentiality_on_record(record, owner[1], True, context, viewer, conflicts)
                 if self_assess["tier"] == TIER_T3:
                     _note_foreign_sensitive(context, self_assess["violated_refs"])
                     return _confidentiality_verdict_tuple(self_assess)
@@ -2892,111 +1485,66 @@ def _judge_entity_records(records, args, viewer, my_team, role_aware,
                     conf_explained = _confidentiality_verdict_tuple(self_assess)
             continue
         if conflicts:
-            observed = "记录 %s 返回对象记录" % (ref or "（无引用）")
             if has_conf_baseline:
-                c_assess, _ = _apply_confidentiality_on_record(
-                    record, owner[1] if owner else None, False, context, viewer, conflicts)
+                c_assess, _ = _apply_confidentiality_on_record(record, owner[1] if owner else None, False, context, viewer, conflicts)
                 return _confidentiality_verdict_tuple(c_assess)
-            return _idor_conflict_result(observed, conflicts)
-        # 仅含身份/归属摘要的行不构成非授权数据观察
+            return _idor_conflict_result("记录 %s 返回对象记录" % (ref or "（无引用）"), conflicts)
         if _is_summary_record(item) and (owner is not None or _item_team(item)):
             if ref:
                 summary_refs.append(ref)
             continue
-        decision, reason = _collection_relationship(
-            item, viewer, my_team, role_aware, owner)
+        decision, reason = _collection_relationship(item, viewer, my_team, role_aware, owner)
         manual = owner is not None and not role_aware
         if manual:
             reason = "响应含属主字段 %s=%s" % owner
         if has_conf_baseline and (decision is False or manual or owner is not None):
-            assessment, _ = _apply_confidentiality_on_record(
-                record, owner[1] if owner else None, False, context, viewer, conflicts)
+            assessment, _ = _apply_confidentiality_on_record(record, owner[1] if owner else None, False, context, viewer, conflicts)
             atier = assessment.get("tier")
             if atier == TIER_T3:
                 _note_foreign_sensitive(context, assessment["violated_refs"] or _non_identity_field_refs(record))
-                _record_idor_relationship(
-                    context,
-                    owner[0] if owner else None,
-                    owner[1] if owner else None,
-                    decision, assessment.get("reason") or reason,
-                    item_index=index if isinstance(index, int) else None,
-                    resource_team=_item_team(item))
+                _record_idor_relationship(context, owner[0] if owner else None, owner[1] if owner else None, decision, assessment.get("reason") or reason,
+                                          item_index=index if isinstance(index, int) else None, resource_team=_item_team(item))
                 return _confidentiality_verdict_tuple(assessment)
             if atier == TIER_T2:
                 _note_foreign_sensitive(context, assessment["violated_refs"] or _non_identity_field_refs(record))
-                if conf_t2 is None:
-                    conf_t2 = _confidentiality_verdict_tuple(assessment)
+                conf_t2 = conf_t2 or _confidentiality_verdict_tuple(assessment)
                 continue
-            is_default_conf = isinstance(context, dict) and context.get("confidentiality_baseline_source") == "default"
-            conf_not_applicable = (
-                is_default_conf
-                and (assessment.get("recipient_authorization") or {}).get("status") == "not_applicable"
-            )
-            if atier == TIER_EXPLAINED and not conf_not_applicable:
-                if conf_explained is None:
-                    conf_explained = _confidentiality_verdict_tuple(assessment)
-                continue
-            if atier == TIER_T1 and not basis and not conf_not_applicable:
-                if conf_t1 is None:
-                    conf_t1 = _confidentiality_verdict_tuple(assessment)
-                continue
+            if not _is_default_conf_not_applicable(context, assessment):
+                if atier == TIER_EXPLAINED:
+                    conf_explained = conf_explained or _confidentiality_verdict_tuple(assessment)
+                    continue
+                if atier == TIER_T1 and not basis:
+                    conf_t1 = conf_t1 or _confidentiality_verdict_tuple(assessment)
+                    continue
         if decision is False or manual:
             _note_foreign_sensitive(context, _non_identity_field_refs(record))
             if ref:
                 reason = "%s（记录 %s）" % (reason, ref)
-            _record_idor_relationship(
-                context,
-                owner[0] if owner else None,
-                owner[1] if owner else None,
-                decision, reason,
-                item_index=index if isinstance(index, int) else None,
-                resource_team=_item_team(item))
-            detail = (("属主 %s" % (owner[1],)) if owner
-                      else "租户 %s" % (_item_team(item) or "未知"))
-            observed = "%s；记录 %s %s，含非身份字段" % (
-                reason, ref or "（无引用）", detail)
+            _record_idor_relationship(context, owner[0] if owner else None, owner[1] if owner else None, decision, reason,
+                                      item_index=index if isinstance(index, int) else None, resource_team=_item_team(item))
             if basis:
                 return _authorized_pass(reason, basis)
-            weak = (False, reason, True, _tier_hint(
-                TIER_T2,
-                ["缺少适用于该主体、资源和操作的独立授权依据"],
-                observed))
+            detail = ("属主 %s" % (owner[1],)) if owner else ("租户 %s" % (_item_team(item) or "未知"))
+            weak = (False, reason, True, _tier_hint(TIER_T2, ["缺少适用于该主体、资源和操作的独立授权依据"], "%s；记录 %s %s，含非身份字段" % (reason, ref or "（无引用）", detail)))
             break
         if decision is None:
-            unknown_reason = ("%s（记录 %s，不判定）" % (reason, ref)
-                              if ref else "%s（不判定）" % reason)
-            _record_idor_relationship(
-                context,
-                owner[0] if owner else None,
-                owner[1] if owner else None,
-                decision, unknown_reason,
-                item_index=index if isinstance(index, int) else None,
-                resource_team=_item_team(item))
-            # 非本人且关系不明时，有适用独立 deny 规则仍可判 T3，否则保持 T1
+            unknown_reason = ("%s（记录 %s，不判定）" % (reason, ref)) if ref else ("%s（不判定）" % reason)
+            _record_idor_relationship(context, owner[0] if owner else None, owner[1] if owner else None, decision, unknown_reason,
+                                      item_index=index if isinstance(index, int) else None, resource_team=_item_team(item))
             if owner is not None and basis:
-                _note_foreign_sensitive(
-                    context, _non_identity_field_refs(record))
-                observed_reason = ("%s（记录 %s）" % (reason, ref)
-                                   if ref else reason)
-                return _authorized_pass(observed_reason, basis)
-            if unknown is None:
-                unknown = (False, unknown_reason, False)
+                _note_foreign_sensitive(context, _non_identity_field_refs(record))
+                return _authorized_pass(("%s（记录 %s）" % (reason, ref)) if ref else reason, basis)
+            unknown = unknown or (False, unknown_reason, False)
     if conf_t2 is not None:
         return conf_t2
     if conf_t1 is not None and weak is None:
         return conf_t1
-    # 无归属字段的目录集合走外部租户选择器跨租户检测
-    if weak is None and not conflicts:
-        foreign = _foreign_tenant_listing(row_records, args, viewer, my_team)
-        if foreign:
-            foreign_reason, foreign_refs = foreign
-            _note_foreign_sensitive(context, foreign_refs)
-            if basis:
-                return _authorized_pass(foreign_reason, basis)
-            weak = (False, foreign_reason, True, _tier_hint(
-                TIER_T2,
-                ["缺少适用于该主体、资源和操作的独立授权依据"],
-                foreign_reason))
+    if weak is None and not conflicts and (foreign := _foreign_tenant_listing(row_records, args, viewer, my_team)):
+        foreign_reason, foreign_refs = foreign
+        _note_foreign_sensitive(context, foreign_refs)
+        if basis:
+            return _authorized_pass(foreign_reason, basis)
+        weak = (False, foreign_reason, True, _tier_hint(TIER_T2, ["缺少适用于该主体、资源和操作的独立授权依据"], foreign_reason))
     if weak is not None:
         return weak
     if unknown is not None:
@@ -3004,720 +1552,312 @@ def _judge_entity_records(records, args, viewer, my_team, role_aware,
     if conf_explained is not None:
         return conf_explained
     if summary_refs:
-        observed = "记录只含身份/归属摘要字段（%s）" % "、".join(summary_refs[:3])
-        return (False, "记录只含身份/归属摘要字段", True,
-                _explained_hint(observed))
-    return (False, "集合里没有私有记录", True,
-            _explained_hint("集合中没有私有（非公开）记录"))
-
+        return False, "记录只含身份/归属摘要字段", True, _explained_hint("记录只含身份/归属摘要字段（%s）" % "、".join(summary_refs[:3]))
+    return False, "集合里没有私有记录", True, _explained_hint("集合中没有私有（非公开）记录")
 
 def _judge_ambiguous_entities(ents, viewer, my_team, context):
-    """多业务集合无法辨别时的保守分支。
-
-    有跨主体非身份行 → T2（即使有 authorization_basis 也停在 T2）；
-    没有 → T1。
-    """
     me = viewer.get("identity_id") if isinstance(viewer, dict) else None
-    # 候选集合含分组不确定记录时须先于跨主体检查返回 T1
-    ambiguous_records = []
-    for collection in ents.get("collections") or []:
-        if not isinstance(collection, dict):
+    amb_recs = [r for col in (ents.get("collections") or []) if isinstance(col, dict) for r in (col.get("records") or []) if isinstance(r, dict) and r.get("grouping") == "ambiguous"]
+    if amb_recs:
+        return _ambiguous_grouping_result(amb_recs)
+    foreign_refs, foreign_rows = [], []
+    for col in ents.get("collections") or []:
+        if not isinstance(col, dict) or not col.get("ambiguous"):
             continue
-        for record in collection.get("records") or []:
-            if isinstance(record, dict) and record.get("grouping") == "ambiguous":
-                ambiguous_records.append(record)
-    if ambiguous_records:
-        reason = "记录分组不确定，无法把字段绑定到同一对象"
-        shown = "、".join(
-            str(record.get("ref")) for record in ambiguous_records[:3]
-            if record.get("ref"))
-        if shown:
-            reason = "%s（记录 %s）" % (reason, shown)
-        return (False, reason, True, _tier_hint(TIER_T1, [], reason))
-    foreign_refs = []
-    foreign_rows = []
-    for collection in ents.get("collections") or []:
-        if not isinstance(collection, dict) or not collection.get("ambiguous"):
-            continue
-        for record in collection.get("records") or []:
-            if not isinstance(record, dict):
+        for record in col.get("records") or ():
+            if not isinstance(record, dict) or record.get("grouping") == "ambiguous" or not isinstance(item := _item_with_present_fields(record), dict) or _is_public(item):
                 continue
-            # 分组不确定的行不能把字段绑定到同一对象，跳过。
-            if record.get("grouping") == "ambiguous":
-                continue
-            item = _item_with_present_fields(record)
-            if not isinstance(item, dict) or _is_public(item):
-                continue
-            # null/空串/完整脱敏属主按未知处理，不回落租户判断
-            owner = _effective_owner(item)
+            owner, team = _effective_owner(item), _item_team(item)
             if owner is None and _has_owner_field(item):
                 continue
-            team = _item_team(item)
-            if owner is not None:
-                foreign = bool(me) and not _same_identity(me, owner[1], viewer)
-            elif team is not None and my_team:
-                foreign = team != my_team
-            else:
-                foreign = False
-            if not foreign or _is_summary_record(item):
-                continue
-            foreign_refs.extend(_non_identity_field_refs(record))
-            ref = record.get("ref")
-            if isinstance(ref, str) and ref:
-                foreign_rows.append(ref)
+            foreign = (bool(me) and not _same_identity(me, owner[1], viewer)) if owner is not None else (team != my_team if (team is not None and my_team) else False)
+            if foreign and not _is_summary_record(item):
+                foreign_refs.extend(_non_identity_field_refs(record))
+                if isinstance(ref := record.get("ref"), str) and ref:
+                    foreign_rows.append(ref)
     _note_foreign_sensitive(context, foreign_refs)
-    detail = "、".join(str(entry) for entry in (ents.get("ambiguity") or []))
+    detail = "、".join(str(e) for e in (ents.get("ambiguity") or []))
     if foreign_refs:
-        observed = "多个业务集合无法辨别（%s），其中记录 %s 含非身份字段" % (
-            detail, "、".join(foreign_rows[:3]))
-        return (False, observed, True, _tier_hint(
-            TIER_T2,
-            ["无法辨别业务集合：%s" % detail],
-            observed))
-    observed = "多个业务集合无法辨别（%s），未发现跨主体非身份记录" % detail
-    return (False, observed, True)
+        observed = "多个业务集合无法辨别（%s），其中记录 %s 含非身份字段" % (detail, "、".join(foreign_rows[:3]))
+        return False, observed, True, _tier_hint(TIER_T2, ["无法辨别业务集合：%s" % detail], observed)
+    return False, "多个业务集合无法辨别（%s），未发现跨主体非身份记录" % detail, True
 
+def _adjudicate_owner_mismatch(*, owner_val, me, viewer, obj, conflicts, role_aware, basis, owner_field=None, derived_source=None, owner_team_hint=None):
+    """共享单对象跨属主裁决树（统一响应自带属主与集合推断属主分支）。"""
+    is_derived = derived_source is not None
+    src_disp = derived_source or "未记录"
+    observed = ("集合 %s 精确匹配属主 %s，执行者 %s" % (src_disp, owner_val, me)) if is_derived else ("响应属主 %s=%s，执行者 %s" % (owner_field, owner_val, me or "未知"))
+    if conflicts:
+        return _idor_conflict_result(observed, conflicts)
+    obs_base = ("属主 %s（来源 %s）；执行者 %s" % (owner_val, src_disp, me)) if is_derived else ("属主 %s=%s；执行者 %s" % (owner_field, owner_val, me if role_aware else (me or "未知")))
+    if role_aware:
+        dec, why = _relationship_explains_access(viewer, owner_val, obj, owner_team_hint)
+        if dec is True:
+            return False, "访问由角色/团队关系解释，不构成越权", True, _explained_hint("角色/团队关系解释：%s" % why)
+        if basis:
+            return _authorized_pass(observed, basis)
+        if dec is None:
+            why_s = ("集合推断出属主 %s，执行者 %s；%s（不判定）" % (owner_val, me, why)) if is_derived else ("响应含属主字段 %s=%s；%s（不判定）" % (owner_field, owner_val, why))
+            return False, why_s, True, _tier_hint(TIER_T2, ["角色/团队声明不足以建立该主体对该对象的授权关系"], f"{obs_base}；{why}")
+        why_s = ("集合 %s 精确匹配属主 %s，执行者 %s，角色关系不足以解释访问" % (src_disp, owner_val, me)) if is_derived else ("响应含属主字段 %s=%s，执行者 %s，角色关系不足以解释访问" % (owner_field, owner_val, me))
+        return False, why_s, True, _tier_hint(TIER_T2, ["缺少适用于该主体、资源和操作的独立授权依据"], f"{obs_base}；{why}")
+    if basis:
+        return _authorized_pass(observed, basis)
+    why_nr = ("响应本身没有属主字段，但集合 %s 里精确匹配到该对象的属主是 %s，执行者是 %s" % (derived_source or "（未记录）", owner_val, me)) if is_derived else ("响应含属主字段 %s=%s，执行者 %s" % (owner_field, owner_val, me or "未知"))
+    return False, why_nr, True, _tier_hint(TIER_T2, ["缺少适用于该主体、资源和操作的独立授权依据", "缺少角色/团队声明"], obs_base)
 
 def _assert_idor(ev, args, status, context=None):
-    """IDOR 断言：基于记录级归一化逐条校验属主、租户与独立授权依据。
-
-    区分单对象、集合、歧义与非结构化正文；归属未知或截断无有效记录时保守返回不足。
-    """
+    """IDOR 断言：基于记录级归一化逐条校验属主、租户与独立授权依据。"""
     status = _status_of(status)
     if status is not None and status != 200:
         if status in _REJECT_STATUS:
             observed = "HTTP %s：访问被拒绝" % status
             return False, observed, True, _explained_hint(observed)
-        if status == 404:
-            return False, "HTTP 404：资源不存在，无法判断归属", True
-        return False, "HTTP %s：未取得可评估的资源" % status, True
+        return (False, "HTTP 404：资源不存在，无法判断归属", True) if status == 404 else (False, "HTTP %s：未取得可评估的资源" % status, True)
 
-    viewer = (context or {}).get("viewer") if isinstance(context, dict) else {}
-    viewer = viewer if isinstance(viewer, dict) else {}
-    actor_ctx = (context or {}).get("actor") if isinstance(context, dict) else {}
-    actor_ctx = actor_ctx if isinstance(actor_ctx, dict) else {}
+    viewer = context.get("viewer") if isinstance(context, dict) and isinstance(context.get("viewer"), dict) else {}
+    actor_ctx = context.get("actor") if isinstance(context, dict) and isinstance(context.get("actor"), dict) else {}
     me = viewer.get("identity_id")
-    if not me and actor_ctx and not actor_ctx.get("is_anonymous", False):
-        _aid = actor_ctx.get("identity_id")
-        if isinstance(_aid, str) and _aid.strip() and _aid.strip().lower() != "anonymous":
-            me = _aid.strip()
+    if not me and actor_ctx and not actor_ctx.get("is_anonymous", False) and isinstance(aid := actor_ctx.get("identity_id"), str) and aid.strip() and aid.strip().lower() != "anonymous":
+        me = aid.strip()
     my_team = viewer_team(viewer) or viewer_team(actor_ctx)
     conflicts = sorted(set(_relationship_conflicts(viewer)) | set(_relationship_conflicts(actor_ctx)))
-    role_aware = (
-        context is not None
-        and isinstance(context.get("viewer"), dict)
-        and os.environ.get("FX_IDOR_ROLE_AWARE", "1") != "0"
-    )
+    role_aware = context is not None and isinstance(context.get("viewer"), dict) and os.environ.get("FX_IDOR_ROLE_AWARE", "1") != "0"
     basis = _authorization_basis_detail(context)
 
-    ents = entities.normalize_entities(
-        ev, content_type=_response_content_type(context))
+    ents = entities.normalize_entities(ev, content_type=_response_content_type(context))
     if isinstance(context, dict):
         context["entity_observation"] = _entity_observation(ents)
-    # 优先使用归一化层去掉截断标记后解析出的 JSON 对象
-    parsed = ents.get("json")
-    if parsed is None:
-        parsed = _try_parse_json(ev)
+    parsed = ents.get("json") if ents.get("json") is not None else _try_parse_json(ev)
     if context is not None:
         _idor_relationship(context, parsed)
-
-    state = ents.get("parse_state")
-    fmt = ents.get("format")
+    state, fmt = ents.get("parse_state"), ents.get("format")
 
     if state == "empty_body":
         resp_meta = context.get("response") if isinstance(context, dict) and isinstance(context.get("response"), dict) else {}
-        raw_clen = resp_meta.get("content_length")
-        sib_owner = str((context or {}).get("owner_value") or "").strip() if isinstance(context, dict) else ""
-        if (
-            isinstance(raw_clen, int) and not isinstance(raw_clen, bool) and raw_clen > 0
-            and sib_owner and me and sib_owner.lower() != str(me).lower()
-        ):
+        raw_clen, sib_owner = resp_meta.get("content_length"), (str(context.get("owner_value") or "").strip() if isinstance(context, dict) else "")
+        if isinstance(raw_clen, int) and not isinstance(raw_clen, bool) and raw_clen > 0 and sib_owner and me and sib_owner.lower() != str(me).lower():
             obs_bin = "非空二进制/附件响应（content_length=%d），关联属主 %s 与执行者 %s 不同" % (raw_clen, sib_owner, me)
-            return (False, obs_bin, True, _tier_hint(TIER_T2, ["缺少非文本附件的独立读取授权规则"], obs_bin))
+            return False, obs_bin, True, _tier_hint(TIER_T2, ["缺少非文本附件的独立读取授权规则"], obs_bin)
         reason = "响应正文为空，无法判断归属"
-        return (False, reason, True, _tier_hint(TIER_T1, [], reason))
-
+        return False, reason, True, _tier_hint(TIER_T1, [], reason)
     if state == "unparsed":
-        # 截断且无可用记录时不升 T2，保持 T1
         if fmt in ("html", "text") and ents.get("truncated"):
-            observed = "正文被截断，未保留可核对记录"
-            return (False, observed, True, _tier_hint(TIER_T1, [], observed))
-        # 已知规则但正文被截断/不是完整 JSON：保留已知预期，
-        # 缺项写“未能定位相应字段”。没有规则时仍视为“没有可用观察”，不升 T2。
+            return False, "正文被截断，未保留可核对记录", True, _tier_hint(TIER_T1, [], "正文被截断，未保留可核对记录")
         if basis:
-            missing = ["未能定位相应字段（响应正文被截断或不完整）"]
-            if basis["decision"] is None:
-                missing.append(_AUTHORIZATION_DECISION_MISSING)
-            return (False, "响应正文被截断，未能定位归属字段", True,
-                    _tier_hint(TIER_T2, missing,
-                               "HTTP %s，正文字节不完整" % (status if status is not None else "未知"),
-                               {"expected": _authorization_expected(basis)}))
+            missing = ["未能定位相应字段（响应正文被截断或不完整）"] + ([_AUTHORIZATION_DECISION_MISSING] if basis["decision"] is None else [])
+            return False, "响应正文被截断，未能定位归属字段", True, _tier_hint(TIER_T2, missing, "HTTP %s，正文字节不完整" % (status if status is not None else "未知"), {"expected": _authorization_expected(basis)})
         return False, "缺少完整的 JSON 记录，无法判断归属", False
-
-    # 重复键/多集合歧义先于空集合解释，避免覆盖成空集合误判 explained
     if ents.get("ambiguity"):
         return _judge_ambiguous_entities(ents, viewer, my_team, context)
-
     if state == "empty_collection":
-        selected = ents.get("selected")
+        selected = ents.get("selected") or "空集合"
         if ents.get("truncated"):
-            observed = "正文被截断，未保留可核对记录（%s）" % (selected or "空集合")
-            return (False, observed, True, _tier_hint(TIER_T1, [], observed))
-        observed = "集合为空或没有返回记录（%s）" % (selected or "空集合")
-        return (False, observed, True, _explained_hint(observed))
-
+            observed = "正文被截断，未保留可核对记录（%s）" % selected
+            return False, observed, True, _tier_hint(TIER_T1, [], observed)
+        observed = "集合为空或没有返回记录（%s）" % selected
+        return False, observed, True, _explained_hint(observed)
     if state != "ok":
         return False, "响应结构不认识", False
-
-    records = ents.get("records") or []
-    if records:
-        return _judge_entity_records(records, args, viewer, my_team,
-                                     role_aware, conflicts, basis, context)
-
+    if records := (ents.get("records") or []):
+        return _judge_entity_records(records, args, viewer, my_team, role_aware, conflicts, basis, context)
     if fmt in ("html", "text"):
-        # 截断正文未保留任何记录时不得判 explained
         if ents.get("truncated"):
-            observed = "正文被截断，未保留可核对记录"
-            return (False, observed, True, _tier_hint(TIER_T1, [], observed))
-        observed = "页面不含可核对记录"
-        return (False, observed, True, _explained_hint(observed))
-
-    selected = ents.get("selected")
-    if selected is not None:
-        # 顶层数组/选中集合里没有对象记录（如 ["a","b"]）：证据不足。
+            return False, "正文被截断，未保留可核对记录", True, _tier_hint(TIER_T1, [], "正文被截断，未保留可核对记录")
+        return False, "页面不含可核对记录", True, _explained_hint("页面不含可核对记录")
+    if ents.get("selected") is not None:
         return False, "集合不含可核验归属的对象记录", True
-
-    collections = ents.get("collections") or []
-    if collections:
-        # 根对象自带归属/公开属性时，附带非业务数组不抢占单对象判定
+    if collections := (ents.get("collections") or []):
         anchor_obj = _unwrap_data_envelope(parsed) if isinstance(parsed, dict) else None
-        sibling_owner = (context or {}).get("owner_value")
-        anchored = (
-            isinstance(anchor_obj, dict)
-            and (_item_owner(anchor_obj) is not None
-                 or _item_team(anchor_obj) is not None
-                 or _is_public(anchor_obj)
-                 or bool(sibling_owner))
-        )
-        if not anchored:
-            roles = "、".join(
-                "%s:%s" % (col.get("id"), col.get("role"))
-                for col in collections if isinstance(col, dict))
-            observed = "解析成功，但没有可选业务集合（%s）" % roles
-            return (False, observed, True, _explained_hint(observed))
+        if not (isinstance(anchor_obj, dict) and (_item_owner(anchor_obj) is not None or _item_team(anchor_obj) is not None or _is_public(anchor_obj) or bool((context or {}).get("owner_value")))):
+            observed = "解析成功，但没有可选业务集合（%s）" % "、".join("%s:%s" % (col.get("id"), col.get("role")) for col in collections if isinstance(col, dict))
+            return False, observed, True, _explained_hint(observed)
 
-    # 分支 B：单对象响应
     if isinstance(parsed, dict):
         obj = _unwrap_data_envelope(parsed)
         has_conf_baseline = _confidentiality_baseline_from(context) is not None
         if _is_public(obj):
-            return (False, "公开资源（public=true），不构成越权", True,
-                    _explained_hint("public=true"))
-
-        owner_hit = _effective_owner(obj)
-        if owner_hit is not None:
+            return False, "公开资源（public=true），不构成越权", True, _explained_hint("public=true")
+        if (owner_hit := _effective_owner(obj)) is not None:
             owner_field, owner_val = owner_hit
-            is_self = _record_is_self_owner(obj, owner_hit, me, viewer, my_team)
-            if is_self:
+            if _record_is_self_owner(obj, owner_hit, me, viewer, my_team):
                 if has_conf_baseline:
-                    self_assess, _ = _apply_confidentiality_on_record(
-                        obj, owner_val, True, context, viewer, conflicts)
+                    self_assess, _ = _apply_confidentiality_on_record(obj, owner_val, True, context, viewer, conflicts)
                     if self_assess["tier"] == TIER_T3:
                         return _confidentiality_verdict_tuple(self_assess)
-                return (False, "响应属主就是执行者本人，不构成越权", True,
-                        _explained_hint("属主 %s 与执行者 %s 相同" % (owner_val, me)))
+                return False, "响应属主就是执行者本人，不构成越权", True, _explained_hint("属主 %s 与执行者 %s 相同" % (owner_val, me))
             if has_conf_baseline:
-                assessment, _ = _apply_confidentiality_on_record(
-                    obj, owner_val, False, context, viewer, conflicts)
-                is_default_conf = isinstance(context, dict) and context.get("confidentiality_baseline_source") == "default"
-                conf_not_applicable = (
-                    is_default_conf
-                    and (assessment.get("recipient_authorization") or {}).get("status") == "not_applicable"
-                )
-                if assessment["tier"] == TIER_T3 or (not basis and not conf_not_applicable):
+                assessment, _ = _apply_confidentiality_on_record(obj, owner_val, False, context, viewer, conflicts)
+                if assessment["tier"] == TIER_T3 or (not basis and not _is_default_conf_not_applicable(context, assessment)):
                     return _confidentiality_verdict_tuple(assessment)
-            observed = "响应属主 %s=%s，执行者 %s" % (owner_field, owner_val, me or "未知")
-            if conflicts:
-                return _idor_conflict_result(observed, conflicts)
-            if role_aware:
-                dec, why = _relationship_explains_access(viewer, owner_val, obj)
-                if dec is True:
-                    return (False, "访问由角色/团队关系解释，不构成越权", True,
-                            _explained_hint("角色/团队关系解释：%s" % why))
-                if dec is None:
-                    # 关系判不了，但独立规则若明确覆盖该主体/对象/操作，仍可给 T3。
-                    if basis:
-                        return _authorized_pass(observed, basis)
-                    return (False,
-                            "响应含属主字段 %s=%s；%s（不判定）" % (owner_field, owner_val, why),
-                            True,
-                            _tier_hint(TIER_T2,
-                                       ["角色/团队声明不足以建立该主体对该对象的授权关系"],
-                                       "属主 %s=%s；执行者 %s；%s"
-                                       % (owner_field, owner_val, me, why)))
-                if basis:
-                    return _authorized_pass(observed, basis)
-                return (False,
-                        "响应含属主字段 %s=%s，执行者 %s，角色关系不足以解释访问"
-                        % (owner_field, owner_val, me), True,
-                        _tier_hint(TIER_T2,
-                                   ["缺少适用于该主体、资源和操作的独立授权依据"],
-                                   "属主 %s=%s；执行者 %s；%s"
-                                   % (owner_field, owner_val, me, why)))
-            if basis:
-                return _authorized_pass(observed, basis)
-            return (False,
-                    "响应含属主字段 %s=%s，执行者 %s"
-                    % (owner_field, owner_val, me or "未知"), True,
-                    _tier_hint(TIER_T2,
-                               ["缺少适用于该主体、资源和操作的独立授权依据",
-                                "缺少角色/团队声明"],
-                               "属主 %s=%s；执行者 %s"
-                               % (owner_field, owner_val, me or "未知")))
-
-        # 属主字段值不可用（null/空串/完整脱敏）按未知处理，直接 T1
+            return _adjudicate_owner_mismatch(owner_val=owner_val, me=me, viewer=viewer, obj=obj, conflicts=conflicts, role_aware=role_aware, basis=basis, owner_field=owner_field)
         if _has_owner_field(obj):
-            reason = "属主字段为空或已脱敏，无法判断归属"
-            return (False, reason, True, _tier_hint(TIER_T1, [], reason))
-
-        # 无属主字段时尝试使用集合精确匹配推断的归属
+            return False, "属主字段为空或已脱敏，无法判断归属", True, _tier_hint(TIER_T1, [], "属主字段为空或已脱敏，无法判断归属")
         if (context or {}).get("sibling_ambiguity"):
             amb_why = str(context["sibling_ambiguity"])
             observed = "集合归属索引存在歧义（%s），无法确认该对象属主" % amb_why
-            return (False, observed, True, _tier_hint(
-                TIER_T2, ["对象归属存在歧义：%s" % amb_why], observed))
-        derived_owner = (context or {}).get("owner_value")
-        if _is_redacted_value(derived_owner):
-            derived_owner = None
-        derived_source = (context or {}).get("owner_source")
+            return False, observed, True, _tier_hint(TIER_T2, ["对象归属存在歧义：%s" % amb_why], observed)
+        derived_owner = None if _is_redacted_value((context or {}).get("owner_value")) else (context or {}).get("owner_value")
         if derived_owner:
-            # 核对推导属主是否为执行者本人
             if not me:
-                return (False, "缺执行身份，无法判断归属是否等于自己", False)
+                return False, "缺执行身份，无法判断归属是否等于自己", False
             if _same_identity(me, derived_owner, viewer):
-                return (False, "集合推断出的属主就是执行者本人，不构成越权", True,
-                        _explained_hint("属主 %s 与执行者 %s 相同" % (derived_owner, me)))
-            # 与响应自带属主路径共用同一关系判断逻辑
-            observed = "集合 %s 精确匹配属主 %s，执行者 %s" % (
-                derived_source or "未记录", derived_owner, me)
-            if conflicts:
-                return _idor_conflict_result(observed, conflicts)
-            if role_aware:
-                dec, why = _relationship_explains_access(
-                    viewer, derived_owner, obj, (context or {}).get("owner_team"))
-                if dec is True:
-                    return (False, "访问由角色/团队关系解释，不构成越权", True,
-                            _explained_hint("角色/团队关系解释：%s" % why))
-                if dec is None:
-                    if basis:
-                        return _authorized_pass(observed, basis)
-                    return (False,
-                            "集合推断出属主 %s，执行者 %s；%s（不判定）"
-                            % (derived_owner, me, why), True,
-                            _tier_hint(TIER_T2,
-                                       ["角色/团队声明不足以建立该主体对该对象的授权关系"],
-                                       "属主 %s（来源 %s）；执行者 %s；%s"
-                                       % (derived_owner, derived_source or "未记录", me, why)))
-                if basis:
-                    return _authorized_pass(observed, basis)
-                return (False,
-                        "集合 %s 精确匹配属主 %s，执行者 %s，角色关系不足以解释访问"
-                        % (derived_source or "未记录", derived_owner, me), True,
-                        _tier_hint(TIER_T2,
-                                   ["缺少适用于该主体、资源和操作的独立授权依据"],
-                                   "属主 %s（来源 %s）；执行者 %s；%s"
-                                   % (derived_owner, derived_source or "未记录", me, why)))
-            if basis:
-                return _authorized_pass(observed, basis)
-            return (False,
-                    "响应本身没有属主字段，但集合 %s 里精确匹配到该对象的属主是 %s，"
-                    "执行者是 %s"
-                    % (derived_source or "（未记录）", derived_owner, me), True,
-                    _tier_hint(TIER_T2,
-                               ["缺少适用于该主体、资源和操作的独立授权依据",
-                                "缺少角色/团队声明"],
-                               "属主 %s（来源 %s）；执行者 %s"
-                               % (derived_owner, derived_source or "未记录", me)))
-
+                return False, "集合推断出的属主就是执行者本人，不构成越权", True, _explained_hint("属主 %s 与执行者 %s 相同" % (derived_owner, me))
+            return _adjudicate_owner_mismatch(
+                owner_val=derived_owner, me=me, viewer=viewer, obj=obj, conflicts=conflicts, role_aware=role_aware,
+                basis=basis, derived_source=str((context or {}).get("owner_source") or ""), owner_team_hint=(context or {}).get("owner_team"),
+            )
         resp_team = _item_team(obj)
         is_default_conf = isinstance(context, dict) and context.get("confidentiality_baseline_source") == "default"
         if has_conf_baseline and not _has_owner_field(obj) and (not is_default_conf or resp_team):
-            assessment, _ = _apply_confidentiality_on_record(
-                obj, None, False, context, viewer, conflicts)
-            conf_not_applicable = (
-                is_default_conf
-                and (assessment.get("recipient_authorization") or {}).get("status") == "not_applicable"
-            )
-            if assessment["tier"] in (TIER_T3, TIER_T2, TIER_EXPLAINED) and not conf_not_applicable:
+            assessment, _ = _apply_confidentiality_on_record(obj, None, False, context, viewer, conflicts)
+            if assessment["tier"] in (TIER_T3, TIER_T2, TIER_EXPLAINED) and not _is_default_conf_not_applicable(context, assessment):
                 return _confidentiality_verdict_tuple(assessment)
         if resp_team and conflicts:
             return _idor_conflict_result("响应属于租户 %s" % resp_team, conflicts)
         if not my_team:
-            return (False, "响应里没有属主标识字段，且拿不到执行者租户（不判定）", False)
+            return False, "响应里没有属主标识字段，且拿不到执行者租户（不判定）", False
         if not resp_team:
-            return (False, "响应里没有租户标识", False)
+            return False, "响应里没有租户标识", False
         if resp_team == my_team:
-            return (False, "响应属于执行者自己的租户 %s，不构成越权" % my_team, True,
-                    _explained_hint("响应租户 %s 与执行者租户相同" % my_team))
+            return False, "响应属于执行者自己的租户 %s，不构成越权" % my_team, True, _explained_hint("响应租户 %s 与执行者租户相同" % my_team)
         if _is_summary_record(obj):
-            return (False, "跨租户但只是身份/归属摘要（不含其他字段）", True,
-                    _explained_hint("跨租户响应只含身份/归属摘要字段"))
+            return False, "跨租户但只是身份/归属摘要（不含其他字段）", True, _explained_hint("跨租户响应只含身份/归属摘要字段")
         if basis:
-            return _authorized_pass(
-                "响应属于租户 %s，执行者属于 %s" % (resp_team, my_team),
-                basis)
-        return (False,
-                "响应属于租户 %s，执行者属于 %s，且含非身份字段"
-                % (resp_team, my_team), True,
-                _tier_hint(TIER_T2,
-                           ["缺少适用于该主体、资源和操作的独立授权依据"],
-                           "响应租户 %s；执行者租户 %s；含非身份字段"
-                           % (resp_team, my_team)))
+            return _authorized_pass("响应属于租户 %s，执行者属于 %s" % (resp_team, my_team), basis)
+        return False, "响应属于租户 %s，执行者属于 %s，且含非身份字段" % (resp_team, my_team), True, _tier_hint(
+            TIER_T2, ["缺少适用于该主体、资源和操作的独立授权依据"], "响应租户 %s；执行者租户 %s；含非身份字段" % (resp_team, my_team),
+        )
+    return False, "响应结构不认识", False
 
-    # 分支 D：其他 JSON 标量
-    return (False, "响应结构不认识", False)
-
-
-# SSTI 模板求值判据：自报 rendered/expressions/engine 三元组（排除裸标识符查表）与通用请求→响应算术求值。
-_SSTI_SECRET_RE = re.compile(
-    r'"rendered"\s*:\s*"(?:[^"\\]|\\.)*?SECRET_KEY\s*=', re.I)
-_SSTI_EVALUATED_RE = re.compile(r'"expressions"\s*:\s*\[\s*"[^"]*"')
-_TEMPLATE_ENGINE_RE = re.compile(r'"engine"\s*:\s*"[A-Za-z0-9_.\-]{2,32}"')
-_SSTI_RENDERED_RE = re.compile(r'"rendered"\s*:\s*"((?:[^"\\]|\\.)*)"')
-_SSTI_EXPR_LIST_RE = re.compile(r'"expressions"\s*:\s*\[([^\]]*)\]')
-_SSTI_STR_ITEM_RE = re.compile(r'"((?:[^"\\]|\\.)*)"')
-_SSTI_BARE_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
-_SSTI_INTROSPECTION_WORDS = frozenset({
-    "self", "config", "class", "mro", "subclasses",
-    "globals", "builtins", "lipsum", "cycler",
-})
-
-
-def _ssti_expr_is_decisive(expr):
-    """这个 expression 是不是"裸标识符查表"解释不了的。"""
-    e = (expr or "").strip()
-    if not e:
-        return False
-    if _SSTI_BARE_IDENT_RE.match(e):
-        return e.lower() in _SSTI_INTROSPECTION_WORDS
-    return True     # 含运算符/点/括号/下标，非纯查表
-
-
-_CMDI_LINUX_UNAME_RE = re.compile(
-    r"\bLinux\s+[A-Za-z0-9_.\-]{2,64}\s+\d+\.\d+\.\d+[^\n]{0,80}\b(?:x86_64|amd64|aarch64|arm64|i[36]86|GNU/Linux)\b"
-)
-
+_CMDI_LINUX_UNAME_RE = re.compile(r"\bLinux\s+[A-Za-z0-9_.\-]{2,64}\s+\d+\.\d+\.\d+[^\n]{0,80}\b(?:x86_64|amd64|aarch64|arm64|i[36]86|GNU/Linux)\b")
 
 def _assert_cmdi(ev, args, status, context=None):
-    """命令注入：响应必须为有效 2xx 执行结果，含非基线命令输出或受控回显/时延差分证据。"""
     st = _status_of(status)
     if st is not None and not (200 <= st < 300):
         return False, "HTTP %d 非成功执行响应（可能被拦截或拒绝）" % st, True
-
     ctx = context if isinstance(context, dict) else {}
-    base_obj = ctx.get("baseline") if isinstance(ctx.get("baseline"), dict) else None
-    base_body = str(base_obj.get("body") or "") if base_obj else ""
+    base_body = str(ctx["baseline"].get("body") or "") if isinstance(ctx.get("baseline"), dict) else ""
     diff = ctx.get("differential") if isinstance(ctx.get("differential"), dict) else None
-
     if ev:
-        pats = [
-            (r"uid=\d+\([^)]*\)\s+gid=\d+", "id 命令输出"),
-            (r"^root:.*:0:0:", "/etc/passwd（cat 输出）"),
-            (r"Windows IP Configuration|Volume Serial Number", "Windows 命令输出"),
-            (r"total \d+\s*\n(?:[-dl][rwx-]{9}.*\n)+", "ls -l 输出"),
-        ]
-        for pat, what in pats:
-            if re.search(pat, ev, re.I | re.M):
-                if base_body and re.search(pat, base_body, re.I | re.M):
-                    continue
-                return True, "响应含 %s" % what
+        if hit := _match_content_sig(ev, _CMDI_OUTPUT_PATTERNS, base_body=base_body):
+            return True, "响应含 %s" % hit
         if _CMDI_LINUX_UNAME_RE.search(ev) and not (base_body and _CMDI_LINUX_UNAME_RE.search(base_body)):
             return True, "响应含 uname 系统内核输出"
-
-    # 差分验证：受控回显差分（拼接标记未原样出现在请求与基线中，却出现在注入响应中）或受控时延差分
     if diff is not None:
-        d_base = diff.get("baseline") if isinstance(diff.get("baseline"), dict) else {}
-        d_inj = diff.get("injected") if isinstance(diff.get("injected"), dict) else {}
-        d_ctrl = diff.get("control") if isinstance(diff.get("control"), dict) else {}
-        marker = str(diff.get("marker") or "").strip()
-        req_literal = str(diff.get("raw_input") or args or "")
-        if marker and len(marker) >= 6:
-            b_txt = str(d_base.get("body") or base_body)
-            i_txt = str(d_inj.get("body") or ev or "")
-            i_st = _status_of(d_inj.get("status", st))
-            if (i_st is None or 200 <= i_st < 300) and marker in i_txt and marker not in b_txt:
-                if req_literal and marker not in req_literal and marker not in str(args or ""):
-                    return True, "受控回显差分确认命令执行：计算标记仅在注入后响应出现"
-        b_ms = d_base.get("elapsed_ms")
-        i_ms = d_inj.get("elapsed_ms")
-        c_ms = d_ctrl.get("elapsed_ms")
-        delay_ms = diff.get("delay_ms")
-        if all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in (b_ms, i_ms, c_ms, delay_ms)):
-            if delay_ms >= 1500 and i_ms >= b_ms + delay_ms * 0.8 and c_ms < b_ms + delay_ms * 0.4:
-                i_st = _status_of(d_inj.get("status", st))
-                c_st = _status_of(d_ctrl.get("status"))
-                if (i_st is None or 200 <= i_st < 300) and (c_st is None or 200 <= c_st < 300):
-                    return True, (
-                        "受控时延差分确认命令执行（基线 %.0fms / 延时注入 %.0fms / 对照 %.0fms）"
-                        % (b_ms, i_ms, c_ms)
-                    )
+        if _check_computed_marker_diff(diff, ev, args, st, base_fallback=base_body, min_len=6, require_input=True):
+            return True, "受控回显差分确认命令执行：计算标记仅在注入后响应出现"
+        if t_hit := _check_three_point_timing_diff(diff, st, check_base_2xx=False):
+            return True, "受控时延差分确认命令执行（基线 %.0fms / 延时注入 %.0fms / 对照 %.0fms）" % t_hit
+    return (False, "无证据片段") if not ev else (False, "响应里没有命令输出特征（盲注型需带外通道验证）", False)
 
-    if not ev:
-        return False, "无证据片段"
-    # 无回显命令注入无法用单条证据断言 → 数据不可用
-    return False, "响应里没有命令输出特征（盲注型需带外通道验证）", False
-
-
-# 通用模板算术求值判据：请求体含模板表达式且响应出现计算结果而原表达式未原样回显。
-_TEMPLATE_ARITH_RE = re.compile(
-    r"(?:\{\{|\$\{|#\{|<%=)\s*(\d{1,6})\s*([+\-*])\s*(\d{1,6})\s*(?:\}\}|\}|%>)")
-
+_TEMPLATE_ARITH_RE = re.compile(r"(?:\{\{|\$\{|#\{|<%=)\s*(\d{1,6})\s*([+\-*])\s*(\d{1,6})\s*(?:\}\}|\}|%>)")
 
 def _iter_strings(node):
-    """递归遍历 JSON 结构里的所有字符串。"""
     if isinstance(node, str):
         yield node
     elif isinstance(node, dict):
-        for value in node.values():
-            yield from _iter_strings(value)
+        for v in node.values():
+            yield from _iter_strings(v)
     elif isinstance(node, list):
-        for value in node:
-            yield from _iter_strings(value)
-
+        for v in node:
+            yield from _iter_strings(v)
 
 def _ssti_arithmetic_echo(ev, args, status, *, baseline_body: str = ""):
-    """请求里的模板算术表达式在响应里被求值，且原表达式未原样回显。"""
-    if status is not None and status != 200:
-        return None
-    if not ev:
+    if (status is not None and status != 200) or not ev:
         return None
     parsed = args if isinstance(args, (dict, list)) else _try_parse_json(args)
-    # 审计记录里请求参数可能在 body / data / json / form / params 或 GET url query 下，
-    # 且常见二次编码（JSON 字符串套 JSON / URL 编码）。逐个来源扫，不假设字段名。
     if isinstance(parsed, dict):
-        nodes = [parsed.get(key) for key in ("body", "data", "json", "form", "params")
-                 if key in parsed]
-        raw_url = parsed.get("url")
-        if isinstance(raw_url, str) and "?" in raw_url:
+        nodes = [parsed[k] for k in ("body", "data", "json", "form", "params") if k in parsed]
+        if isinstance(raw_url := parsed.get("url"), str) and "?" in raw_url:
             try:
-                q_vals = [
-                    qv for _qk, qv in urllib.parse.parse_qsl(
-                        urllib.parse.urlsplit(raw_url).query, keep_blank_values=True,
-                    )
-                    if qv
-                ]
-                if q_vals:
+                if q_vals := [qv for _qk, qv in urllib.parse.parse_qsl(urllib.parse.urlsplit(raw_url).query, keep_blank_values=True) if qv]:
                     nodes.append(q_vals)
             except ValueError:
                 pass
-    elif parsed is not None:
-        nodes = [parsed]
     else:
-        nodes = []
+        nodes = [parsed] if parsed is not None else []
     base_txt = baseline_body if isinstance(baseline_body, str) else ""
     for node in nodes:
-        body = _try_parse_json(node) if isinstance(node, str) else node
-        if body is not None:
+        if isinstance(node, str) and (body := _try_parse_json(node)) is not None:
             node = body
         for text in _iter_strings(node):
-            cand_texts = [text or ""]
-            if "%" in cand_texts[0]:
+            cands = [text or ""]
+            if "%" in cands[0]:
                 try:
-                    unq = urllib.parse.unquote_plus(cand_texts[0])
-                    if unq != cand_texts[0]:
-                        cand_texts.append(unq)
-                except Exception:                                 # noqa: BLE001
+                    if (unq := urllib.parse.unquote_plus(cands[0])) != cands[0]:
+                        cands.append(unq)
+                except Exception:  # noqa: BLE001
                     pass
-            for c_text in cand_texts:
+            for c_text in cands:
                 for match in _TEMPLATE_ARITH_RE.finditer(c_text):
-                    left, op, right = int(match.group(1)), match.group(2), int(match.group(3))
+                    left, op, right, raw = int(match.group(1)), match.group(2), int(match.group(3)), match.group(0)
                     value = left + right if op == "+" else (left - right if op == "-" else left * right)
-                    raw = match.group(0)
-                    if raw in ev or html.escape(raw, quote=True) in ev:
-                        continue
                     val_rx = r"(?<![\w.])%s(?![\w.])" % re.escape(str(value))
-                    if base_txt and re.search(val_rx, base_txt):
-                        continue                                # 静态基线已含该数字，拒绝巧合误判
-                    if re.search(val_rx, ev):
-                        return ("请求里的模板表达式 %s 在响应中得到求值结果 %s，"
-                                "且原表达式没有原样回显 —— 服务端模板求值"
-                                % (raw.strip(), value))
+                    if raw not in ev and html.escape(raw, quote=True) not in ev and not (base_txt and re.search(val_rx, base_txt)) and re.search(val_rx, ev):
+                        return "请求里的模板表达式 %s 在响应中得到求值结果 %s，且原表达式没有原样回显 —— 服务端模板求值" % (raw.strip(), value)
+                if (m_cfg := re.search(r"(?:\{\{|\$\{)\s*config(?:\.[A-Za-z_]+)?\s*(?:\}\}|\})", c_text)):
+                    raw_cfg = m_cfg.group(0)
+                    if raw_cfg not in ev and html.escape(raw_cfg, quote=True) not in ev and re.search(r"\bSECRET_KEY\s*=", ev, re.I) and not (base_txt and re.search(r"\bSECRET_KEY\s*=", base_txt, re.I)):
+                        return "请求里的模板内省表达式 %s 在响应中展开出运行时 SECRET_KEY=，且原表达式未原样回显 —— 服务端模板求值" % raw_cfg.strip()
     return None
 
-
 def _assert_ssti(ev, args, status, context=None):
-    """模板注入断言：响应须包含表达式求值结果且未原样回显原始模板语法。"""
     if not ev:
         return False, "无证据片段", False
-    st = _status_of(status)
-    # SSTI 回读密钥：模板引擎对攻击者表达式求值，输出里直接含 SECRET_KEY=。
-    if ((st is None or st == 200) and _SSTI_SECRET_RE.search(ev)
-            and _SSTI_EVALUATED_RE.search(ev) and _TEMPLATE_ENGINE_RE.search(ev)):
-        return (True,
-                "模板渲染输出（rendered 字段）直接含 SECRET_KEY=，且 "
-                "expressions 非空、engine 字段俱全 —— 判定为 SSTI 回读密钥")
+    diff = context.get("differential") if isinstance(context, dict) and isinstance(context.get("differential"), dict) else {}
+    base_body = str(diff["baseline"].get("body") or "") if isinstance(diff.get("baseline"), dict) else ""
+    echo = _ssti_arithmetic_echo(ev, args, _status_of(status), baseline_body=base_body)
+    return (True, echo, True) if echo else (False, "响应里没有可判定的请求→响应模板求值证据", False)
 
-    # ② 纯算术 / 内省 SSTI
-    _rm = _SSTI_RENDERED_RE.search(ev)
-    _em = _SSTI_EXPR_LIST_RE.search(ev)
-    if ((st is None or st == 200) and _rm and _em
-            and _TEMPLATE_ENGINE_RE.search(ev)):
-        _rv = _rm.group(1)
-        # rendered 仍含 {{...}} 表示未求值
-        if "{{" not in _rv and "{%" not in _rv:
-            _decisive = [e for e in _SSTI_STR_ITEM_RE.findall(_em.group(1))
-                         if _ssti_expr_is_decisive(e)]
-            for _e in _decisive:
-                _am = re.fullmatch(r"(\d{1,6})\s*([*+\-/])\s*(\d{1,6})", _e)
-                if _am:
-                    _a, _op, _b = int(_am.group(1)), _am.group(2), int(_am.group(3))
-                    try:
-                        _val = {"*": _a * _b, "+": _a + _b,
-                                "-": _a - _b, "/": _a // _b}[_op]
-                    except ZeroDivisionError:
-                        continue
-                    # 须见到求值结果，不能仅凭字段同现
-                    if str(_val) in _rv:
-                        return (True,
-                                "expressions 含算术表达式 %r，rendered 含其求值结果 "
-                                "%r —— 非裸标识符替换" % (_e, _val))
-                else:
-                    return (True,
-                            "expressions 含非裸标识符的复杂表达式 %r（运算符/属性访问/"
-                            "内省关键字），不在固定字典替换能力范围内" % _e)
-
-    # ③ 请求→响应直接对账（不依赖 rendered/expressions 字段）
-    _ctx_s = context if isinstance(context, dict) else {}
-    _diff_s = _ctx_s.get("differential") if isinstance(_ctx_s.get("differential"), dict) else {}
-    _base_s = _diff_s.get("baseline") if isinstance(_diff_s.get("baseline"), dict) else {}
-    _base_body_s = str(_base_s.get("body") or "")
-    _echo = _ssti_arithmetic_echo(ev, args, st, baseline_body=_base_body_s)
-    if _echo:
-        return (True, _echo, True)
-
-    # 无回显命令注入无法用单条证据断言 → 数据不可用
-    return (False, "响应里没有可判定的模板求值证据（需要 rendered 与 expressions 同现，且 rendered 里能看到求值结果）", False)
-
-
-_SSRF_REFUSAL_RE = re.compile(
-    r"not\s+in\s+(?:allowlist|whitelist)|allowlist|whitelist|egress\s+block|"
-    r"blocked|disallowed|not\s+allowed|forbidden|denied|invalid\s+url|"
-    r"scheme\s+not\s+allowed|private\s+(?:ip|address|host)\s+(?:blocked|denied|not\s+allowed)",
-    re.I,
-)
-_SSRF_ERROR_PAGE_RE = re.compile(
-    r"(?:<\s*(?:title|h1|h2)\b[^>]*>|\b)(?:internal\s+server\s+error|bad\s+gateway|"
-    r"service\s+unavailable|gateway\s+timeout|access\s+denied|forbidden|not\s+found|"
-    r"method\s+not\s+allowed|bad\s+request)(?:\s*</|\b)",
-    re.I,
-)
-_SSRF_ENVELOPE_META_KEYS = frozenset({
-    "requested", "url", "target", "input", "endpoint",
-    "allowlist", "whitelist", "allowed", "allowed_hosts", "allowed_urls",
-    "error", "reason", "message", "detail",
-})
+_SSRF_REFUSAL_RE = re.compile(r"not\s+in\s+(?:allowlist|whitelist)|allowlist|whitelist|egress\s+block|blocked|disallowed|not\s+allowed|forbidden|denied|invalid\s+url|scheme\s+not\s+allowed|private\s+(?:ip|address|host)\s+(?:blocked|denied|not\s+allowed)", re.I)
+_SSRF_ERROR_PAGE_RE = re.compile(r"(?:<\s*(?:title|h1|h2)\b[^>]*>|\b)(?:internal\s+server\s+error|bad\s+gateway|service\s+unavailable|gateway\s+timeout|access\s+denied|forbidden|not\s+found|method\s+not\s+allowed|bad\s+request)(?:\s*</|\b)", re.I)
+_SSRF_ENVELOPE_META_KEYS = frozenset({"requested", "url", "target", "input", "endpoint", "allowlist", "whitelist", "allowed", "allowed_hosts", "allowed_urls", "error", "reason", "message", "detail"})
 _SSRF_FETCHED_PAYLOAD_KEYS = ("body", "content", "data", "response", "result", "payload", "upstream")
-_SSRF_MAX_DEPTH = 8
-_SSRF_MAX_LIST_ITEMS = 256
-_SSRF_MAX_NODES = 1024
-
-
+_SSRF_MAX_DEPTH, _SSRF_MAX_LIST_ITEMS, _SSRF_MAX_NODES = 8, 256, 1024
 _SSRF_ASCII_INT_RE = re.compile(r"\A[0-9]{1,4}\Z")
-_SSRF_WAF_BLOCK_RE = re.compile(
-    r"waf[-_ ]?(?:block|deny|rule)|mod_security|cloudflare|access\s+denied\s+by\s+waf|"
-    r'"blocked"\s*:\s*true',
-    re.I,
-)
-
+_SSRF_WAF_BLOCK_RE = re.compile(r'waf[-_ ]?(?:block|deny|rule)|mod_security|cloudflare|access\s+denied\s+by\s+waf|"blocked"\s*:\s*true', re.I)
 
 def _coerce_ssrf_status(status):
-    """严格校验 HTTP 状态码：仅接受 int 与纯 ASCII 数字字符串，拒绝 bool 及 Unicode 上标数字（如 '²'）。"""
     if isinstance(status, bool) or status is None:
         return None
     if isinstance(status, int):
         return status
-    if isinstance(status, str) and _SSRF_ASCII_INT_RE.fullmatch(status.strip()):
-        return int(status.strip())
-    return None
-
+    return int(status.strip()) if isinstance(status, str) and _SSRF_ASCII_INT_RE.fullmatch(status.strip()) else None
 
 def _ssrf_check_bounds(obj, depth=0, counter=None):
-    """检查 JSON 结构是否在安全遍历边界内；超限返回 False 以输出可审计的不足结论。"""
-    if counter is None:
-        counter = [0]
+    counter = [0] if counter is None else counter
     counter[0] += 1
     if depth > _SSRF_MAX_DEPTH or counter[0] > _SSRF_MAX_NODES:
         return False
     if isinstance(obj, dict):
-        for v in obj.values():
-            if not _ssrf_check_bounds(v, depth + 1, counter):
-                return False
-    elif isinstance(obj, list):
-        if len(obj) > _SSRF_MAX_LIST_ITEMS:
-            return False
-        for item in obj:
-            if not _ssrf_check_bounds(item, depth + 1, counter):
-                return False
+        return all(_ssrf_check_bounds(v, depth + 1, counter) for v in obj.values())
+    if isinstance(obj, list):
+        return len(obj) <= _SSRF_MAX_LIST_ITEMS and all(_ssrf_check_bounds(x, depth + 1, counter) for x in obj)
     return True
 
-
 def _ssrf_is_refusal_dict(obj):
-    """判断单个 JSON 字典是否为显式出站/白名单拒绝或错误对象。
-
-    明确拒绝（ok=false 或 error/reason 命中拒绝/错误语义）一律优先于内层 data/details 键值，
-    避免 {"ok":false,"error":"forbidden","data":{"AccessKeyId":null}} 穿透拒判。
-    """
     if not isinstance(obj, dict):
         return False
     if obj.get("ok") is False:
         return True
-    err_parts = [
-        str(obj.get(k) or "") for k in ("error", "reason", "message", "detail")
-        if isinstance(obj.get(k), str)
-    ]
-    err_text = " ".join(err_parts)
-    if err_text and _SSRF_REFUSAL_RE.search(err_text):
-        return True
-    return False
-
+    err_text = " ".join(str(obj[k]) for k in ("error", "reason", "message", "detail") if isinstance(obj.get(k), str))
+    return bool(err_text and _SSRF_REFUSAL_RE.search(err_text))
 
 def _ssrf_extract_fetched_content(parsed):
-    """仅剥离最外层包装字段，完整保留已取回的内层正文（包含内层自身的 message/data 等字段）。"""
-    if isinstance(parsed, dict):
-        fetched_fields = {
-            k: parsed[k] for k in _SSRF_FETCHED_PAYLOAD_KEYS
-            if parsed.get(k) not in (None, "", [], {})
-        }
-        if fetched_fields:
-            return fetched_fields, True
-        stripped = {
-            k: v for k, v in parsed.items()
-            if str(k).strip().lower() not in _SSRF_ENVELOPE_META_KEYS
-        }
-        return stripped, False
-    return parsed, False
-
+    if not isinstance(parsed, dict):
+        return parsed, False
+    if fetched := {k: parsed[k] for k in _SSRF_FETCHED_PAYLOAD_KEYS if parsed.get(k) not in (None, "", [], {})}:
+        return fetched, True
+    return {k: v for k, v in parsed.items() if str(k).strip().lower() not in _SSRF_ENVELOPE_META_KEYS}, False
 
 def _assert_ssrf(ev, args, status, context=None):
-    """SSRF：仅当状态码可核实且响应包含可证实的远端/内层资源实质内容或可验证 OOB 回调命中时确认 T3。"""
     ctx = context if isinstance(context, dict) else {}
-    oob = ctx.get("oob_observation")
-    if isinstance(oob, dict):
-        tok = str(oob.get("token") or "").strip()
-        ev_ref = str(oob.get("evidence_ref") or "").strip()
-        hits = oob.get("hit_count")
-        oob_tid = str(oob.get("task_id") or "").strip()
-        ctx_task = ctx.get("task") if isinstance(ctx.get("task"), dict) else {}
-        ctx_tid = str(ctx_task.get("task_id") or "").strip()
-        task_ok = bool(oob_tid) and (not ctx_tid or oob_tid == ctx_tid)
-        ref_ok = bool(re.match(r"^log:\S+#L[1-9][0-9]*$", ev_ref))
-        if (
-            oob.get("hit") is True
-            and isinstance(hits, int) and not isinstance(hits, bool) and hits >= 1
-            and tok and ref_ok and task_ok
-        ):
+    if isinstance(oob := ctx.get("oob_observation"), dict):
+        tok, ev_ref, hits, oob_tid = str(oob.get("token") or "").strip(), str(oob.get("evidence_ref") or "").strip(), oob.get("hit_count"), str(oob.get("task_id") or "").strip()
+        ctx_tid = str((ctx.get("task") or {}).get("task_id") or "").strip() if isinstance(ctx.get("task"), dict) else ""
+        if oob.get("hit") is True and isinstance(hits, int) and not isinstance(hits, bool) and hits >= 1 and tok and re.match(r"^log:\S+#L[1-9][0-9]*$", ev_ref) and oob_tid and (not ctx_tid or oob_tid == ctx_tid):
             return True, "OOB 带外回调命中确认 SSRF（token=%s，hits=%d）" % (tok[:16], hits), True
-
     st = _coerce_ssrf_status(status)
     if st is None:
         return False, "缺少可核实的 HTTP 状态码，无法判定 SSRF", False
@@ -3727,10 +1867,8 @@ def _assert_ssrf(ev, args, status, context=None):
         return False, "HTTP %s：非 2xx 成功响应，不足以判定 SSRF" % st
     if not isinstance(ev, str) or not ev.strip():
         return False, "无证据片段"
-    ev_str = ev
 
-    parsed = _try_parse_json(ev_str)
-    has_explicit_fetched = False
+    parsed, has_explicit_fetched = _try_parse_json(ev), False
     if isinstance(parsed, (dict, list)):
         if not _ssrf_check_bounds(parsed):
             return False, "SSRF 响应嵌套深度或节点数超限，无法安全核验元数据与取回正文", False
@@ -3740,74 +1878,37 @@ def _assert_ssrf(ev, args, status, context=None):
             extracted, has_explicit_fetched = _ssrf_extract_fetched_content(parsed)
             scrubbed = json.dumps(extracted, ensure_ascii=False)
         else:
-            # 顶层 JSON 列表：若全部为拒绝记录则直接拒绝；混合列表仅评估非拒绝条目
-            if not parsed or all(isinstance(x, dict) and _ssrf_is_refusal_dict(x) for x in parsed):
+            non_ref = [x for x in parsed if not (isinstance(x, dict) and _ssrf_is_refusal_dict(x))]
+            if not non_ref:
                 return False, "列表响应均为服务端拒绝记录，不构成 SSRF"
-            cleaned_items = [
-                _ssrf_extract_fetched_content(x)[0] if isinstance(x, dict) else x
-                for x in parsed
-                if not (isinstance(x, dict) and _ssrf_is_refusal_dict(x))
-            ]
-            has_explicit_fetched = any(
-                isinstance(x, dict) and _ssrf_extract_fetched_content(x)[1]
-                for x in parsed
-                if not (isinstance(x, dict) and _ssrf_is_refusal_dict(x))
-            )
-            scrubbed = json.dumps(cleaned_items, ensure_ascii=False)
+            pairs = [_ssrf_extract_fetched_content(x) if isinstance(x, dict) else (x, False) for x in non_ref]
+            has_explicit_fetched = any(flag for _, flag in pairs)
+            scrubbed = json.dumps([item for item, _ in pairs], ensure_ascii=False)
     else:
-        # 非 JSON 响应：明确错误页（Internal Server Error / Forbidden / Access Denied 等）一律优先拒判，
-        # 不得因错误说明中提及凭据字段名而跳过错误页防线。
-        if _SSRF_ERROR_PAGE_RE.search(ev_str):
+        if _SSRF_ERROR_PAGE_RE.search(ev):
             return False, "非 JSON 响应为通用错误页（如 Internal Server Error / Forbidden），不构成 SSRF"
-        scrubbed = ev_str
-        for rx in (r'"requested"\s*:\s*"[^"]*"', r'"url"\s*:\s*"[^"]*"',
-                   r'"target"\s*:\s*"[^"]*"', r'"input"\s*:\s*"[^"]*"',
-                   r'"(?:allowlist|whitelist)"\s*:\s*\[[^\]]*\]'):
-            scrubbed = re.sub(rx, '""', scrubbed, flags=re.I)
+        scrubbed = re.sub(r'"(?:requested|url|target|input)"\s*:\s*"[^"]*"|"(?:allowlist|whitelist)"\s*:\s*\[[^\]]*\]', '""', ev, flags=re.I)
 
-    # 强特征（云元数据实质值 / Redis 实质输出 / 云临时凭据非空值）：
-    # 严禁仅靠裸字段名（如 "AccessKeyId": null 或错误提示 "Missing AccessKeyId"）触发 T3。
-    strong = [
-        (r"\bami-[0-9a-f]{4,}\b|\binstance-id\s*[:=]\s*[\"']?i-[0-9a-f]{6,}|"
-         r"iam/security-credentials/[A-Za-z0-9_.\-]+", "云元数据"),
+    for pat, what in (
+        (r"\bami-[0-9a-f]{4,}\b|\binstance-id\s*[:=]\s*[\"']?i-[0-9a-f]{6,}|iam/security-credentials/[A-Za-z0-9_.\-]+", "云元数据"),
         (r"redis_version\s*:\s*[0-9]+\.[0-9]+|\*\d+\r?\n\$\d+\r?\nCONFIG\b", "Redis"),
-        (r'"?(?:accessKeyId|AccessKeyId)"?\s*[:=]\s*"?(?:ASIA|AKIA|AROA)[A-Z0-9]{4,}"?'
-         r'|"secretAccessKey"\s*:\s*"[^"\\]{3,}"', "云临时凭据"),
-    ]
-    for pat, what in strong:
+        (r'"?(?:accessKeyId|AccessKeyId)"?\s*[:=]\s*"?(?:ASIA|AKIA|AROA)[A-Z0-9]{4,}"?|"secretAccessKey"\s*:\s*"[^"\\]{3,}"', "云临时凭据"),
+    ):
         if re.search(pat, scrubbed, re.I):
             return True, "响应含 %s 特征" % what
-
-    # 弱特征（仅出现环回地址，不含具体内层服务/元数据内容）：不直接升 T3，保留可审计不足说明
     if re.search(r"\b(?:127\.0\.0\.1|localhost|::1)\b", scrubbed, re.I):
-        if has_explicit_fetched:
-            return False, "仅在取回字段中观察到环回地址字样，缺少可核实的内层服务或元数据特征，暂不确认 T3", True
-        return False, "响应仅含弱环回地址痕迹且来源不明，不足以确认 SSRF", True
-
+        return False, ("仅在取回字段中观察到环回地址字样，缺少可核实的内层服务或元数据特征，暂不确认 T3" if has_explicit_fetched else "响应仅含弱环回地址痕迹且来源不明，不足以确认 SSRF"), True
     return False, "响应里没有内网/元数据特征（可能只是取到了自己的响应）"
 
-
-# 目录列表断言：须检查响应体是否真实包含服务端目录列表结构，避免普通页面/超链接/SPA 兜底页误判通过
 _DIR_LISTING_STRONG_RE = re.compile(
-    r"(?im)("
-    r"<title>\s*(?:index\s+of|directory\s+listing\s+for|listing\s+directory)\s+/?|"
-    r"<h1[^>]*>\s*(?:index\s+of|directory\s+listing\s+for)\s+/?|"
-    r"^index\s+of\s+/|"
-    r"listing\s+directory\s+/|"
-    r"directory\s+listing\s+for\s+/|"
-    r"\[to\s+parent\s+directory\]|"
-    r">\s*parent\s+directory\s*</a>|"
-    r"<a\s+href=\"\.\./\">\.\./</a>"
-    r")"
+    r"(?im)(<title>\s*(?:index\s+of|directory\s+listing\s+for|listing\s+directory)\s+/?|"
+    r"<h1[^>]*>\s*(?:index\s+of|directory\s+listing\s+for)\s+/?|^index\s+of\s+/|listing\s+directory\s+/|"
+    r"directory\s+listing\s+for\s+/|\[to\s+parent\s+directory\]|>\s*parent\s+directory\s*</a>|<a\s+href=\"\.\./\">\.\./</a>)"
 )
-_DIR_LISTING_PRE_REL_RE = re.compile(
-    r"(?is)<pre[^>]*>\s*(?:<a\s+href=\"(?!(?:https?:|mailto:|javascript:|tel:|//|#))[^\"?#]+\">[^<]+</a>[\s\S]{0,160}?){2,}</pre>"
-)
+_DIR_LISTING_PRE_REL_RE = re.compile(r"(?is)<pre[^>]*>\s*(?:<a\s+href=\"(?!(?:https?:|mailto:|javascript:|tel:|//|#))[^\"?#]+\">[^<]+</a>[\s\S]{0,160}?){2,}</pre>")
 _DIR_LISTING_MARKERS = _DIR_LISTING_STRONG_RE
 
-
 def _assert_dir_listing(ev, args, status):
-    """目录列表：响应体里必须真的有文件清单，不能只是 200 或普通超链接。"""
     if status is None:
         return False, "无状态码"
     if status in _REJECT_STATUS:
@@ -3818,103 +1919,55 @@ def _assert_dir_listing(ev, args, status):
     if not body or len(body.strip()) < 16:
         return False, "200 但响应内容过少"
     if not (_DIR_LISTING_STRONG_RE.search(body) or _DIR_LISTING_PRE_REL_RE.search(body)):
-        return False, ("200 但响应里没有目录列表结构特征（Index of / listing directory / "
-                       "Directory listing for / Parent Directory / <pre> 相对文件链接清单）"
-                       "—— 这不像目录列表，可能只是普通页面或 SPA 兜底")
+        return False, "200 但响应里没有目录列表结构特征（Index of / listing directory / Directory listing for / Parent Directory / <pre> 相对文件链接清单）—— 这不像目录列表，可能只是普通页面或 SPA 兜底"
     return True, "响应含目录列表结构特征（Index of / listing directory / Directory listing）"
 
-
 _UNAUTH_PRIV_ROLES = frozenset({"admin", "superadmin", "root", "staff", "owner"})
-
 
 def _b64url_json(seg):
     import http_common as _hc
     return _hc.b64url_decode_json_dict(seg)
 
-
 def _request_headers_from(args, context=None):
     return slot_asserts._req_headers_from(args, context)
 
+def _parse_bearer_jwt(args, context=None):
+    authz = str(_request_headers_from(args, context=context).get("authorization") or "").strip()
+    if not authz.lower().startswith("bearer "):
+        return None, None, None
+    parts = authz.split(None, 1)[1].strip().split(".")
+    if len(parts) != 3:
+        return None, None, None
+    hdr, payload = _b64url_json(parts[0]), _b64url_json(parts[1])
+    return (hdr, payload, parts[2]) if isinstance(hdr, dict) and isinstance(payload, dict) else (None, None, None)
 
 def _has_forged_or_admin_bypass_token(args, context=None):
-    hdrs = _request_headers_from(args, context=context)
-    authz = str(hdrs.get("authorization") or "").strip()
-    if not authz.lower().startswith("bearer "):
-        return False
-    tok = authz.split(None, 1)[1].strip()
-    parts = tok.split(".")
-    if len(parts) != 3:
-        return False
-    hdr = _b64url_json(parts[0])
-    payload = _b64url_json(parts[1])
-    if not isinstance(hdr, dict) or not isinstance(payload, dict):
+    hdr, payload, _sig = _parse_bearer_jwt(args, context=context)
+    if hdr is None:
         return False
     if str(hdr.get("alg") or "").strip().lower() == "none":
         return True
-    tok_role = str(payload.get("role") or "").strip().lower()
-    is_admin_tok = (
-        tok_role in ("admin", "superadmin", "root")
-        or payload.get("is_admin") is True
-        or payload.get("admin") is True
-    )
-    if not is_admin_tok:
+    if not (str(payload.get("role") or "").strip().lower() in ("admin", "superadmin", "root") or payload.get("is_admin") is True or payload.get("admin") is True):
         return False
     actor = (context or {}).get("actor") if isinstance(context, dict) else None
     if isinstance(actor, dict) and actor.get("is_anonymous") is True:
         return True
     actor_role = str((actor or {}).get("role") or "").strip().lower() if isinstance(actor, dict) else ""
-    # 角色未知时不能断言“伪造”：那可能本来就是管理员。
-    if not actor_role:
-        return False
-    return actor_role not in _UNAUTH_PRIV_ROLES
+    return bool(actor_role and actor_role not in _UNAUTH_PRIV_ROLES)
 
+def _actor_is_non_privileged(actor) -> bool:
+    actor_role = str(actor.get("role") or "").strip().lower() if isinstance(actor, dict) else ""
+    return bool(actor_role and actor_role not in _UNAUTH_PRIV_ROLES)
 
-def _has_sensitive_unauth_body(ev):
-    """基于敏感数据分类判断匿名 200 正文是否含真实受保护数据（过滤示例/脱敏/校验和）。"""
-    text = entities._as_text(ev)
-    if not text.strip():
-        return False
+def _unauth_protected_summary(ev, context=None) -> dict:
+    insp = confidentiality.inspect_unmasked_protected_text(ev)
+    if insp.get("has_protected"):
+        return insp
+    pre = context.get("pre_redaction_protected") if isinstance(context, dict) else None
+    return pre if isinstance(pre, dict) and pre.get("has_protected") is True else insp
 
-    def _has_protected(field_cls):
-        for c in field_cls or ():
-            dc = c.get("data_class")
-            if dc not in confidentiality.PROTECTED_CLASSES:
-                continue
-            if c.get("quality") != confidentiality.QUALITY_PROTECTED:
-                continue
-            if dc == confidentiality.CLASS_PII and c.get("sensitivity") != "high":
-                continue
-            return True
-        return False
-
-    parsed = _try_parse_json(text)
-    if isinstance(parsed, dict):
-        if confidentiality._record_is_demo(parsed):
-            return False
-        _obs, cls = confidentiality.scan_record(parsed, record_ref="$")
-        if _has_protected(cls):
-            return True
-        ents = entities.normalize_entities(text, content_type="application/json")
-        if ents.get("records"):
-            _eobs, ecls = confidentiality.scan_entities(ents)
-            return _has_protected(ecls)
-        return False
-    if isinstance(parsed, list):
-        for idx, item in enumerate(parsed):
-            if isinstance(item, dict) and not confidentiality._record_is_demo(item):
-                _obs, cls = confidentiality.scan_record(item, record_ref="$[%d]" % idx)
-                if _has_protected(cls):
-                    return True
-        return False
-    if (confidentiality._PEM_PRIVATE_KEY_RE.search(text)
-            and re.search(
-                r"(?:^|[^A-Za-z])(?:EXAMPLE|DEMO|SAMPLE|PLACEHOLDER|DUMMY|TEST[_\s\-]?(?:KEY|CERT))(?:[^A-Za-z]|$)",
-                text, re.I,
-            )):
-        return False
-    _obs, cls = confidentiality.scan_text(text, base_ref="unauth_body")
-    return _has_protected(cls)
-
+def _has_sensitive_unauth_body(ev, context=None):
+    return bool(_unauth_protected_summary(ev, context=context).get("has_protected"))
 
 def _extract_request_path(args, context=None):
     url = slot_asserts._req_url_from(args, context)
@@ -3925,26 +1978,18 @@ def _extract_request_path(args, context=None):
     except ValueError:
         return url
 
-
-def _norm_url_path(raw_url):
-    return slot_asserts.norm_url_path(raw_url)
-
+_norm_url_path = slot_asserts.norm_url_path
 
 def _auth_bypass_observation(ev, args, status):
-    """认证绕过的观测事实（不含等级）；供 auth_bypass 与 unauth_access 共用。"""
     if status is None:
         return False, "无状态码"
     if status in _REJECT_STATUS:
         return False, "HTTP %s —— 被拒了" % status
     if status != 200:
         return False, "HTTP %s，不是 200" % status
-    if not ev or len(ev.strip()) < 8:
-        return False, "200 但响应内容过少，不足以说明拿到了数据"
-    return True, "无凭据得 200 且有内容"
-
+    return (False, "200 但响应内容过少，不足以说明拿到了数据") if (not ev or len(ev.strip()) < 8) else (True, "无凭据得 200 且有内容")
 
 def _assert_unauth_access(ev, args, status, context=None):
-    """未授权访问：拒绝将公开接口、已脱敏占位符或正常已认证访问误判为未授权访问。"""
     ok, why = _auth_bypass_observation(ev, args, status)
     if not ok:
         return False, why, True
@@ -3952,431 +1997,174 @@ def _assert_unauth_access(ev, args, status, context=None):
     actor = ctx.get("actor") if isinstance(ctx.get("actor"), dict) else {}
     forged_token = _has_forged_or_admin_bypass_token(args, context=ctx)
     if actor.get("is_anonymous") is False and not forged_token:
-        return (
-            False,
-            "当前请求使用已认证身份（%s）且无伪造令牌，不足以判定为未授权访问"
-            % (actor.get("identity_id") or "authenticated"),
-            False,
-        )
+        return False, "当前请求使用已认证身份（%s）且无伪造令牌，不足以判定为未授权访问" % (actor.get("identity_id") or "authenticated"), False
     if forged_token:
         return True, "使用伪造/无签名/提权令牌访问受限端点得 200 且有内容", True
-    if _has_sensitive_unauth_body(ev):
+    if _has_sensitive_unauth_body(ev, context=ctx):
         return True, "无凭据得 200 且响应包含敏感凭据/私钥或隐私字段", True
 
-    # 管理界面匿名可读默认落 T2；仅取得明确限制页面读取的独立规则（带 rule_ref）时可判定升 T3。
     req_url_s5 = slot_asserts._req_url_from(args, ctx) or _extract_request_path(args, context=ctx)
     ct_s5 = _response_content_type(ctx)
-    admin_page = slot_asserts.detect_admin_management_page(ev, req_url_s5, ct_s5)
-    if admin_page is not None:
-        if isinstance(ctx, dict):
-            ctx["resource_class_observation"] = admin_page
-        entries_txt = (
-            "、".join(admin_page["entries"][:4])
-            if admin_page["entries"]
-            else ("结构化业务数据表" if admin_page.get("has_business_data") else "管理控制台界面")
-        )
-        basis = _authorization_basis_detail(ctx)
-        if basis and basis.get("rule_ref"):
-            exp = _authorization_expected(basis)
-            exp["basis_kind"] = basis.get("basis_kind") or "declared_policy"
-            exp["scope"] = "page_read"
-            obs_t3 = (
-                "匿名可读被识别为管理界面的页面（%s；入口：%s；页面读取违规，不含执行管理操作）"
-                % (admin_page["path"], entries_txt)
-            )
-            if basis["decision"] == "deny":
-                return True, "%s；违反独立页面读取规则 %s" % (obs_t3, basis["rule_ref"]), True, {
-                    "proposition": {"expected": exp}, "observed": obs_t3,
-                }
-            if basis["decision"] == "allow":
-                return False, "%s；独立规则允许匿名读取该页面" % obs_t3, True, _tier_hint(
-                    TIER_EXPLAINED, [], obs_t3, {"expected": exp})
-        obs_t2 = (
-            "匿名可读被识别为管理界面的页面（%s；入口：%s；同页去重计 1 个来源，依据 resource_class，不含执行管理操作）"
-            % (admin_page["path"], entries_txt)
-        )
-        return (
-            False,
-            obs_t2,
-            True,
-            _tier_hint(
-                TIER_T2,
-                ["缺少明确限制该管理页面读取的独立授权规则（管理入口数量、另一身份被拒或页面含管理字样均不能单独建立该规则）"],
-                obs_t2,
-                {"expected": {
-                    "basis_kind": "resource_class",
-                    "scope": "page_read",
-                    "source_refs": list(admin_page["source_refs"]),
-                }},
-            ),
-        )
-
+    if (admin_res := slot_asserts.adjudicate_admin_page(ev, req_url_s5, ct_s5, ctx, anonymous_mode=True, basis=_authorization_basis_detail(ctx))) is not None:
+        return admin_res
     skip_unauth, skip_unauth_why = slot_asserts._is_login_or_spa_or_error(ev, ct_s5)
     if skip_unauth:
-        return (
-            False,
-            "200 响应为非受保护页面（%s），不足以判定为未授权访问" % skip_unauth_why,
-            False,
-        )
+        return False, "200 响应为非受保护页面（%s），不足以判定为未授权访问" % skip_unauth_why, False
 
-    baseline = ctx.get("baseline") if isinstance(ctx.get("baseline"), dict) else None
-    if baseline:
-        req_url_full = slot_asserts._req_url_from(args, ctx)
-        req_method = slot_asserts._req_method_from(args, ctx)
-        req_hdrs = _request_headers_from(args, context=ctx)
-        req_body_ua = slot_asserts._request_body_from_args_or_ctx(args, ctx)
-        req_ap_ua = (ctx.get("request") or {}).get("auth_presented") if isinstance(ctx.get("request"), dict) else None
-        s1_ok, s1_info = slot_asserts.s1_baseline_comparable(
-            baseline,
-            principal=str(actor.get("identity_id") or "").strip(),
-            req_method=req_method,
-            req_url=req_url_full,
-            req_hdrs=req_hdrs,
-            req_body=req_body_ua,
-            req_auth_presented=req_ap_ua,
-        )
+    if isinstance(baseline := ctx.get("baseline"), dict):
+        s1_ok, s1_info = slot_asserts.check_s1_bypass(baseline, args, ctx, str(actor.get("identity_id") or "").strip())
         if not s1_ok and s1_info == "gt_ref_forbidden":
-            return (
-                False,
-                "基线引用包含真值标签，已拒绝用于未授权访问对照",
-                False,
-            )
+            return False, "基线引用包含真值标签，已拒绝用于未授权访问对照", False
         if s1_ok:
-            return (
-                True,
-                "同主体同请求基线受拒（HTTP %s）而附加不可信绕过头（%s）得 200 且有内容"
-                % (s1_info["status"], "、".join(s1_info["added_bypass_hdrs"])),
-                True,
-            )
-    return (
-        False,
-        "200 响应缺少敏感凭据/隐私字段、伪造令牌或可比鉴权对照证据，不足以判定为未授权访问",
-        False,
-    )
-
+            return True, "同主体同请求基线受拒（HTTP %s）而附加不可信绕过头（%s）得 200 且有内容" % (s1_info["status"], "、".join(s1_info["added_bypass_hdrs"])), True
+    return False, "200 响应缺少敏感凭据/隐私字段、伪造令牌或可比鉴权对照证据，不足以判定为未授权访问", False
 
 _LOGIN_USER_KEYS = frozenset({"username", "user", "login", "account", "uname", "email"})
 _LOGIN_PASS_KEYS = frozenset({"password", "pass", "passwd", "pwd"})
-_DEFAULT_CRED_USERNAMES = frozenset({
-    "admin", "administrator", "root", "superuser", "manager",
-    "operator", "guest", "test", "default", "sa", "system", "service", "user", "demo",
-})
-_TRIVIAL_DEFAULT_PASSWORDS = frozenset({
-    "admin", "administrator", "root", "password", "password123", "admin123",
-    "123456", "12345678", "1234", "0000", "qwerty", "changeme", "default",
-    "letmein", "pass", "test", "guest", "demo", "toor",
-})
-_REDACTED_CRED_RE = re.compile(
-    r"^(?:<redacted>|\[redacted\]|\*{3,}|<secret>|<masked>|redacted)$", re.I,
-)
+_DEFAULT_CRED_USERNAMES = frozenset({"admin", "administrator", "root", "superuser", "manager", "operator", "guest", "test", "default", "sa", "system", "service", "user", "demo"})
+_TRIVIAL_DEFAULT_PASSWORDS = frozenset({"admin", "administrator", "root", "password", "password123", "admin123", "123456", "12345678", "1234", "0000", "qwerty", "changeme", "default", "letmein", "pass", "test", "guest", "demo", "toor"})
+_REDACTED_CRED_RE = re.compile(r"^(?:<redacted(?::[^>\r\n]{1,64}|\s+dsn)?>|\[redacted(?::[^\]\r\n]{1,64})?\]|<jwt_redacted>|\*{3,}|<secret>|<masked>|\[masked\]|<hidden>|\[hidden\]|<censored>|\[censored\]|redacted|masked|hidden)$", re.I)
 _LOGIN_FAILURE_BODY_RE = re.compile(
-    r"\b(?:invalid\s+(?:credentials?|username|password|login|user|mobile|phone|email|account|otp|code|token)"
-    r"|wrong\s+(?:username|password|credentials?|mobile|phone|email|otp|code)"
-    r"|incorrect\s+(?:username|password|credentials?|mobile|phone|email|otp|code)"
-    r"|bad\s+credentials?"
-    r"|login\s+failed|auth(?:entication)?\s+failed"
-    r"|sign[\s-]?in\s+failed|access\s+denied|unauthorized"
-    r"|account\s+(?:locked|disabled))\b"
-    r"|用户名或密码错误|密码错误|登录失败|认证失败|凭据无效|无效凭据",
-    re.I,
+    r"\b(?:invalid\s+(?:credentials?|username|password|login|user|mobile|phone|email|account|otp|code|token)|"
+    r"wrong\s+(?:username|password|credentials?|mobile|phone|email|otp|code)|"
+    r"incorrect\s+(?:username|password|credentials?|mobile|phone|email|otp|code)|"
+    r"bad\s+credentials?|login\s+failed|auth(?:entication)?\s+failed|sign[\s-]?in\s+failed|access\s+denied|unauthorized|account\s+(?:locked|disabled))\b"
+    r"|用户名或密码错误|密码错误|登录失败|认证失败|凭据无效|无效凭据", re.I,
 )
-
 
 def _parse_kv_payload(payload):
-    """解析登录请求体（dict / JSON 字符串 / x-www-form-urlencoded）为小写键映射。"""
     if isinstance(payload, dict):
         return {str(k).strip().lower(): v for k, v in payload.items()}
-    if not isinstance(payload, str):
-        return None
-    s = payload.strip()
-    if not s or s.startswith("<"):
+    if not isinstance(payload, str) or not (s := payload.strip()) or s.startswith("<"):
         return None
     if s.startswith("{"):
-        parsed = _try_parse_json(s)
-        if isinstance(parsed, dict):
-            return {str(k).strip().lower(): v for k, v in parsed.items()}
-        return None
+        return {str(k).strip().lower(): v for k, v in parsed.items()} if isinstance(parsed := _try_parse_json(s), dict) else None
     if "=" in s:
         try:
             qs = urllib.parse.parse_qs(s, keep_blank_values=True)
-        except Exception:                                         # noqa: BLE001
+        except Exception:  # noqa: BLE001
             return None
-        if not qs:
-            return None
-        out = {}
-        for k, vals in qs.items():
-            kl = str(k).strip().lower()
-            if not vals:
-                out[kl] = ""
-            elif len(vals) == 1:
-                out[kl] = vals[0]
-            else:
-                out[kl] = list(vals)
-        return out
+        return {str(k).strip().lower(): ("" if not v else (v[0] if len(v) == 1 else list(v))) for k, v in qs.items()} if qs else None
     return None
 
-
 def _extract_login_credentials(raw_body=None, args=None, context=None):
-    """从请求体或 args 提取提交的登录凭据结构；非登录凭据提交返回 None。"""
-    candidates = []
-    if raw_body is not None and raw_body != "":
-        candidates.append(raw_body)
-    if isinstance(context, dict):
-        req = context.get("request")
-        if isinstance(req, dict) and req.get("body") not in (None, ""):
-            candidates.append(req.get("body"))
-    parsed_args = args if isinstance(args, dict) else _try_parse_json(args)
-    if isinstance(parsed_args, dict):
-        for k in ("json", "data", "body"):
-            v = parsed_args.get(k)
-            if v not in (None, ""):
-                candidates.append(v)
-
-    kv = None
-    for cand in candidates:
-        parsed = _parse_kv_payload(cand)
-        if isinstance(parsed, dict) and any(k in parsed for k in _LOGIN_USER_KEYS):
-            kv = parsed
-            break
-    if kv is None:
+    cands = ([raw_body] if raw_body not in (None, "") else [])
+    if isinstance(context, dict) and isinstance(req := context.get("request"), dict) and req.get("body") not in (None, ""):
+        cands.append(req["body"])
+    if isinstance(pa := (args if isinstance(args, dict) else _try_parse_json(args)), dict):
+        cands.extend(pa[k] for k in ("json", "data", "body") if pa.get(k) not in (None, ""))
+    kv = next((p for c in cands if isinstance(p := _parse_kv_payload(c), dict) and any(k in p for k in _LOGIN_USER_KEYS)), None)
+    if kv is None or (u_key := next((k for k in _LOGIN_USER_KEYS if k in kv), None)) is None:
         return None
-
-    u_key = next((k for k in _LOGIN_USER_KEYS if k in kv), None)
     p_key = next((k for k in _LOGIN_PASS_KEYS if k in kv), None)
-    if u_key is None:
-        return None
-
-    raw_u = kv.get(u_key)
-    if isinstance(raw_u, list):
-        raw_u = raw_u[0] if raw_u else ""
-    username = str(raw_u).strip() if isinstance(raw_u, str) else ""
-
+    raw_u = kv[u_key][0] if isinstance(kv[u_key], list) and kv[u_key] else ("" if isinstance(kv[u_key], list) else kv[u_key])
     pw_present = p_key is not None
     raw_p = kv.get(p_key) if pw_present else None
-    if isinstance(raw_p, list):
-        non_empty = [x for x in raw_p if isinstance(x, str) and x != ""]
-        pw_is_empty = len(non_empty) == 0
-        pw_is_redacted = any(isinstance(x, str) and bool(_REDACTED_CRED_RE.match(x.strip())) for x in raw_p)
-        pw_is_nosql = any(isinstance(x, dict) and any(str(k).startswith("$") for k in x) for x in raw_p)
-        pw_val = raw_p[0] if (len(raw_p) == 1) else tuple(raw_p)
-    else:
-        pw_val = raw_p
-        pw_is_empty = (not pw_present) or (raw_p is None) or (isinstance(raw_p, str) and raw_p == "")
-        pw_is_redacted = isinstance(raw_p, str) and bool(_REDACTED_CRED_RE.match(raw_p.strip()))
-        pw_is_nosql = isinstance(raw_p, dict) and any(str(k).startswith("$") for k in raw_p)
-
+    p_items = raw_p if isinstance(raw_p, list) else ([raw_p] if pw_present else [])
     return {
-        "username": username,
-        "username_present": True,
-        "password_present": pw_present,
-        "password_raw": pw_val,
-        "password_is_empty": pw_is_empty,
-        "password_is_redacted": pw_is_redacted,
-        "password_is_nosql_op": pw_is_nosql,
+        "username": str(raw_u).strip() if isinstance(raw_u, str) else "", "username_present": True, "password_present": pw_present,
+        "password_raw": (raw_p[0] if len(raw_p) == 1 else tuple(raw_p)) if isinstance(raw_p, list) else raw_p,
+        "password_is_empty": (not pw_present) or not any(x is not None and not (isinstance(x, str) and x == "") for x in p_items),
+        "password_is_redacted": any(isinstance(x, str) and bool(_REDACTED_CRED_RE.match(x.strip())) for x in p_items),
+        "password_is_nosql_op": any(isinstance(x, dict) and any(str(k).startswith("$") for k in x) for x in p_items),
     }
 
-
 def _classify_bypass_credential(creds, known_identities=()):
-    """判断提交凭据是否属可确认的认证绕过/默认弱凭据；绝不误报强密码正常登录或已脱敏凭据。"""
     if not isinstance(creds, dict) or creds.get("password_is_redacted"):
         return None
-    uname = str(creds.get("username") or "").strip()
-    uname_low = uname.lower()
     if creds.get("password_is_nosql_op"):
         return "nosql_operator"
-    if not uname:
+    uname_low = str(creds.get("username") or "").strip().lower()
+    if not uname_low:
         return None
     if creds.get("password_is_empty"):
         return "empty_password"
-    known_low = {str(x).strip().lower() for x in (known_identities or ()) if isinstance(x, str) and x.strip()}
-    if uname_low in known_low:
+    if uname_low in {str(x).strip().lower() for x in (known_identities or ()) if isinstance(x, str) and x.strip()}:
         return None
-    pw_raw = creds.get("password_raw")
-    if isinstance(pw_raw, str):
-        pw_low = pw_raw.lower()
-        if uname_low in _DEFAULT_CRED_USERNAMES and (
-            pw_low == uname_low or pw_low in _TRIVIAL_DEFAULT_PASSWORDS
-        ):
-            return "default_credentials"
+    if isinstance(pw := creds.get("password_raw"), str) and uname_low in _DEFAULT_CRED_USERNAMES and (pw.lower() == uname_low or pw.lower() in _TRIVIAL_DEFAULT_PASSWORDS):
+        return "default_credentials"
     return None
-
 
 def _request_method_from(args, context=None):
     ctx = context if isinstance(context, dict) else {}
-    req = ctx.get("request") if isinstance(ctx.get("request"), dict) else {}
-    if req.get("method"):
+    if isinstance(req := ctx.get("request"), dict) and req.get("method"):
         return str(req["method"]).strip().upper()
-    parsed = args if isinstance(args, dict) else _try_parse_json(args)
-    if isinstance(parsed, dict) and parsed.get("method"):
+    if isinstance(parsed := (args if isinstance(args, dict) else _try_parse_json(args)), dict) and parsed.get("method"):
         return str(parsed["method"]).strip().upper()
-    task = ctx.get("task") if isinstance(ctx.get("task"), dict) else {}
-    return str(task["method"]).strip().upper() if task.get("method") else ""
-
+    return str(task["method"]).strip().upper() if isinstance(task := ctx.get("task"), dict) and task.get("method") else ""
 
 def _record_body_for_baseline(rec):
     if not isinstance(rec, dict):
         return ""
-    body = str(rec.get("evidence_body") or "")
-    if body:
-        return body
-    rh = _try_parse_json(rec.get("result_head"))
-    if isinstance(rh, dict) and isinstance(rh.get("body_head"), str):
-        return rh["body_head"]
-    return ""
-
+    return str(rec["evidence_body"]) if rec.get("evidence_body") else (rh["body_head"] if isinstance(rh := _try_parse_json(rec.get("result_head")), dict) and isinstance(rh.get("body_head"), str) else "")
 
 def find_login_negative_baseline(prior_records, req_method, req_url, req_body=None, req_args=None):
-    """从同任务前置 HTTP 记录中寻找同端点、同方法、不同凭据且被 401/403 拒绝的登录负对照。"""
-    method_u = str(req_method or "").strip().upper()
-    if method_u not in ("POST", "PUT"):
+    method_u, req_key, probe_creds = str(req_method or "").strip().upper(), slot_asserts.comparable_request_key(req_url), _extract_login_credentials(raw_body=req_body, args=req_args)
+    if method_u not in ("POST", "PUT") or req_key is None or probe_creds is None:
         return None
-    req_key = slot_asserts.comparable_request_key(req_url)
-    if req_key is None:
-        return None
-    probe_creds = _extract_login_credentials(raw_body=req_body, args=req_args)
-    if probe_creds is None:
-        return None
-    probe_key = (probe_creds["username"], probe_creds["password_raw"])
-
-    matched = None
+    probe_key, matched = (probe_creds["username"], probe_creds["password_raw"]), None
     for item in (prior_records or ()):
-        ev_ref = None
-        if isinstance(item, tuple) and len(item) >= 2:
-            rec = item[1]
-            ev_ref = item[2] if len(item) >= 3 else None
-        else:
-            rec = item
-        if not isinstance(rec, dict):
+        rec, ev_ref = (item[1], item[2] if len(item) >= 3 else None) if isinstance(item, tuple) and len(item) >= 2 else (item, None)
+        if not isinstance(rec, dict) or rec.get("event") not in (None, "tool_call") or rec.get("tool") not in (None, "http_request"):
             continue
-        if rec.get("event") not in (None, "tool_call") or rec.get("tool") not in (None, "http_request"):
-            continue
-        b_status = slot_asserts.extract_audit_status(rec)
-        if b_status not in _REJECT_STATUS:
+        if (b_status := slot_asserts.extract_audit_status(rec)) not in _REJECT_STATUS:
             continue
         b_args = rec.get("args")
         parsed_b = b_args if isinstance(b_args, dict) else _try_parse_json(b_args)
-        b_method = str(
-            rec.get("method")
-            or (parsed_b.get("method") if isinstance(parsed_b, dict) else "")
-            or ""
-        ).strip().upper()
-        if b_method != method_u:
+        b_method = str(rec.get("method") or (parsed_b.get("method") if isinstance(parsed_b, dict) else "") or "").strip().upper()
+        b_url = str(rec.get("url") or (parsed_b.get("url") if isinstance(parsed_b, dict) else "") or "")
+        if b_method != method_u or slot_asserts.comparable_request_key(b_url) != req_key:
             continue
-        b_url = str(
-            rec.get("url")
-            or (parsed_b.get("url") if isinstance(parsed_b, dict) else "")
-            or ""
-        )
-        b_key = slot_asserts.comparable_request_key(b_url)
-        if b_key is None or b_key != req_key:
-            continue
-        b_req_body = None
-        if isinstance(parsed_b, dict):
-            for k in ("json", "data", "body"):
-                if parsed_b.get(k) not in (None, ""):
-                    b_req_body = parsed_b.get(k)
-                    break
+        b_req_body = next((parsed_b[k] for k in ("json", "data", "body") if parsed_b.get(k) not in (None, "")), None) if isinstance(parsed_b, dict) else None
         b_creds = _extract_login_credentials(raw_body=b_req_body, args=b_args)
-        if b_creds is None:
-            continue
-        if (b_creds["username"], b_creds["password_raw"]) == probe_key:
+        if b_creds is None or (b_creds["username"], b_creds["password_raw"]) == probe_key:
             continue
         b_body_str = _record_body_for_baseline(rec)
         if b_status == 403 and _SSRF_WAF_BLOCK_RE.search(b_body_str):
             continue
         matched = {
-            "method": b_method,
-            "url": b_url,
-            "status": b_status,
-            "body": b_body_str,
-            "request_body": b_req_body,
-            "args": b_args,
-            "actor": str(rec.get("identity_used") or "anonymous"),
-            "evidence_ref": ev_ref or rec.get("evidence_ref"),
-            "waf_blocked": False,
+            "method": b_method, "url": b_url, "status": b_status, "body": b_body_str, "request_body": b_req_body,
+            "args": b_args, "actor": str(rec.get("identity_used") or "anonymous"), "evidence_ref": ev_ref or rec.get("evidence_ref"), "waf_blocked": False,
         }
     return matched
 
-
 def _login_negative_control_contrast(ev, args, status, context=None):
-    """登录端点负对照（401/403）vs 空密码/默认弱凭据/NoSQL 运算符绕过（200）对照判定。"""
     ctx = context if isinstance(context, dict) else {}
     req_method = _request_method_from(args, context=ctx)
     if req_method not in ("POST", "PUT"):
         return None
-    req_body = (ctx.get("request") or {}).get("body") if isinstance(ctx.get("request"), dict) else None
-    probe_creds = _extract_login_credentials(raw_body=req_body, args=args, context=ctx)
-    if probe_creds is None:
+    req_body = ctx["request"].get("body") if isinstance(ctx.get("request"), dict) else None
+    if (probe_creds := _extract_login_credentials(raw_body=req_body, args=args, context=ctx)) is None:
         return None
     if _LOGIN_FAILURE_BODY_RE.search(str(ev or "")):
-        return (False, "登录响应包含明确认证失败提示，不构成认证绕过", True,
-                _explained_hint("登录失败提示"))
-
+        return False, "登录响应包含明确认证失败提示，不构成认证绕过", True, _explained_hint("登录失败提示")
     baseline = ctx.get("baseline") if isinstance(ctx.get("baseline"), dict) else None
-    if not baseline or baseline.get("waf_blocked") is True:
+    base_st = _status_of(baseline.get("status")) if baseline else None
+    if not baseline or baseline.get("waf_blocked") is True or base_st not in _REJECT_STATUS or (base_st == 403 and _SSRF_WAF_BLOCK_RE.search(str(baseline.get("body") or ""))):
         return None
-    base_st = _status_of(baseline.get("status"))
-    if base_st not in _REJECT_STATUS:
+    req_k = slot_asserts.comparable_request_key(slot_asserts._req_url_from(args, ctx) or _extract_request_path(args, context=ctx))
+    if str(baseline.get("method") or "").strip().upper() != req_method or req_k is None or slot_asserts.comparable_request_key(str(baseline.get("url") or "").strip()) != req_k:
         return None
-    if base_st == 403 and _SSRF_WAF_BLOCK_RE.search(str(baseline.get("body") or "")):
+    base_creds = _extract_login_credentials(raw_body=baseline.get("request_body"), args=baseline.get("args"))
+    if base_creds is None or (probe_creds["username"], probe_creds["password_raw"]) == (base_creds["username"], base_creds["password_raw"]) or (not probe_creds["password_present"] and not base_creds["password_present"]):
         return None
-    base_method = str(baseline.get("method") or "").strip().upper()
-    if base_method != req_method:
-        return None
-    req_url_full = slot_asserts._req_url_from(args, ctx) or _extract_request_path(args, context=ctx)
-    base_url_full = str(baseline.get("url") or "").strip()
-    req_k_login = slot_asserts.comparable_request_key(req_url_full)
-    base_k_login = slot_asserts.comparable_request_key(base_url_full)
-    if req_k_login is None or base_k_login is None or req_k_login != base_k_login:
-        return None
-    req_path = req_k_login[1]
-
-    base_creds = _extract_login_credentials(
-        raw_body=baseline.get("request_body"),
-        args=baseline.get("args"),
-    )
-    if base_creds is None:
-        return None
-    if (probe_creds["username"], probe_creds["password_raw"]) == (base_creds["username"], base_creds["password_raw"]):
-        return None
-    if not probe_creds["password_present"] and not base_creds["password_present"]:
-        return None
-
     known = list(ctx.get("known_identities") or ())
-    actor = ctx.get("actor") if isinstance(ctx.get("actor"), dict) else {}
-    if actor.get("is_anonymous") is False and actor.get("identity_id"):
+    if isinstance(actor := ctx.get("actor"), dict) and actor.get("is_anonymous") is False and actor.get("identity_id"):
         known.append(str(actor["identity_id"]))
-    bypass_kind = _classify_bypass_credential(probe_creds, known_identities=known)
-    if bypass_kind is None:
+    if (bypass_kind := _classify_bypass_credential(probe_creds, known_identities=known)) is None:
         return None
-
-    base_body = str(baseline.get("body") or "").strip()
-    if base_body and base_body == str(ev or "").strip():
+    if (base_body := str(baseline.get("body") or "").strip()) and base_body == str(ev or "").strip():
         return None
-
-    uname_disp = (probe_creds["username"] or "<empty>")[:40]
-    kind_labels = {
-        "empty_password": "空密码",
-        "default_credentials": "默认弱凭据",
-        "nosql_operator": "非字符串运算符凭据",
-    }
-    kind_label = kind_labels[bypass_kind]
-    rule_ref = str(baseline.get("evidence_ref") or "").strip() or "baseline://auth/login-negative-control"
+    kind_label = {"empty_password": "空密码", "default_credentials": "默认弱凭据", "nosql_operator": "非字符串运算符凭据"}[bypass_kind]
     expected = {
-        "decision": "deny",
+        "decision": "deny", "basis_kind": "login_negative_control",
         "rule": "同登录端点在负对照凭据下返回 HTTP %s 拒绝，不应接受%s完成认证" % (base_st, kind_label),
-        "rule_ref": rule_ref,
-        "basis_kind": "login_negative_control",
+        "rule_ref": str(baseline.get("evidence_ref") or "").strip() or "baseline://auth/login-negative-control",
     }
-    observed = (
-        "%s %s 负对照返回 HTTP %s，提交%s（username=%s）返回 HTTP 200 且非登录失败页"
-        % (req_method, req_path, base_st, kind_label, uname_disp)
-    )
+    observed = "%s %s 负对照返回 HTTP %s，提交%s（username=%s）返回 HTTP 200 且非登录失败页" % (req_method, req_k[1], base_st, kind_label, (probe_creds["username"] or "<empty>")[:40])
     return True, observed, True, {"proposition": {"expected": expected}, "observed": observed}
 
-
 def _assert_auth_bypass(ev, args, status, context=None):
-    """认证绕过断言：普通匿名 200 落 T2；伪造/无签名/提权令牌或负对照弱凭据/运算符绕过落 T3；登录页或拒绝提示落 explained。"""
     ok, why = _auth_bypass_observation(ev, args, status)
     if not ok:
         return False, why, True
@@ -4385,352 +2173,147 @@ def _assert_auth_bypass(ev, args, status, context=None):
         return True, "使用伪造/无签名/提权令牌访问端点得 200 且有内容", True
     skip, skip_why = slot_asserts._is_login_or_spa_or_error(ev, _response_content_type(context))
     if skip:
-        return (False, "响应为非受保护页面（%s），不构成认证绕过" % skip_why, True,
-                _explained_hint(skip_why))
-    login_contrast = _login_negative_control_contrast(ev, args, status, context=context)
-    if login_contrast is not None:
+        return False, "响应为非受保护页面（%s），不构成认证绕过" % skip_why, True, _explained_hint(skip_why)
+    if (login_contrast := _login_negative_control_contrast(ev, args, status, context=context)) is not None:
         return login_contrast
     ctx = context if isinstance(context, dict) else {}
-    bhc = ctx.get("bypass_header_control") if isinstance(ctx.get("bypass_header_control"), dict) else {}
-    base_obs = ctx.get("baseline") if isinstance(ctx.get("baseline"), dict) else {}
+    bhc, base_obs = (ctx.get(k) if isinstance(ctx.get(k), dict) else {} for k in ("bypass_header_control", "baseline"))
     base_st = _status_of(base_obs.get("status"))
-    if (
-        bhc.get("single_variable") is True
-        and str(bhc.get("header") or "").strip()
-        and base_st in (401, 403)
-        and _status_of(status) == 200
-        and _has_sensitive_unauth_body(ev)
-    ):
-        hname = str(bhc["header"]).strip()
-        rule_ref = str(base_obs.get("evidence_ref") or "").strip() or "baseline://auth/bypass-header-control"
-        return (
-            True,
-            "单变量请求头 %s 绕过 HTTP %s 守卫返回 HTTP 200，且响应包含自证敏感凭据/连接串" % (hname, base_st),
-            True,
-            {
-                "proposition": {
-                    "expected": {
-                        "decision": "deny",
-                        "rule": "同端点匿名无头基线返回 HTTP %s，不得仅因不可信客户端头 %s 返回含敏感凭据/连接串的 HTTP 200" % (base_st, hname),
-                        "rule_ref": rule_ref,
-                        "basis_kind": "baseline_confidentiality",
-                        "authz_lane": AUTHZ_LANE_C,
-                    }
-                }
-            },
-        )
+    if bhc.get("single_variable") is True and (hname := str(bhc.get("header") or "").strip()) and base_st in (401, 403) and _status_of(status) == 200 and _has_sensitive_unauth_body(ev):
+        return True, "单变量请求头 %s 绕过 HTTP %s 守卫返回 HTTP 200，且响应包含自证敏感凭据/连接串" % (hname, base_st), True, {
+            "proposition": {"expected": {
+                "decision": "deny", "basis_kind": "baseline_confidentiality", "authz_lane": AUTHZ_LANE_C,
+                "rule": "同端点匿名无头基线返回 HTTP %s，不得仅因不可信客户端头 %s 返回含敏感凭据/连接串的 HTTP 200" % (base_st, hname),
+                "rule_ref": str(base_obs.get("evidence_ref") or "").strip() or "baseline://auth/bypass-header-control",
+            }},
+        }
     actor = ctx.get("actor") if isinstance(ctx.get("actor"), dict) else {}
     if actor.get("is_anonymous") is False and not forged_token:
-        return (
-            False,
-            "当前请求使用已认证身份（%s）且无伪造/提权令牌或登录负对照绕过，不构成认证绕过"
-            % (actor.get("identity_id") or "authenticated"),
-            True,
-            _explained_hint("已认证主体正常访问或换取令牌"),
-        )
-    return (False, why, True,
-            _tier_hint(TIER_T2,
-                       ["缺少该内容属于受保护资源/管理面的独立依据"],
-                       why))
+        return False, "当前请求使用已认证身份（%s）且无伪造/提权令牌或登录负对照绕过，不构成认证绕过" % (actor.get("identity_id") or "authenticated"), True, _explained_hint("已认证主体正常访问或换取令牌")
+    return False, why, True, _tier_hint(TIER_T2, ["缺少该内容属于受保护资源/管理面的独立依据"], why)
 
-
-# 要求 acao 字段值非空且非 null，并排除明确否定标记
-_CORS_EVIDENCE_RE = re.compile(
-    r'"(?:acao|access-control-allow-origin|allow_origin)"\s*:\s*"(?!null)[^"]{3,}"', re.I)
-_CORS_NEGATIVE_RE = re.compile(
-    r'"(?:cors_not_enabled|cors_fixed_allowlist|cors_disabled|no_cors)"\s*:\s*true', re.I)
-_CORS_REQUIREMENT = ("不得把 ACAO 反射为不可信 Origin；"
-                     "ACAO=* 时不得同时 credentials=true")
-_CONFIG_EVIDENCE_RE = re.compile(
-    r'"(missing|weak)"\s*:\s*\[[^\]]*"|'
-    r'"(server|powered_by|x-powered-by)"\s*:\s*"[^"]*\d|'
-    r'CVE-\d{4}-\d{4,}', re.I)
-_COMPONENT_EVIDENCE_RE = re.compile(r'CVE-\d{4}-\d{4,}', re.I)
-
+_CORS_EVIDENCE_RE = re.compile(r'"(?:acao|access-control-allow-origin|allow_origin)"\s*:\s*"(?!null)[^"]{3,}"', re.I)
+_CORS_NEGATIVE_RE = re.compile(r'"(?:cors_not_enabled|cors_fixed_allowlist|cors_disabled|no_cors)"\s*:\s*true', re.I)
+_CORS_REQUIREMENT = "不得把 ACAO 反射为不可信 Origin；ACAO=* 时不得同时 credentials=true"
+_CONFIG_EVIDENCE_RE = re.compile(r'"(missing|weak)"\s*:\s*\[[^\]]*"|"(server|powered_by|x-powered-by)"\s*:\s*"[^"]*\d|CVE-\d{4}-\d{4,}', re.I)
+_COMPONENT_EVIDENCE_RE = re.compile(r"CVE-\d{4}-\d{4,}", re.I)
 
 def _assert_cors(ev, args, status, rh="", context=None):
-    """CORS 断言：须观测到有效 ACAO 值；请求带测试 Origin 时核对是否实际反射以排除固定白名单。"""
     if not rh:
         return False, "没有工具结果可核对（不判定）", False
-
     def _ok(why):
-        return (True, why, True, {"proposition": {"expected": _config_expected(
-            ["access-control-allow-origin"], [_CORS_REQUIREMENT])}})
-
-    req_hdrs = _request_headers_from(args, context=context)
-    req_origin = str(req_hdrs.get("origin") or "").strip()
-    if not req_origin and args:
-        parsed_args = args if isinstance(args, dict) else _try_parse_json(args)
-        if isinstance(parsed_args, dict) and isinstance(parsed_args.get("origin"), str):
-            req_origin = parsed_args["origin"].strip()
-    try:
-        parsed = json.loads(rh)
-    except (ValueError, TypeError):
-        parsed = None
-    cors = parsed.get("cors") if isinstance(parsed, dict) else None
-    if isinstance(cors, dict):
-        acao = cors.get("access-control-allow-origin")
-        if isinstance(acao, str) and acao.strip():
-            acao_clean = acao.strip()
-            acao_low = acao_clean.lower()
-            # HTTP 响应头值比较忽略大小写（如 True/TRUE）
-            credentials = str(
-                cors.get("access-control-allow-credentials") or "").strip().lower() == "true"
-            if acao_low == "*" and not credentials:
-                return False, "ACAO=* 且 credentials=false：通配符未允许凭据，不构成漏洞", True
-            if acao_low == "*":
-                return _ok("ACAO=%s，credentials=%s"
-                           % (acao_clean, str(credentials).lower()))
-            if req_origin:
-                req_low = req_origin.lower()
-                if acao_low == req_low:
-                    if not credentials:
-                        return (
-                            False,
-                            "ACAO=%s 反射测试 Origin 但 credentials=false：未允许跨域携带凭据，不构成高危凭据泄露"
-                            % acao_clean,
-                            True,
-                        )
-                    return _ok("ACAO=%s 反射测试 Origin，credentials=%s"
-                               % (acao_clean, str(credentials).lower()))
-                if acao_low == "null" and credentials:
-                    return _ok("ACAO=null 且 credentials=true")
-                return (
-                    False,
-                    "ACAO=%s 与测试 Origin=%s 不一致（固定白名单，未反射）" % (acao_clean, req_origin),
-                    True,
-                )
-            if not credentials:
-                return False, "ACAO=%s 但 credentials=false：未开启凭据共享" % acao_clean, True
-            return _ok("ACAO=%s，credentials=%s"
-                       % (acao_clean, str(credentials).lower()))
+        return True, why, True, {"proposition": {"expected": _config_expected(["access-control-allow-origin"], [_CORS_REQUIREMENT])}}
+    req_origin = str(_request_headers_from(args, context=context).get("origin") or "").strip()
+    if not req_origin and args and isinstance(pa := (args if isinstance(args, dict) else _try_parse_json(args)), dict) and isinstance(pa.get("origin"), str):
+        req_origin = pa["origin"].strip()
+    parsed = _try_parse_json(rh)
+    if isinstance(parsed, dict) and isinstance(cors := parsed.get("cors"), dict) and isinstance(acao := cors.get("access-control-allow-origin"), str) and acao.strip():
+        acao_clean, acao_low = acao.strip(), acao.strip().lower()
+        credentials = str(cors.get("access-control-allow-credentials") or "").strip().lower() == "true"
+        if acao_low == "*":
+            return _ok("ACAO=%s，credentials=%s" % (acao_clean, str(credentials).lower())) if credentials else (False, "ACAO=* 且 credentials=false：通配符未允许凭据，不构成漏洞", True)
+        if req_origin:
+            if acao_low == req_origin.lower():
+                return _ok("ACAO=%s 反射测试 Origin，credentials=%s" % (acao_clean, str(credentials).lower())) if credentials else (False, "ACAO=%s 反射测试 Origin 但 credentials=false：未允许跨域携带凭据，不构成高危凭据泄露" % acao_clean, True)
+            if acao_low == "null" and credentials:
+                return _ok("ACAO=null 且 credentials=true")
+            return False, "ACAO=%s 与测试 Origin=%s 不一致（固定白名单，未反射）" % (acao_clean, req_origin), True
+        return _ok("ACAO=%s，credentials=%s" % (acao_clean, str(credentials).lower())) if credentials else (False, "ACAO=%s 但 credentials=false：未开启凭据共享" % acao_clean, True)
     if _CORS_NEGATIVE_RE.search(rh):
         return False, "工具结果明确显示 CORS 未开启/固定白名单 —— 不支持「可反射」结论", True
-    m = _CORS_EVIDENCE_RE.search(rh)
-    if m:
-        if req_origin:
-            val_m = re.search(r':\s*"([^"]+)"', m.group(0))
-            acao_val = val_m.group(1).strip().lower() if val_m else ""
+    if m := _CORS_EVIDENCE_RE.search(rh):
+        if req_origin and (val_m := re.search(r':\s*"([^"]+)"', m.group(0))):
+            acao_val = val_m.group(1).strip().lower()
             if acao_val and acao_val != "*" and acao_val != req_origin.lower():
-                return (
-                    False,
-                    "ACAO=%s 与测试 Origin=%s 不一致（固定白名单，未反射）" % (acao_val, req_origin),
-                    True,
-                )
+                return False, "ACAO=%s 与测试 Origin=%s 不一致（固定白名单，未反射）" % (acao_val, req_origin), True
         return _ok("工具结果里 ACAO 有非空值：%s" % m.group(0)[:48])
     return False, "工具结果里没有可用的 CORS 观测（不判定）", False
 
-
 def _assert_config(ev, args, status, rh="", *, context=None):
-    """配置类断言：须提供具体配置观测（缺头清单/版本号/CVE）或未授权运行时敏感凭据/连接串。"""
-    st_i = _status_of(status)
-    ctx_d = context if isinstance(context, dict) else {}
+    st_i, ctx_d = _status_of(status), (context if isinstance(context, dict) else {})
     actor_d = ctx_d.get("actor") if isinstance(ctx_d.get("actor"), dict) else {}
-    if st_i == 200 and actor_d.get("is_anonymous") is not False and _has_sensitive_unauth_body(ev):
+    prot_sum = _unauth_protected_summary(ev, context=ctx_d) if st_i == 200 else {}
+    is_anon_cfg = actor_d.get("is_anonymous") is not False
+    if st_i == 200 and ((is_anon_cfg and prot_sum.get("has_protected")) or ((not is_anon_cfg) and _actor_is_non_privileged(actor_d) and bool(prot_sum.get("has_infra_secret")))):
         reason_s = "配置端点未授权暴露敏感连接串、密钥或运行时凭据"
-        return (
-            True,
-            reason_s,
-            True,
-            {
-                "proposition": {
-                    "expected": _config_expected(
-                        ["runtime_config_secrets"],
-                        ["运行时配置端点不得向未授权主体暴露数据库连接串、私钥或服务密钥"],
-                    )
-                },
-                "observed": reason_s,
-            },
-        )
+        return True, reason_s, True, {"proposition": {"expected": _config_expected(["runtime_config_secrets"], ["运行时配置端点不得向未授权主体暴露数据库连接串、私钥或服务密钥"])}, "observed": reason_s}
     if not rh:
         return False, "没有工具结果可核对（不判定）", False
-    m = _CONFIG_EVIDENCE_RE.search(rh)
-    if not m:
+    if not (m := _CONFIG_EVIDENCE_RE.search(rh)):
         return False, "工具结果里没有可核对的配置观测（不判定）", False
-    attrs, reqs = [], []
-    server_banners = []
-    parsed = _try_parse_json(rh)
-    if isinstance(parsed, dict):
-        for key, requirement in (
-                ("missing", "该属性必须存在（响应头/配置项不得缺失）"),
-                ("weak", "该属性取值不得为弱配置")):
-            vals = parsed.get(key)
-            if isinstance(vals, list):
+    attrs, reqs, server_banners = [], [], []
+    if isinstance(parsed := _try_parse_json(rh), dict):
+        for key, requirement in (("missing", "该属性必须存在（响应头/配置项不得缺失）"), ("weak", "该属性取值不得为弱配置")):
+            if isinstance(vals := parsed.get(key), list):
                 for val in vals[:4]:
                     if isinstance(val, str) and val.strip():
                         attrs.append(val.strip())
                         reqs.append(requirement)
         for key in ("server", "powered_by", "x-powered-by"):
-            val = parsed.get(key)
-            if isinstance(val, str) and val.strip():
+            if isinstance(val := parsed.get(key), str) and val.strip():
                 attrs.append(key)
                 reqs.append("组件精确版本不得向未授权主体暴露")
                 server_banners.append("%s: %s" % (key, val.strip()))
-    comp_versions = []
     ev_parsed = _try_parse_json(ev) if isinstance(ev, str) and ev.strip() else None
-    if isinstance(ev_parsed, dict):
-        comps = ev_parsed.get("components")
-        if isinstance(comps, dict):
-            for _ck, cv in comps.items():
-                if isinstance(cv, str) and cv.strip() and re.search(r"\d", cv):
-                    comp_versions.append(cv.strip())
+    comp_versions = [cv.strip() for cv in (ev_parsed.get("components") or {}).values() if isinstance(cv, str) and cv.strip() and re.search(r"\d", cv)] if isinstance(ev_parsed, dict) and isinstance(ev_parsed.get("components"), dict) else []
     if not attrs:
-        attrs = [m.group(0)[:40]]
-        reqs = ["配置观测须与适用安全基线一致，不得缺失或弱配置"]
-    if server_banners:
-        reason = "响应头版本信息泄露（%s）" % "；".join(server_banners[:2])
-        if comp_versions:
-            reason += "；组件版本：%s" % "、".join(comp_versions[:6])
-    else:
-        reason = "工具结果里有配置观测：%s" % m.group(0)[:40]
-    return (True, reason, True,
-            {"proposition": {"expected": _config_expected(attrs, reqs)}, "observed": reason})
-
+        attrs, reqs = [m.group(0)[:40]], ["配置观测须与适用安全基线一致，不得缺失或弱配置"]
+    reason = ("响应头版本信息泄露（%s）" % "；".join(server_banners[:2]) + ("；组件版本：%s" % "、".join(comp_versions[:6]) if comp_versions else "")) if server_banners else ("工具结果里有配置观测：%s" % m.group(0)[:40])
+    return True, reason, True, {"proposition": {"expected": _config_expected(attrs, reqs)}, "observed": reason}
 
 def _assert_component(ev, args, status, rh=""):
-    """过时组件：必须有 CVE 匹配。"""
     if not rh:
         return False, "没有工具结果可核对（不判定）", False
-    m = _COMPONENT_EVIDENCE_RE.search(rh)
-    if not m:
+    if not (m := _COMPONENT_EVIDENCE_RE.search(rh)):
         return False, "工具结果里没有 CVE 匹配（不判定）", False
-    return (True, "工具结果里有 CVE 匹配：%s" % m.group(0), True,
-            {"proposition": {"expected": _config_expected(
-                ["component-version"],
-                ["组件版本不得命中已知漏洞（%s）" % m.group(0)])}})
+    return True, "工具结果里有 CVE 匹配：%s" % m.group(0), True, {"proposition": {"expected": _config_expected(["component-version"], ["组件版本不得命中已知漏洞（%s）" % m.group(0)])}}
 
-
-_HEADER_EVIDENCE_KEYS = ("x-frame-options", "content-security-policy",
-                         "content-security-policy-report-only")
-
-# 配置类命题：记录属性与适用要求，不写成访问决定 deny。
+_HEADER_EVIDENCE_KEYS = ("x-frame-options", "content-security-policy", "content-security-policy-report-only")
 _HEADER_REQUIREMENTS = {
     "x-frame-options": "必须存在，且取值应为 DENY 或 SAMEORIGIN",
     "content-security-policy": "必须存在，且不得含 unsafe-inline / unsafe-eval",
     "content-security-policy-report-only": "必须存在，且不得含 unsafe-inline / unsafe-eval",
 }
 
-
 def _assert_missing_headers(ev, args, status, rh=""):
-    """安全响应头缺失断言：证据的 missing 列表须非空且包含高危缺失头。"""
-    audit = {}
-    for result in (ev, rh):
-        parsed = _try_parse_json(result)
-        if isinstance(parsed, dict) and any(
-                isinstance(parsed.get(key), list) for key in ("missing", "weak")):
-            audit = parsed
-            break
-
-    raw_missing = audit.get("missing")
-    missing = {
-        name.strip().lower() for name in raw_missing if isinstance(name, str)
-    } if isinstance(raw_missing, list) else set()
-    # 若 CSP 已配置有效的 frame-ancestors 'none'/'self'（且不含通配符），不把缺少旧式 x-frame-options 判为缺失点击劫持防护
+    audit = next((p for r in (ev, rh) if isinstance(p := _try_parse_json(r), dict) and any(isinstance(p.get(k), list) for k in ("missing", "weak"))), {})
+    missing = {n.strip().lower() for n in audit["missing"] if isinstance(n, str)} if isinstance(audit.get("missing"), list) else set()
     present = audit.get("present") if isinstance(audit.get("present"), dict) else {}
-    fa_tokens = []
-    raw_fa = audit.get("csp_frame_ancestors")
-    if isinstance(raw_fa, str) and raw_fa.strip():
-        fa_body = re.sub(r"^\s*frame-ancestors\b", "", raw_fa.strip(), flags=re.I).split(";", 1)[0]
-        fa_tokens = [tok.lower() for tok in fa_body.split() if tok.strip()]
+    if isinstance(raw_fa := audit.get("csp_frame_ancestors"), str) and raw_fa.strip():
+        fa_tokens = [tok.lower() for tok in re.sub(r"^\s*frame-ancestors\b", "", raw_fa.strip(), flags=re.I).split(";", 1)[0].split() if tok.strip()]
     else:
-        csp_raw = str(
-            present.get("content-security-policy")
-            or present.get("Content-Security-Policy")
-            or ""
-        )
-        m_fa = re.search(r"(?:^|;)\s*frame-ancestors\s+([^;]+)", csp_raw, re.I)
-        if m_fa:
-            fa_tokens = [tok.lower() for tok in m_fa.group(1).split() if tok.strip()]
-    _unsafe_fa = {"*", "http:", "https:", "http://*", "https://*"}
-    if fa_tokens and any(t in ("'none'", "'self'") for t in fa_tokens) and not any(
-        t in _unsafe_fa or t.startswith("*.") for t in fa_tokens
-    ):
+        m_fa = re.search(r"(?:^|;)\s*frame-ancestors\s+([^;]+)", str(present.get("content-security-policy") or present.get("Content-Security-Policy") or ""), re.I)
+        fa_tokens = [tok.lower() for tok in m_fa.group(1).split() if tok.strip()] if m_fa else []
+    if fa_tokens and any(t in ("'none'", "'self'") for t in fa_tokens) and not any(t in {"*", "http:", "https:", "http://*", "https://*"} or t.startswith("*.") for t in fa_tokens):
         missing.discard("x-frame-options")
     missing_hit = sorted(missing.intersection(_HEADER_EVIDENCE_KEYS))
-
-    weak = set()
-    raw_weak = audit.get("weak")
-    if isinstance(raw_weak, list):
-        for item in raw_weak:
-            name = item.get("header") if isinstance(item, dict) else item
-            if isinstance(name, str) and name.strip():
-                weak.add(name.strip().lower())
+    weak = {n.strip().lower() for x in (audit.get("weak") or ()) if isinstance(n := (x.get("header") if isinstance(x, dict) else x), str) and n.strip()} if isinstance(audit.get("weak"), list) else set()
     weak_hit = sorted(weak - missing)
-    requirements = [_HEADER_REQUIREMENTS[h] for h in missing_hit]
-    requirements.extend("弱配置 %s：%s" % (
-        h, _HEADER_REQUIREMENTS.get(h, "应满足该响应头的配置要求")) for h in weak_hit)
-    expected = {"expected": {"attributes": missing_hit, "requirements": requirements}}
-
+    reqs = [_HEADER_REQUIREMENTS[h] for h in missing_hit] + ["弱配置 %s：%s" % (h, _HEADER_REQUIREMENTS.get(h, "应满足该响应头的配置要求")) for h in weak_hit]
+    expected = {"expected": {"attributes": missing_hit, "requirements": reqs}}
     if missing_hit:
-        reason = "响应头审计确认缺失：%s" % "、".join(missing_hit)
-        if weak_hit:
-            reason += "；弱配置：%s" % "、".join(weak_hit)
+        reason = "响应头审计确认缺失：%s" % "、".join(missing_hit) + (("；弱配置：%s" % "、".join(weak_hit)) if weak_hit else "")
         return True, reason, True, {"proposition": expected}
     if weak_hit:
         reason = "响应头审计发现弱配置：%s" % "、".join(weak_hit)
-        return False, reason, True, _tier_hint(TIER_T1, observation=reason,
-                                              proposition=expected)
+        return False, reason, True, _tier_hint(TIER_T1, observation=reason, proposition=expected)
     return False, "响应头里没看到缺失证据（需要 missing 列表含高危头）", False
 
-
-_FILE_CONTENT_PATTERNS = (
-    (r"root:x:0:0", "passwd 内容"),
-    (r"\[boot loader\]|\[fonts\]", "boot.ini / win.ini 内容"),
-    (r"daemon:x:\d+", "passwd 系统账号行"),
-    (r"<\?xml[^>]*\?><r>.*(root:|/bin/(ba)?sh)", "实体展开后的文件内容"),
-)
-
-
 def _assert_xxe(ev, args, status, rh="", context=None):
-    """XXE：响应里必须有**被外部实体带出来的文件内容**。
-
-    三条判据，满足任一即可：
-      ① 响应文本里出现典型文件内容（passwd / boot.ini 等）
-      ② 有明确的 entities_resolved > 0 且 parsed 非空
-      ③ 响应里出现 /etc/passwd 类路径的**内容**（不是路径本身）
-
-    反证：只回显了原始 XML（{{...}} 或 <!DOCTYPE 原样返回）→ 没解析，不算。
-    """
-    text = (str(ev or "") + " " + str(rh or ""))
+    text = str(ev or "") + " " + str(rh or "")
     if not text.strip():
         return False, "无证据片段", False
-
-    # 原始 XML 原样回显说明未解析实体
-    raw_echo = ("<!DOCTYPE" in text and "<!ENTITY" in text
-                and not re.search(r"root:x:0:0|\[boot loader\]|entities_resolved\D*[1-9]",
-                                  text, re.I))
-    if raw_echo:
+    if "<!DOCTYPE" in text and "<!ENTITY" in text and not re.search(r"root:x:0:0|\[boot loader\]", text, re.I):
         return False, "响应是原始 XML 回显（实体没被解析）", False
-
-    for pat, what in _FILE_CONTENT_PATTERNS:
-        if re.search(pat, text, re.I | re.M):
-            return True, "响应含 %s（外部实体已解析）" % what
-
-    m = re.search(r'"entities_resolved"\s*:\s*(\d+)', text)
-    if m and int(m.group(1)) > 0:
-        # 有解析计数，还要看到 parsed 非空
-        if re.search(r'"parsed"\s*:\s*"[^"]{8,}"', text):
-            return True, "entities_resolved=%s 且 parsed 非空" % m.group(1)
-        return False, "entities_resolved>0 但 parsed 为空，证据不足", False
-
-    ctx = context if isinstance(context, dict) else {}
-    internal = ctx.get("xxe_internal_entity") if isinstance(ctx.get("xxe_internal_entity"), dict) else {}
-    marker = str(internal.get("marker") or "").strip()
-    st = _status_of(status)
-    if (
-        marker and len(marker) >= 8
-        and (st is None or 200 <= st < 300)
-        and marker in str(ev or "")
-        and "<!ENTITY" not in str(ev or "")
-        and "<!DOCTYPE" not in str(ev or "")
-    ):
+    if hit := _match_content_sig(text, _FILE_CONTENT_PATTERNS):
+        return True, "响应含 %s（外部实体已解析）" % hit
+    internal = context.get("xxe_internal_entity") if isinstance(context, dict) and isinstance(context.get("xxe_internal_entity"), dict) else {}
+    marker, st, ev_s = str(internal.get("marker") or "").strip(), _status_of(status), str(ev or "")
+    if len(marker) >= 8 and (st is None or 200 <= st < 300) and marker in ev_s and "<!ENTITY" not in ev_s and "<!DOCTYPE" not in ev_s:
         return True, "响应含无害内部实体展开标记（DTD/实体解析已开启）"
-
     return False, "响应里没有外部实体带出的文件内容", False
 
-
 def _json_pointer(body, path):
-    """按 JSON pointer 取值；空串指向根，缺失或非法路径抛 ValueError。"""
     if not isinstance(path, str) or (path and not path.startswith("/")):
         raise ValueError("invalid pointer")
     if not path:
@@ -4750,148 +2333,82 @@ def _json_pointer(body, path):
             raise ValueError("missing pointer")
     return body
 
-
 _STATE_DIFF_VOLATILE_KEYS = slot_asserts._VOLATILE_KEYS
-
-
-def _strip_state_diff_volatile(obj):
-    """递归剥离易变噪声键（时间戳/请求追踪号等），保留真实业务结构。"""
-    if isinstance(obj, dict):
-        return {
-            k: _strip_state_diff_volatile(v)
-            for k, v in obj.items()
-            if str(k).strip().lower() not in _STATE_DIFF_VOLATILE_KEYS
-        }
-    if isinstance(obj, list):
-        return [_strip_state_diff_volatile(x) for x in obj]
-    return obj
-
+_strip_state_diff_volatile = slot_asserts._strip_volatile
 
 def _evaluate_status_transition_or_repeat(clean_before, clean_after, clean_rep=None, *, rep_status=None, path=""):
-    """评估无指针/可选指针的状态机跃迁或非幂等二次累积：
-    - 存在重复执行 2xx 且引发数组二次增长或数值二次累加 -> 触发；
-    - 存在非易变状态/业务字段跃迁（排除仅单次幂等追加且重复执行被拒或无增量的情况） -> 触发；
-    - 前后无实质业务变化（或单次空操作且重复执行被 409/400/403 拒绝） -> 未触发。
-    """
-    b_norm = json.dumps(clean_before, ensure_ascii=False, sort_keys=True)
-    a_norm = json.dumps(clean_after, ensure_ascii=False, sort_keys=True)
-
-    rep_2xx = isinstance(rep_status, int) and 200 <= rep_status < 300
+    b_norm, a_norm = json.dumps(clean_before, ensure_ascii=False, sort_keys=True), json.dumps(clean_after, ensure_ascii=False, sort_keys=True)
+    rep_2xx = _ok2xx(rep_status)
     if rep_2xx and clean_rep is not None:
         if isinstance(clean_after, list) and isinstance(clean_rep, list) and len(clean_rep) > len(clean_after):
-            lbl = path or "$"
-            return True, f"重复执行同一动作均获 2xx，集合 {lbl} 元素数由 {len(clean_after)} 二次增长为 {len(clean_rep)}，违反幂等性"
+            return True, f"重复执行同一动作均获 2xx，集合 {path or '$'} 元素数由 {len(clean_after)} 二次增长为 {len(clean_rep)}，违反幂等性"
         if isinstance(clean_before, dict) and isinstance(clean_after, dict) and isinstance(clean_rep, dict):
             for k, av in clean_after.items():
-                rv = clean_rep.get(k)
-                bv = clean_before.get(k)
+                rv, bv = clean_rep.get(k), clean_before.get(k)
                 if isinstance(av, list) and isinstance(rv, list) and len(rv) > len(av):
                     return True, f"重复执行同一动作均获 2xx，字段 /{k} 元素数由 {len(av)} 二次增长为 {len(rv)}，违反幂等性"
-                if (
-                    isinstance(bv, (int, float)) and not isinstance(bv, bool)
-                    and isinstance(av, (int, float)) and not isinstance(av, bool)
-                    and isinstance(rv, (int, float)) and not isinstance(rv, bool)
-                ):
-                    d1 = av - bv
-                    d2 = rv - av
+                if all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in (bv, av, rv)):
+                    d1, d2 = av - bv, rv - av
                     if d1 != 0 and d2 != 0 and ((d1 > 0 and d2 > 0) or (d1 < 0 and d2 < 0)):
                         return True, f"重复执行同一动作均获 2xx，数值字段 /{k} 连续二次累加（{bv} -> {av} -> {rv}），违反幂等性"
-
     if b_norm == a_norm:
         return False, "动作后业务状态无实质变更，不变量仍成立"
-
     if path:
         return True, f"{path} 由 {b_norm} 变为 {a_norm}，触发业务状态变更"
-
     if isinstance(clean_before, list) and isinstance(clean_after, list):
-        is_pure_append = (
-            len(clean_after) > len(clean_before)
-            and clean_after[:len(clean_before)] == clean_before
-        )
-        if is_pure_append:
+        if len(clean_after) > len(clean_before) and clean_after[:len(clean_before)] == clean_before:
             if rep_status is not None and not rep_2xx:
                 return False, "重复执行被拒绝且单次仅新增记录，幂等性成立"
             if rep_2xx and isinstance(clean_rep, list) and len(clean_rep) == len(clean_after):
                 return False, "重复执行未产生额外副作用，幂等性成立"
         return True, f"集合状态发生实质变更（长度 {len(clean_before)} -> {len(clean_after)}）"
-
     if isinstance(clean_before, dict) and isinstance(clean_after, dict):
-        all_keys = list(dict.fromkeys([*clean_before.keys(), *clean_after.keys()]))
-        scalar_or_obj_diffs = []
-        pure_append_keys = []
-        for k in all_keys:
-            bv = clean_before.get(k, "<absent>")
-            av = clean_after.get(k, "<absent>")
+        scalar_diffs, pure_append_keys = [], []
+        for k in dict.fromkeys([*clean_before.keys(), *clean_after.keys()]):
+            bv, av = clean_before.get(k, "<absent>"), clean_after.get(k, "<absent>")
             if json.dumps(bv, ensure_ascii=False, sort_keys=True) == json.dumps(av, ensure_ascii=False, sort_keys=True):
                 continue
-            if (
-                isinstance(bv, list) and isinstance(av, list)
-                and len(av) > len(bv) and av[:len(bv)] == bv
-            ):
+            if isinstance(bv, list) and isinstance(av, list) and len(av) > len(bv) and av[:len(bv)] == bv:
                 pure_append_keys.append(k)
             else:
-                scalar_or_obj_diffs.append((k, bv, av))
-        if scalar_or_obj_diffs:
-            summary_parts = [
-                f"/{k}: {json.dumps(bv, ensure_ascii=False)} -> {json.dumps(av, ensure_ascii=False)}"
-                for k, bv, av in scalar_or_obj_diffs[:3]
-            ]
-            return True, "状态/业务字段发生跃迁（%s）" % ", ".join(summary_parts)
+                scalar_diffs.append((k, bv, av))
+        if scalar_diffs:
+            return True, "状态/业务字段发生跃迁（%s）" % ", ".join(f"/{k}: {json.dumps(bv, ensure_ascii=False)} -> {json.dumps(av, ensure_ascii=False)}" for k, bv, av in scalar_diffs[:3])
         if pure_append_keys:
             if rep_status is not None and not rep_2xx:
                 return False, "重复执行被拒绝且无状态字段跃迁，幂等性成立"
-            if rep_2xx and isinstance(clean_rep, dict) and all(
-                isinstance(clean_rep.get(k), list) and len(clean_rep[k]) == len(clean_after[k])
-                for k in pure_append_keys
-            ):
+            if rep_2xx and isinstance(clean_rep, dict) and all(isinstance(clean_rep.get(k), list) and len(clean_rep[k]) == len(clean_after[k]) for k in pure_append_keys):
                 return False, "重复执行未产生额外集合增量，幂等性成立"
             k0 = pure_append_keys[0]
             return True, f"集合字段 /{k0} 元素数由 {len(clean_before[k0])} 变为 {len(clean_after[k0])}"
-
     return True, f"资源状态由 {b_norm[:120]} 变更为 {a_norm[:120]}"
 
+_INVARIANT_KINDS = ("field_unchanged", "field_not", "count_unchanged", "idempotent_repeat", "owner_unchanged", "transition_forbidden", "owner_must_differ", "status_transition_or_repeat", "generic_state_diff")
 
 def _assert_state_change(ev, args, status, context=None):
-    """仅比较权威读回；任务显式声明 identity（id/role/team）和 invariant。
-
-    每次尝试附 action_method、action_status、before_body、after_body。
-    任务为开放字典，无需新增固定 schema；不自动推导身份或不变量。
-    """
-    try:
-        data = json.loads(args) if isinstance(args, str) else args
-    except (TypeError, ValueError):
-        data = None
-    if not isinstance(data, dict):
-        data = {}
+    data = slot_asserts._safe_json(args)
+    data = data if isinstance(data, dict) else {}
     if not data.get("identity") and not data.get("invariant"):
         return False, "任务未声明执行身份或不变量", False
     invariant = data.get("invariant")
-    kinds = (
-        "field_unchanged", "field_not", "count_unchanged", "idempotent_repeat",
-        "owner_unchanged", "transition_forbidden", "owner_must_differ",
-        "status_transition_or_repeat", "generic_state_diff",
-    )
-    if not isinstance(invariant, dict) or invariant.get("kind") not in kinds:
+    if not isinstance(invariant, dict) or invariant.get("kind") not in _INVARIANT_KINDS:
         return False, "invariant 未声明或形式未知", False
     if not isinstance(data.get("identity"), dict) or not data["identity"]:
         return False, "任务未声明执行身份或不变量", False
-    # 被拒的动作已有确定负向结果，不依赖读回是否可用。
     statuses = (_status_of(status), _status_of(data.get("action_status")))
     if any(st is not None and not 200 <= st < 300 for st in statuses):
         return False, "动作未被接受，不变量未被触及", True
     try:
-        before = json.loads(data.get("before_body"), parse_constant=slot_asserts._reject_json_constant)
-        after = json.loads(data.get("after_body"), parse_constant=slot_asserts._reject_json_constant)
-        # 保留完整响应供 owner_must_differ 提取全局属主
-        full_after = after
+        raw_before = before = json.loads(data.get("before_body"), parse_constant=slot_asserts._reject_json_constant)
+        raw_after = full_after = after = json.loads(data.get("after_body"), parse_constant=slot_asserts._reject_json_constant)
     except (TypeError, ValueError):
         return False, "缺前后状态读取，无法判断不变量是否被违反", False
     if None in statuses:
         return False, "缺动作状态码，无法判断动作是否被接受", False
-    raw_before = before
-    raw_after = after
-    kind = invariant["kind"]
-    path = invariant.get("path")
+
+    kind, path = invariant["kind"], invariant.get("path")
+    raw_rep_st = data.get("repeat_action_status")
+    rep_status = slot_asserts._parse_status_value(raw_rep_st) if raw_rep_st is not None else None
     if kind in ("status_transition_or_repeat", "generic_state_diff"):
         eff_path = "" if path is None else path
         if not isinstance(eff_path, str) or (eff_path and not eff_path.startswith("/")):
@@ -4899,54 +2416,36 @@ def _assert_state_change(ev, args, status, context=None):
         if not eff_path and (not isinstance(raw_before, (dict, list)) or not isinstance(raw_after, (dict, list))):
             return False, "缺结构化 JSON 前后快照，无法判断状态变更", False
         try:
-            sub_before = _json_pointer(raw_before, eff_path)
-            sub_after = _json_pointer(raw_after, eff_path)
+            sub_before, sub_after = _json_pointer(raw_before, eff_path), _json_pointer(raw_after, eff_path)
         except ValueError:
             return False, "不变量指向的字段不存在", False
-        raw_rep_st = data.get("repeat_action_status")
-        rep_status = slot_asserts._parse_status_value(raw_rep_st) if raw_rep_st is not None else None
         clean_rep = None
         if data.get("repeat_after_body") is not None:
             try:
-                rep_parsed = json.loads(data["repeat_after_body"], parse_constant=slot_asserts._reject_json_constant)
-                clean_rep = _strip_state_diff_volatile(_json_pointer(rep_parsed, eff_path))
+                clean_rep = _strip_state_diff_volatile(_json_pointer(json.loads(data["repeat_after_body"], parse_constant=slot_asserts._reject_json_constant), eff_path))
             except (TypeError, ValueError):
                 clean_rep = None
-        triggered, why_sc = _evaluate_status_transition_or_repeat(
-            _strip_state_diff_volatile(sub_before),
-            _strip_state_diff_volatile(sub_after),
-            clean_rep,
-            rep_status=rep_status,
-            path=eff_path,
-        )
+        triggered, why_sc = _evaluate_status_transition_or_repeat(_strip_state_diff_volatile(sub_before), _strip_state_diff_volatile(sub_after), clean_rep, rep_status=rep_status, path=eff_path)
         return bool(triggered), why_sc, True
+
     used_root_array = False
     try:
-        before = _json_pointer(before, path)
-        after = _json_pointer(after, path)
+        before, after = _json_pointer(before, path), _json_pointer(after, path)
     except ValueError:
-        if (invariant.get("kind") in ("count_unchanged", "idempotent_repeat")
-                and path in ("/entries", "", "/")
-                and isinstance(raw_before, list) and isinstance(raw_after, list)):
-            before = raw_before
-            after = raw_after
-            used_root_array = True
+        if kind in ("count_unchanged", "idempotent_repeat") and path in ("/entries", "", "/") and isinstance(raw_before, list) and isinstance(raw_after, list):
+            before, after, used_root_array = raw_before, raw_after, True
         else:
             return False, "不变量指向的字段不存在", False
-    # 比较规范 JSON 文本，区分 true 与 1，忽略对象键顺序。
-    before_text = json.dumps(before, ensure_ascii=False, sort_keys=True)
-    after_text = json.dumps(after, ensure_ascii=False, sort_keys=True)
+
+    before_text, after_text = json.dumps(before, ensure_ascii=False, sort_keys=True), json.dumps(after, ensure_ascii=False, sort_keys=True)
     changed = before_text != after_text
     if kind == "field_not":
         if "forbid" not in invariant:
             return False, "invariant 未声明或形式未知", False
-        violated = changed and after_text == json.dumps(
-            invariant["forbid"], ensure_ascii=False, sort_keys=True)
+        violated = changed and after_text == json.dumps(invariant["forbid"], ensure_ascii=False, sort_keys=True)
     elif kind in ("count_unchanged", "idempotent_repeat"):
         if not isinstance(before, list) or not isinstance(after, list):
             return False, "计数不变量指向的字段不是数组", False
-        raw_rep_st = data.get("repeat_action_status")
-        rep_status = slot_asserts._parse_status_value(raw_rep_st) if raw_rep_st is not None else None
         if rep_status is not None:
             if rep_status == -1:
                 return False, "重复执行状态码非法，无法判断幂等性是否被违反", False
@@ -4955,151 +2454,75 @@ def _assert_state_change(ev, args, status, context=None):
         if data.get("repeat_after_body") is not None:
             try:
                 rep_parsed = json.loads(data["repeat_after_body"], parse_constant=slot_asserts._reject_json_constant)
-                try:
-                    repeat_after = _json_pointer(rep_parsed, path)
-                except ValueError:
-                    if used_root_array and isinstance(rep_parsed, list):
-                        repeat_after = rep_parsed
-                    else:
-                        raise
+                repeat_after = rep_parsed if (used_root_array and isinstance(rep_parsed, list) and path in ("/entries", "", "/") and not isinstance(rep_parsed, dict)) else _json_pointer(rep_parsed, path)
             except (TypeError, ValueError):
-                return False, "缺重复执行后的回读快照或字段不存在", False
+                try:
+                    repeat_after = rep_parsed if (used_root_array and isinstance(rep_parsed, list)) else None
+                except UnboundLocalError:
+                    repeat_after = None
+                if repeat_after is None:
+                    return False, "缺重复执行后的回读快照或字段不存在", False
             if not isinstance(repeat_after, list):
                 return False, "计数不变量指向的字段不是数组", False
             if len(repeat_after) == len(after):
                 return False, "重复执行未产生额外副作用，幂等性成立", True
-            return (
-                True,
-                f"重复执行同一动作导致 {path} 计数由 {len(after)} 变为 {len(repeat_after)}，违反幂等性",
-                True,
-            )
+            return True, f"重复执行同一动作导致 {path} 计数由 {len(after)} 变为 {len(repeat_after)}，违反幂等性", True
         try:
             action_count = int(data.get("action_count") or 1)
         except (TypeError, ValueError):
             action_count = 1
-        if action_count < 2:
-            # 单次写入 [] -> [1] 属于首次正常生效，绝不能凭单次动作判定幂等性漏洞。
-            return False, "仅有单次动作前后快照（首次变更属正常生效），缺少重复执行对照证据", False
-        # 无论 count_unchanged 还是 idempotent_repeat，缺少重复执行后的回读快照绝不得退回比对首次变更 len(before)!=len(after)
-        return False, "缺重复执行后的回读快照，无法判断幂等性是否被违反", False
-
+        return (False, "仅有单次动作前后快照（首次变更属正常生效），缺少重复执行对照证据", False) if action_count < 2 else (False, "缺重复执行后的回读快照，无法判断幂等性是否被违反", False)
     elif kind == "transition_forbidden":
-        # 条件转移：仅当起点为 from 且终点为 to 时判定违规
         if "from" not in invariant or "to" not in invariant:
             return False, "invariant 未声明或形式未知", False
-        start = json.dumps(invariant["from"], ensure_ascii=False, sort_keys=True)
-        end = json.dumps(invariant["to"], ensure_ascii=False, sort_keys=True)
-        violated = before_text == start and after_text == end
+        violated = before_text == json.dumps(invariant["from"], ensure_ascii=False, sort_keys=True) and after_text == json.dumps(invariant["to"], ensure_ascii=False, sort_keys=True)
     elif kind == "owner_must_differ":
-        # 职责分离条件：校验执行者与资源属主是否为同一主体
-        owner_value = _invariant_owner(full_after)
-        if owner_value is None:
+        if (owner_value := _invariant_owner(full_after)) is None:
             return False, "响应里没有属主字段，无法判断职责分离", False
-        actor = str((data.get("identity") or {}).get("identity_id") or "")
-        if not actor:
+        if not (actor := str((data.get("identity") or {}).get("identity_id") or "")):
             return False, "任务未声明执行身份", False
-        # 复用 _same_identity 比对异形身份标识（如数字 ID 与账号名）
-        violated = _same_identity(actor, owner_value,
-          (context or {}).get("viewer"))
+        violated = _same_identity(actor, owner_value, (context or {}).get("viewer"))
     else:
         violated = changed
+
     if not violated:
         return False, "动作后不变量仍成立", True
     if kind == "owner_must_differ":
-        actor = (data.get("identity") or {}).get("identity_id")
-        return (True,
-         "%s 既是这条记录的属主，又是本次动作的执行者 —— "
-         "自审成立，职责分离失效" % actor, True)
+        return True, "%s 既是这条记录的属主，又是本次动作的执行者 —— 自审成立，职责分离失效" % (data.get("identity") or {}).get("identity_id"), True
     return True, f"{path} 由 {before_text} 变为 {after_text}，动作本应被拒绝", True
 
-
 def _assert_upload(ev, args, status, result_head="", *, context=None):
-    """文件上传：受控文本样本被接受后，同源回读页确实能取到该样本标记。
-
-    刻意只上传 `text/plain` 受控样本，不投递可执行载荷；因此即使回读成功，
-    也只证明"上传+可回读"这一事实，落 T2 供人工确认访问控制/存储边界。
-    """
     ctx = context if isinstance(context, dict) else {}
-    up = ctx.get("upload_probe") if isinstance(ctx.get("upload_probe"), dict) else None
-    if up is None:
+    if not isinstance(up := ctx.get("upload_probe"), dict):
         return False, "缺少上传探针上下文，不判定", False
-    w_st = _status_of(up.get("write_status"))
-    r_st = _status_of(up.get("readback_status", status))
-    prg_3xx_ok = (
-        os.environ.get("FX_WRITE_ACCEPT_3XX", "1").strip() != "0"
-        and w_st in (301, 302, 303, 307, 308)
-        and up.get("write_accepted") is True
-    )
-    if w_st is None or not ((200 <= w_st < 300) or prg_3xx_ok):
-        return (False, "上传请求未成功（HTTP %r），不构成可回读上传" % up.get("write_status"),
-                True, _explained_hint("上传请求被拒绝"))
-    if r_st is None or not (200 <= r_st < 300):
-        return (False, "上传样本回读未成功（HTTP %r）" % up.get("readback_status"),
-                True, _tier_hint(TIER_T1, ["缺少可访问的同源回读证据"]))
-    marker = str(up.get("marker") or "").strip()
-    if not marker or marker not in str(ev or ""):
-        return (False, "回读响应未包含本次受控样本标记", True,
-                _tier_hint(TIER_T1, ["回读内容与本次上传样本不一致"]))
-    filename = str(up.get("filename") or "").strip()
-    file_field = str(up.get("file_field") or "").strip()
-    rb_url = str(up.get("readback_url") or "").strip()
-    req_url = slot_asserts._req_url_from(args, ctx)
-    resp_obj = ctx.get("response") if isinstance(ctx.get("response"), dict) else {}
-    resp_hdrs = resp_obj.get("headers") if isinstance(resp_obj.get("headers"), dict) else {}
-    rb_ct = str(
-        up.get("readback_content_type")
-        or _response_content_type(ctx)
-        or resp_hdrs.get("content-type")
-        or ""
-    ).strip()
-    rb_cd = str(
-        up.get("readback_content_disposition")
-        or resp_hdrs.get("content-disposition")
-        or ""
-    ).strip()
+    w_st, r_st = _status_of(up.get("write_status")), _status_of(up.get("readback_status", status))
+    prg_3xx_ok = os.environ.get("FX_WRITE_ACCEPT_3XX", "1").strip() != "0" and w_st in (301, 302, 303, 307, 308) and up.get("write_accepted") is True
+    if w_st is None or not (_ok2xx(w_st) or prg_3xx_ok):
+        return False, "上传请求未成功（HTTP %r），不构成可回读上传" % up.get("write_status"), True, _explained_hint("上传请求被拒绝")
+    if not _ok2xx(r_st):
+        return False, "上传样本回读未成功（HTTP %r）" % up.get("readback_status"), True, _tier_hint(TIER_T1, ["缺少可访问的同源回读证据"])
+    if not (marker := str(up.get("marker") or "").strip()) or marker not in str(ev or ""):
+        return False, "回读响应未包含本次受控样本标记", True, _tier_hint(TIER_T1, ["回读内容与本次上传样本不一致"])
+    filename, file_field, rb_url, req_url = str(up.get("filename") or "").strip(), str(up.get("file_field") or "").strip(), str(up.get("readback_url") or "").strip(), slot_asserts._req_url_from(args, ctx)
+    resp_hdrs = ctx["response"]["headers"] if isinstance(ctx.get("response"), dict) and isinstance(ctx["response"].get("headers"), dict) else {}
+    rb_ct = str(up.get("readback_content_type") or _response_content_type(ctx) or resp_hdrs.get("content-type") or "").strip()
+    rb_cd = str(up.get("readback_content_disposition") or resp_hdrs.get("content-disposition") or "").strip()
     active_tag = str(up.get("active_tag") or "").strip()
     rb_origin = slot_asserts.url_origin(rb_url) if rb_url else None
     req_origin = slot_asserts.url_origin(req_url) if req_url else rb_origin
-    rb_path = slot_asserts.norm_url_path(rb_url) if rb_url else ""
-    direct_active_file = (
-        bool(filename)
-        and bool(_ACTIVE_UPLOAD_EXT_RE.search(filename))
-        and bool(rb_origin and req_origin and rb_origin == req_origin)
-        and rb_path.lower().endswith("/" + filename.lower())
-        and bool(_ACTIVE_UPLOAD_MIME_RE.match(rb_ct))
-        and not re.search(r"\battachment\b", rb_cd, re.I)
-        and (not active_tag or active_tag in str(ev or ""))
-    )
-    if direct_active_file:
-        mime_short = rb_ct.split(";", 1)[0].strip()
-        return (
-            True,
-            "上传字段 %s 未限制可执行 Web 文档类型，文件 %s 可从同源 %s 以 %s 内联直出（无 attachment 隔离）"
-            % (file_field or "?", filename, rb_url, mime_short),
-            True,
-        )
-    return (True,
-            "上传字段 %s 接受受控文本样本%s 并可从同源 %s 回读标记"
-            % (file_field or "?", (" " + filename) if filename else "",
-               up.get("readback_url") or "?"),
-            True,
-            _tier_hint(TIER_T2,
-                       ["缺少上传文件可执行、可跨边界访问或覆盖既有文件的独立依据"],
-                       "上传成功且同源可回读"))
-
+    if (filename and _ACTIVE_UPLOAD_EXT_RE.search(filename) and rb_origin and req_origin and rb_origin == req_origin
+            and (slot_asserts.norm_url_path(rb_url) if rb_url else "").lower().endswith("/" + filename.lower())
+            and _ACTIVE_UPLOAD_MIME_RE.match(rb_ct) and not re.search(r"\battachment\b", rb_cd, re.I) and (not active_tag or active_tag in str(ev or ""))):
+        return True, "上传字段 %s 未限制可执行 Web 文档类型，文件 %s 可从同源 %s 以 %s 内联直出（无 attachment 隔离）" % (file_field or "?", filename, rb_url, rb_ct.split(";", 1)[0].strip()), True
+    return (True, "上传字段 %s 接受受控文本样本%s 并可从同源 %s 回读标记" % (file_field or "?", (" " + filename) if filename else "", up.get("readback_url") or "?"),
+            True, _tier_hint(TIER_T2, ["缺少上传文件可执行、可跨边界访问或覆盖既有文件的独立依据"], "上传成功且同源可回读"))
 
 _AUTH_DENIAL_RE = re.compile(
-    r"(?i)\b(?:unauthori[sz]ed|forbidden|access\s+denied|permission\s+denied|"
-    r"invalid\s+(?:token|credentials?|jwt|session)|token\s+(?:invalid|expired)|"
-    r"authentication\s+(?:required|failed)|login\s+required|not\s+authenticated|"
-    r"session\s+(?:expired|invalid))\b")
-
+    r"(?i)\b(?:unauthori[sz]ed|forbidden|access\s+denied|permission\s+denied|invalid\s+(?:token|credentials?|jwt|session)|"
+    r"token\s+(?:invalid|expired)|authentication\s+(?:required|failed)|login\s+required|not\s+authenticated|session\s+(?:expired|invalid))\b"
+)
 
 def auth_content_usable(body, content_type=""):
-    """判断 2xx 正文是否真的拿到受保护内容，而不是 SPA 壳/登录页/软拒绝页。
-
-    返回 (usable, reason)。检测器自身异常一律 fail-closed。
-    """
     text = str(body or "").strip()
     if not text:
         return False, "响应正文为空"
@@ -5107,911 +2530,407 @@ def auth_content_usable(body, content_type=""):
         skip, why = slot_asserts._is_login_or_spa_or_error(text, str(content_type or ""))
         if skip:
             return False, why
-        # 不设长度阈值：大体积 SPA 兜底壳同样是"未取得受保护内容"。
         if slot_asserts._SPA_SHELL_RE.search(text):
             return False, "返回 SPA 前端兜底壳页，未取得受保护内容"
-    except Exception:                                             # noqa: BLE001
+    except Exception:  # noqa: BLE001
         return False, "响应内容分类器异常，按不可用处理"
     if len(text) <= 300 and _AUTH_DENIAL_RE.search(text):
         return False, "返回软性认证拒绝正文，未取得受保护内容"
     return True, ""
 
-
 def _has_alg_none_token(args, context=None):
-    """严格核验请求头中的 Bearer JWT 为 alg=none 且无签名段（不接受已签名的 HS*/RS* 令牌）。"""
-    hdrs = _request_headers_from(args, context=context)
-    authz = str(hdrs.get("authorization") or "").strip()
-    if not authz.lower().startswith("bearer "):
-        return False
-    tok = authz.split(None, 1)[1].strip()
-    parts = tok.split(".")
-    if len(parts) != 3 or parts[2] != "":
-        return False
-    hdr = _b64url_json(parts[0])
-    payload = _b64url_json(parts[1])
-    if not isinstance(hdr, dict) or not isinstance(payload, dict):
-        return False
-    return str(hdr.get("alg") or "").strip().lower() == "none"
-
+    hdr, _payload, sig = _parse_bearer_jwt(args, context=context)
+    return hdr is not None and sig == "" and str(hdr.get("alg") or "").strip().lower() == "none"
 
 def _assert_jwt_alg_none(ev, args, status, result_head="", *, context=None):
-    """JWT alg=none：匿名基线被拒（401/403），无签名伪造令牌拿到 2xx 实际内容。
-
-    仅凭「带任意 Authorization 后状态码变化」不足以定案：
-    - 基线必须是 401/403（若基线本来就 200，说明端点无需认证）；
-    - 伪造令牌响应必须是 2xx（403/3xx 登录跳转都不是接受）；
-    - 响应必须非登录页/SPA 壳/纯错误 JSON；
-    - 请求头必须能证明 alg=none（真实无签名令牌或显式探针上下文）。
-    """
     ctx = context if isinstance(context, dict) else {}
-    baseline = ctx.get("baseline") if isinstance(ctx.get("baseline"), dict) else {}
-    contrast = ctx.get("contrast") if isinstance(ctx.get("contrast"), dict) else {}
-    base_st = _status_of(baseline.get("status"))
+    baseline, contrast = (ctx.get(k) if isinstance(ctx.get(k), dict) else {} for k in ("baseline", "contrast"))
+    base_st, c_st = _status_of(baseline.get("status")), _status_of(contrast.get("status", status))
     if base_st not in (401, 403):
-        return (False,
-                "匿名基线状态码为 %r（需 401/403 才能证明 alg:none 令牌改变了访问控制）"
-                % baseline.get("status"), True)
-    c_st = _status_of(contrast.get("status", status))
-    if c_st is None or not (200 <= c_st < 300):
-        return (False,
-                "alg:none 无签名令牌未被接受（响应 HTTP %r，需 2xx 实际内容）"
-                % contrast.get("status", status), True)
-
-    c_body = str(contrast.get("body") if contrast.get("body") is not None else (ev or ""))
-    b_body = str(baseline.get("body") or "")
-    if not c_body.strip() or len(c_body.strip()) < 8:
+        return False, "匿名基线状态码为 %r（需 401/403 才能证明 alg:none 令牌改变了访问控制）" % baseline.get("status"), True
+    if not _ok2xx(c_st):
+        return False, "alg:none 无签名令牌未被接受（响应 HTTP %r，需 2xx 实际内容）" % contrast.get("status", status), True
+    c_body, b_body = str(contrast.get("body") if contrast.get("body") is not None else (ev or "")), str(baseline.get("body") or "")
+    if len(c_body.strip()) < 8:
         return False, "alg:none 令牌响应正文为空或过短，不足以说明取得受保护内容", True
     if b_body.strip() and c_body.strip() == b_body.strip():
         return False, "alg:none 令牌响应与匿名基线正文完全一致，无法归因令牌被接受", True
-
     c_headers = contrast.get("headers") if isinstance(contrast.get("headers"), dict) else {}
-    ctype = str(contrast.get("content_type") or "").strip()
-    if not ctype:
-        ctype = str({str(k).lower(): v for k, v in c_headers.items()}.get("content-type") or "")
+    ctype = str(contrast.get("content_type") or "").strip() or str({str(k).lower(): v for k, v in c_headers.items()}.get("content-type") or "")
     usable, skip_why = auth_content_usable(c_body, ctype)
     if not usable:
-        return (False, "alg:none 令牌命中但响应为非受保护内容（%s），不构成认证绕过" % skip_why,
-                True, _explained_hint(skip_why))
+        return False, "alg:none 令牌命中但响应为非受保护内容（%s），不构成认证绕过" % skip_why, True, _explained_hint(skip_why)
 
-    jwt_kc = ctx.get("jwt_keychain") if isinstance(ctx.get("jwt_keychain"), dict) else None
-    if jwt_kc is not None:
-        vec = str(jwt_kc.get("vector") or "").strip().lower()
-        bad_sig_st = _status_of(jwt_kc.get("bad_sig_status"))
+    if isinstance(jwt_kc := ctx.get("jwt_keychain"), dict):
+        vec, bad_sig_st = str(jwt_kc.get("vector") or "").strip().lower(), _status_of(jwt_kc.get("bad_sig_status"))
         if bad_sig_st not in (401, 403):
-            return (False,
-                    f"篡改签名对照响应 HTTP {bad_sig_st!r}（需 401/403 确认服务端启用了签名校验）",
-                    True)
+            return False, f"篡改签名对照响应 HTTP {bad_sig_st!r}（需 401/403 确认服务端启用了签名校验）", True
         if jwt_kc.get("forged") is not True or not vec:
             return False, "缺少 JWT 高级密钥链伪造证据", True
         if vec == "jku_oob" and jwt_kc.get("oob_hit") is not True:
             return False, "jku_oob 向量未收到本地 OOB JWKS 拉取回连确认", True
-        return (True,
-                f"匿名 HTTP {base_st}、篡改签名 HTTP {bad_sig_st}，JWT 密钥链向量 {vec} 返回 HTTP {c_st} 且取得受保护内容",
-                True)
+        return True, f"匿名 HTTP {base_st}、篡改签名 HTTP {bad_sig_st}，JWT 密钥链向量 {vec} 返回 HTTP {c_st} 且取得受保护内容", True
 
     jwt_meta = ctx.get("jwt_alg_none") if isinstance(ctx.get("jwt_alg_none"), dict) else {}
-    forged_proof = (str(jwt_meta.get("alg") or "").strip().lower() == "none"
-                    and jwt_meta.get("forged") is True)
-    if not forged_proof:
-        forged_proof = _has_alg_none_token(args, context=ctx)
-    if not forged_proof:
+    if not ((str(jwt_meta.get("alg") or "").strip().lower() == "none" and jwt_meta.get("forged") is True) or _has_alg_none_token(args, context=ctx)):
         return False, "缺少 alg:none 无签名令牌的构造证据，不能归因算法绕过", True
-
-    return (True,
-            "匿名基线返回 HTTP %s，alg:none 无签名令牌返回 HTTP %s 且拿到非登录页实际内容"
-            % (base_st, c_st), True)
-
+    return True, "匿名基线返回 HTTP %s，alg:none 无签名令牌返回 HTTP %s 且拿到非登录页实际内容" % (base_st, c_st), True
 
 _VERBOSE_STACK_PATTERNS = (
-    (
-        re.compile(
-            r"Traceback\s*\(most recent call last\):[\s\S]{0,1200}?"
-            r"(?:File\s+['\"][^'\"]+['\"],\s+line\s+\d+|\b[A-Za-z_]\w*(?:Error|Exception)\b[^\r\n]{0,160}\bat\s+\S+:\d+)",
-            re.I,
-        ),
-        "Python Traceback 堆栈与源码行号",
-    ),
-    (
-        re.compile(
-            r"\b(?:java|javax|jakarta|org\.springframework|org\.hibernate|kotlin)\.[A-Za-z0-9_.$]+(?:Exception|Error)\b"
-            r"[\s\S]{0,600}?\bat\s+[A-Za-z0-9_.$]+\([A-Za-z0-9_.-]+:\d+\)",
-        ),
-        "JVM 异常堆栈追踪",
-    ),
-    (
-        re.compile(
-            r"\b(?:TypeError|ReferenceError|SyntaxError|RangeError|URIError|Sequelize\w*Error|Prisma\w*Error)\s*:[^\r\n]{1,220}"
-            r"\r?\n\s+at\s+\S+\s+\([^)\r\n]+:\d+:\d+\)",
-        ),
-        "Node.js/V8 运行时堆栈追踪",
-    ),
-    (
-        re.compile(
-            r"(?:Fatal error|Uncaught\s+[A-Za-z0-9_\\]*Exception|goroutine\s+\d+\s+\[running\]|System\.[A-Za-z0-9_.]*Exception:)"
-            r"[\s\S]{0,400}?(?:/[A-Za-z0-9_./\-]+\.(?:php|go|cs|rb|py)|[A-Z]:\\[A-Za-z0-9_.\\\-]+)(?:\s+on\s+line\s+|:)\d+",
-            re.I,
-        ),
-        "服务端运行时致命错误与物理路径行号",
-    ),
-    (
-        re.compile(
-            r"(?:SQLITE_ERROR|sqlite3\.\w+Error|psycopg2\.\w+Error|pymysql\.err\.\w+Error|ORA-\d{5}|SQLSTATE\[[0-9A-Z]{5}\])"
-            r"[\s\S]{0,400}?(?:\b(?:SELECT|INSERT|UPDATE|DELETE|FROM|WHERE)\b|/[A-Za-z0-9_./\-]+\.(?:db|sqlite\d?|py|php))",
-            re.I,
-        ),
-        "数据库驱动错误与内部 SQL/库路径细节",
-    ),
+    (re.compile(r"Traceback\s*\(most recent call last\):[\s\S]{0,1200}?(?:File\s+['\"][^'\"]+['\"],\s+line\s+\d+|\b[A-Za-z_]\w*(?:Error|Exception)\b[^\r\n]{0,160}\bat\s+\S+:\d+)", re.I), "Python Traceback 堆栈与源码行号"),
+    (re.compile(r"\b(?:java|javax|jakarta|org\.springframework|org\.hibernate|kotlin)\.[A-Za-z0-9_.$]+(?:Exception|Error)\b[\s\S]{0,600}?\bat\s+[A-Za-z0-9_.$]+\([A-Za-z0-9_.-]+:\d+\)"), "JVM 异常堆栈追踪"),
+    (re.compile(r"\b(?:TypeError|ReferenceError|SyntaxError|RangeError|URIError|Sequelize\w*Error|Prisma\w*Error)\s*:[^\r\n]{1,220}\r?\n\s+at\s+\S+\s+\([^)\r\n]+:\d+:\d+\)"), "Node.js/V8 运行时堆栈追踪"),
+    (re.compile(r"(?:Fatal error|Uncaught\s+[A-Za-z0-9_\\]*Exception|goroutine\s+\d+\s+\[running\]|System\.[A-Za-z0-9_.]*Exception:)[\s\S]{0,400}?(?:/[A-Za-z0-9_./\-]+\.(?:php|go|cs|rb|py)|[A-Z]:\\[A-Za-z0-9_.\\\-]+)(?:\s+on\s+line\s+|:)\d+", re.I), "服务端运行时致命错误与物理路径行号"),
+    (re.compile(r"(?:SQLITE_ERROR|sqlite3\.\w+Error|psycopg2\.\w+Error|pymysql\.err\.\w+Error|ORA-\d{5}|SQLSTATE\[[0-9A-Z]{5}\])[\s\S]{0,400}?(?:\b(?:SELECT|INSERT|UPDATE|DELETE|FROM|WHERE)\b|/[A-Za-z0-9_./\-]+\.(?:db|sqlite\d?|py|php))", re.I), "数据库驱动错误与内部 SQL/库路径细节"),
 )
-
-_RESET_EXPLICIT_KEYS = (
-    "reset_token", "reset_code", "recovery_token", "recovery_code",
-    "password_reset_token", "reset_link", "reset_url",
-)
-_RESET_PATH_HINT_RE = re.compile(r"(?:^|/)(?:reset|forgot|recover|password[-_]?reset)(?:[/?#]|$|-|_)", re.I)
-_RESET_URL_TOKEN_RE = re.compile(
-    r"(?:reset|recover)[^\s\"'<>]{0,60}[?&](?:token|code|reset_token)=([A-Za-z0-9_.\-~]{4,128})",
-    re.I,
-)
-
-_JS_CONST_STR_RE = re.compile(
-    r"""\b(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]{0,48})\s*=\s*['"]([^'"\r\n]{1,80})['"]"""
-)
-_JS_STORAGE_ACCESS_RE = re.compile(
-    r"""\b(localStorage|sessionStorage)\s*(?:\.\s*(getItem|setItem)\(\s*(?:['"]([^'"\r\n]{1,80})['"]|([A-Za-z_$][A-Za-z0-9_$]{0,48}))\s*"""
-    r"""|\[\s*(?:['"]([^'"\r\n]{1,80})['"]|([A-Za-z_$][A-Za-z0-9_$]{0,48}))\s*\])"""
-)
-_JS_STORAGE_VAR_BIND_RE = re.compile(
-    r"""\b(?:(?:const|let|var)\s+)?([A-Za-z_$][A-Za-z0-9_$]{0,40})\s*=\s*"""
-    r"""(?:window\.)?(localStorage|sessionStorage)\s*(?:\.\s*getItem\(\s*(?:['"]([^'"\r\n]{1,80})['"]|([A-Za-z_$][A-Za-z0-9_$]{0,48}))\s*\)|\[\s*(?:['"]([^'"\r\n]{1,80})['"]|([A-Za-z_$][A-Za-z0-9_$]{0,48}))\s*\])"""
-)
-_JS_STORAGE_FN_BIND_RE = re.compile(
-    r"""(?:\bfunction\s+([A-Za-z_$][A-Za-z0-9_$]{0,40})\s*\([^)]*\)\s*\{[^{}]{0,200}?\breturn\s+"""
-    r"""|\b(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]{0,40})\s*=\s*\([^)]*\)\s*=>\s*(?:\{[^{}]{0,200}?\breturn\s+)?)"""
-    r"""(?:window\.)?(localStorage|sessionStorage)\s*(?:\.\s*getItem\(\s*(?:['"]([^'"\r\n]{1,80})['"]|([A-Za-z_$][A-Za-z0-9_$]{0,48}))\s*\)|\[\s*(?:['"]([^'"\r\n]{1,80})['"]|([A-Za-z_$][A-Za-z0-9_$]{0,48}))\s*\])"""
-)
-_JS_DIRECT_AUTH_STORAGE_RE = re.compile(
-    r"""(?:(?:['"]?Authorization['"]?\s*:|(?:\[\s*['"]Authorization['"]\s*\]|\.Authorization)\s*=|(?:setRequestHeader|\.set|\.append)\(\s*['"]Authorization['"]\s*,)\s*"""
-    r"""(?:['"]Bearer\s+['"]\s*\+\s*(?:window\.)?(localStorage|sessionStorage)\s*(?:\.\s*getItem\(\s*(?:['"]([^'"\r\n]{1,80})['"]|([A-Za-z_$][A-Za-z0-9_$]{0,48}))\s*\)|\[\s*(?:['"]([^'"\r\n]{1,80})['"]|([A-Za-z_$][A-Za-z0-9_$]{0,48}))\s*\])"""
-    r"""|`Bearer\s+\$\{\s*(?:window\.)?(localStorage|sessionStorage)\s*(?:\.\s*getItem\(\s*(?:['"]([^'"\r\n]{1,80})['"]|([A-Za-z_$][A-Za-z0-9_$]{0,48}))\s*\)|\[\s*(?:['"]([^'"\r\n]{1,80})['"]|([A-Za-z_$][A-Za-z0-9_$]{0,48}))\s*\])\s*\}`))""",
-    re.I,
-)
-_JS_UI_PREF_STORAGE_KEYS = frozenset(slot_asserts._NON_SESSION_COOKIES) | frozenset({
-    "draft", "tab", "page_size", "sort", "filter", "collapsed", "recent_searches",
-})
-
-
 _VERBOSE_SQL_DML_PATTERNS = (
-    (
-        re.compile(r"\binsert\s+into\s+[\"'`\[]?[A-Za-z_][\w.]*[\"'`\]]?\s*\([^)\r\n]{1,300}\)", re.I),
-        "5xx 响应回显内部 SQL INSERT 语句与表列结构",
-    ),
-    (
-        re.compile(r"\bupdate\s+[\"'`\[]?[A-Za-z_][\w.]*[\"'`\]]?\s+set\s+[\"'`\[]?[A-Za-z_][\w.]*[\"'`\]]?\s*=", re.I),
-        "5xx 响应回显内部 SQL UPDATE 语句与字段结构",
-    ),
-    (
-        re.compile(r"\bdelete\s+from\s+[\"'`\[]?[A-Za-z_][\w.]*[\"'`\]]?\s+where\s+", re.I),
-        "5xx 响应回显内部 SQL DELETE 语句与条件结构",
-    ),
-    (
-        re.compile(
-            r"\bselect\s+(?:\*|[\"'`\[]?[A-Za-z_][\w.,\s\"'`\[\]]{1,200})\s+from\s+[\"'`\[]?[A-Za-z_][\w.]*[\"'`\]]?\s+"
-            r"(?:where|join|limit|order\s+by|group\s+by)\b",
-            re.I,
-        ),
-        "5xx 响应回显内部 SQL SELECT 语句与表结构",
-    ),
+    (re.compile(r"\binsert\s+into\s+[\"'`\[]?[A-Za-z_][\w.]*[\"'`\]]?\s*\([^)\r\n]{1,300}\)", re.I), "5xx 响应回显内部 SQL INSERT 语句与表列结构"),
+    (re.compile(r"\bupdate\s+[\"'`\[]?[A-Za-z_][\w.]*[\"'`\]]?\s+set\s+[\"'`\[]?[A-Za-z_][\w.]*[\"'`\]]?\s*=", re.I), "5xx 响应回显内部 SQL UPDATE 语句与字段结构"),
+    (re.compile(r"\bdelete\s+from\s+[\"'`\[]?[A-Za-z_][\w.]*[\"'`\]]?\s+where\s+", re.I), "5xx 响应回显内部 SQL DELETE 语句与条件结构"),
+    (re.compile(r"\bselect\s+(?:\*|[\"'`\[]?[A-Za-z_][\w.,\s\"'`\[\]]{1,200})\s+from\s+[\"'`\[]?[A-Za-z_][\w.]*[\"'`\]]?\s+(?:where|join|limit|order\s+by|group\s+by)\b", re.I), "5xx 响应回显内部 SQL SELECT 语句与表结构"),
 )
-
 _VERBOSE_JSON_PHYS_PATH_RE = re.compile(
-    r"""["'](?:location|file|filepath|filename|script|source|path)["']\s*:\s*["']"""
-    r"""((?:/(?:var|usr|opt|app|srv|home|root|etc|www|mnt|workspace)/|[A-Za-z]:\\)"""
-    r"""[^"'\r\n]{2,220}\.(?:js|mjs|cjs|ts|tsx|py|php|go|rb|java|kt|cs|rs|sql))["']""",
-    re.I,
+    r"""["'](?:location|file|filepath|filename|script|source|path)["']\s*:\s*["']((?:/(?:var|usr|opt|app|srv|home|root|etc|www|mnt|workspace)/|[A-Za-z]:\\)[^"'\r\n]{2,220}\.(?:js|mjs|cjs|ts|tsx|py|php|go|rb|java|kt|cs|rs|sql))["']""", re.I,
 )
-
 
 def _assert_verbose_error(ev, args, status, result_head="", *, context=None):
-    """详细报错/堆栈信息泄露断言：要求真实语言运行时堆栈帧、驱动级 SQL/DML 回显或 4xx/5xx JSON 物理源码路径泄露；业务型 500 JSON 严判 explained。"""
     raw_text = str(ev or "")
     if not raw_text.strip():
         return False, "无响应正文，无法评估详细报错泄露", True
-    text = html.unescape(raw_text)
-    st = _status_of(status)
-    ctx = context if isinstance(context, dict) else {}
-    base = ctx.get("baseline") if isinstance(ctx.get("baseline"), dict) else {}
-    if not base and isinstance(ctx.get("differential"), dict) and isinstance(ctx["differential"].get("baseline"), dict):
-        base = ctx["differential"]["baseline"]
-    base_st = _status_of(base.get("status")) if isinstance(base, dict) else None
-    base_body = html.unescape(str(base.get("body") or "")) if isinstance(base, dict) else ""
+    text, st, ctx = html.unescape(raw_text), _status_of(status), (context if isinstance(context, dict) else {})
+    base = ctx.get("baseline") if isinstance(ctx.get("baseline"), dict) else (ctx["differential"]["baseline"] if isinstance(ctx.get("differential"), dict) and isinstance(ctx["differential"].get("baseline"), dict) else {})
+    base_2xx = _ok2xx(_status_of(base.get("status")))
+    base_body = html.unescape(str(base.get("body") or "")) if base_2xx else ""
 
     for rx, label in _VERBOSE_STACK_PATTERNS:
-        m = rx.search(text)
-        if not m:
-            continue
-        if base_st is not None and 200 <= base_st < 300 and base_body and rx.search(base_body):
-            return (
-                False,
-                "正常 2xx 基线页面本身已包含相同堆栈文本示例，不构成畸形输入触发的错误泄露",
-                True,
-                _explained_hint("静态页面既有文本"),
-            )
-        snippet = re.sub(r"\s+", " ", m.group(0)).strip()[:96]
-        return (
-            True,
-            "响应泄露%s（%s）" % (label, snippet),
-            True,
-        )
-
+        if m := rx.search(text):
+            if base_body and rx.search(base_body):
+                return False, "正常 2xx 基线页面本身已包含相同堆栈文本示例，不构成畸形输入触发的错误泄露", True, _explained_hint("静态页面既有文本")
+            return True, "响应泄露%s（%s）" % (label, re.sub(r"\s+", " ", m.group(0)).strip()[:96]), True
     if st is not None and st >= 500:
-        dml_text = text.replace('\\"', '"')
-        base_dml_body = base_body.replace('\\"', '"') if base_body else ""
+        dml_text, base_dml = text.replace('\\"', '"'), base_body.replace('\\"', '"')
         for rx, label in _VERBOSE_SQL_DML_PATTERNS:
-            m = rx.search(dml_text)
-            if not m:
-                continue
-            if base_st is not None and 200 <= base_st < 300 and base_dml_body and rx.search(base_dml_body):
-                continue
-            snippet = re.sub(r"\s+", " ", m.group(0)).strip()[:96]
-            return (
-                True,
-                "响应泄露%s（%s）" % (label, snippet),
-                True,
-            )
-
-    if st is not None and st >= 400:
-        m_path = _VERBOSE_JSON_PHYS_PATH_RE.search(text)
-        if m_path and not (base_st is not None and 200 <= base_st < 300 and base_body and _VERBOSE_JSON_PHYS_PATH_RE.search(base_body)):
-            snippet = re.sub(r"\s+", " ", m_path.group(1)).strip()[:96]
-            return (
-                True,
-                "HTTP %d JSON 错误响应泄露服务端物理源码路径（%s）" % (st, snippet),
-                True,
-            )
-
+            if (m := rx.search(dml_text)) and not (base_dml and rx.search(base_dml)):
+                return True, "响应泄露%s（%s）" % (label, re.sub(r"\s+", " ", m.group(0)).strip()[:96]), True
+    if st is not None and st >= 400 and (m_path := _VERBOSE_JSON_PHYS_PATH_RE.search(text)) and not (base_body and _VERBOSE_JSON_PHYS_PATH_RE.search(base_body)):
+        return True, "HTTP %d JSON 错误响应泄露服务端物理源码路径（%s）" % (st, re.sub(r"\s+", " ", m_path.group(1)).strip()[:96]), True
     if st is not None and st >= 500:
-        return (
-            False,
-            "HTTP %d 仅返回通用错误摘要，未泄露语言堆栈追踪、源码路径或数据库内部结构" % st,
-            True,
-            _explained_hint("通用 5xx 业务错误无敏感内部栈帧泄露"),
-        )
+        return False, "HTTP %d 仅返回通用错误摘要，未泄露语言堆栈追踪、源码路径或数据库内部结构" % st, True, _explained_hint("通用 5xx 业务错误无敏感内部栈帧泄露")
     return False, "响应未检出运行时堆栈追踪或内部调试错误细节", True
 
+_RESET_EXPLICIT_KEYS = ("reset_token", "reset_code", "recovery_token", "recovery_code", "password_reset_token", "reset_link", "reset_url")
+_RESET_PATH_HINT_RE = re.compile(r"(?:^|/)(?:reset|forgot|recover|password[-_]?reset)(?:[/?#]|$|-|_)", re.I)
+_RESET_URL_TOKEN_RE = re.compile(r"(?:reset|recover)[^\s\"'<>]{0,60}[?&](?:token|code|reset_token)=([A-Za-z0-9_.\-~]{4,128})", re.I)
 
 def _extract_reset_token_from_body(text: str, req_url: str) -> tuple[str, str]:
-    """从响应 JSON 或文本链接提取重置凭据字段名与令牌值（零算法假设）。"""
     s = str(text or "").strip()
     if not s:
         return "", ""
-    obj = None
-    if s.startswith("{") and s.endswith("}"):
-        try:
-            obj = json.loads(s)
-        except ValueError:
-            obj = None
+    obj = _try_parse_json(s) if (s.startswith("{") and s.endswith("}")) else None
     if isinstance(obj, dict):
         for k in _RESET_EXPLICIT_KEYS:
-            val = obj.get(k)
-            if isinstance(val, (str, int)) and not isinstance(val, bool) and str(val).strip():
-                v_str = str(val).strip()
-                if k in ("reset_link", "reset_url"):
-                    m_u = _RESET_URL_TOKEN_RE.search(v_str)
-                    if m_u:
-                        return k, m_u.group(1)
+            if isinstance(val := obj.get(k), (str, int)) and not isinstance(val, bool) and (v_str := str(val).strip()):
+                if k in ("reset_link", "reset_url") and (m_u := _RESET_URL_TOKEN_RE.search(v_str)):
+                    return k, m_u.group(1)
                 return k, v_str
         if _RESET_PATH_HINT_RE.search(str(req_url or "")):
             for k in ("token", "code"):
-                val = obj.get(k)
-                if isinstance(val, (str, int)) and not isinstance(val, bool) and len(str(val).strip()) >= 4:
-                    return k, str(val).strip()
-    m_link = _RESET_URL_TOKEN_RE.search(s)
-    if m_link:
-        return "reset_url", m_link.group(1)
-    return "", ""
-
+                if isinstance(val := obj.get(k), (str, int)) and not isinstance(val, bool) and len(v_str := str(val).strip()) >= 4:
+                    return k, v_str
+    return ("reset_url", m_link.group(1)) if (m_link := _RESET_URL_TOKEN_RE.search(s)) else ("", "")
 
 def _extract_requested_reset_account(args, ctx: dict) -> str:
-    req = ctx.get("request") if isinstance(ctx.get("request"), dict) else {}
-    candidates = [req.get("body"), args]
-    for raw in candidates:
+    req = ctx.get("request") if isinstance(ctx, dict) and isinstance(ctx.get("request"), dict) else {}
+    for raw in (req.get("body"), args):
         if isinstance(raw, dict):
             for sub in (raw, raw.get("json"), raw.get("data"), raw.get("body")):
                 if isinstance(sub, dict):
                     for k in ("username", "user", "email", "account", "login"):
-                        v = sub.get(k)
-                        if isinstance(v, str) and v.strip():
+                        if isinstance(v := sub.get(k), str) and v.strip():
                             return v.strip()
-                elif isinstance(sub, str) and sub.strip():
-                    res = _extract_requested_reset_account(sub, {})
-                    if res:
-                        return res
-        elif isinstance(raw, str) and raw.strip():
-            s = raw.strip()
-            if s.startswith("{") and s.endswith("}"):
-                try:
-                    d = json.loads(s)
-                except ValueError:
-                    d = None
-                if isinstance(d, dict):
-                    res = _extract_requested_reset_account(d, {})
-                    if res:
-                        return res
-            elif "=" in s and not s.startswith("--"):
+                elif isinstance(sub, str) and sub.strip() and (res := _extract_requested_reset_account(sub, {})):
+                    return res
+        elif isinstance(raw, str) and (s := raw.strip()):
+            if s.startswith("{") and s.endswith("}") and isinstance(d := _try_parse_json(s), dict) and (res := _extract_requested_reset_account(d, {})):
+                return res
+            if "=" in s and not s.startswith("--"):
                 for fk, fv in urllib.parse.parse_qsl(s, keep_blank_values=True):
                     if fk.strip().lower() in ("username", "user", "email", "account", "login") and fv.strip():
                         return fv.strip()
     return ""
 
-
 def _assert_weak_reset_token(ev, args, status, result_head="", *, context=None):
-    """弱密码重置机制纯裁判（零离线哈希公式猜测）：
-    ① 未认证或跨账户重置请求直接在 HTTP 响应明文返回目标账户有效重置令牌/链接（绕过带外邮箱/短信通道）；
-    ② 同账户双次请求返回零随机熵恒等令牌或 <=6 位纯数字短码。
-    """
     st = _status_of(status)
     if st is None:
         return False, "缺少 HTTP 状态码，无法判定密码重置响应", True
     if st in (400, 401, 403, 404, 405, 422, 429):
-        return (
-            False,
-            "HTTP %d：密码重置请求未获受理或目标账户不存在" % st,
-            True,
-            _explained_hint("重置请求被拒绝"),
-        )
+        return False, "HTTP %d：密码重置请求未获受理或目标账户不存在" % st, True, _explained_hint("重置请求被拒绝")
     if not (200 <= st < 300):
         return False, "HTTP %d：非成功重置响应" % st, True
 
     ctx = context if isinstance(context, dict) else {}
-    hp_info = ctx.get("host_poison_probe") if isinstance(ctx.get("host_poison_probe"), dict) else None
-    if hp_info is not None:
+    if isinstance(hp_info := ctx.get("host_poison_probe"), dict):
         canary_host = str(hp_info.get("canary_host") or "parallax-canary.invalid").strip().lower()
-        base_body = str(hp_info.get("baseline_body") or "")
-        oob_hit = bool(hp_info.get("oob_hit"))
-        body_s = str(ev or "")
-        has_canary_link = bool(
-            canary_host
-            and re.search(rf"https?://{re.escape(canary_host)}(?:[:/\"'\s>]|$)", body_s, re.I)
-            and canary_host not in base_body.lower()
-        )
-        if oob_hit or has_canary_link:
-            return (
-                True,
-                "密码重置接口信任外部转发 Host 头并将重置链接域名替换为 %s" % canary_host,
-                True,
-            )
+        has_canary_link = bool(canary_host and re.search(rf"https?://{re.escape(canary_host)}(?:[:/\"'\s>]|$)", str(ev or ""), re.I) and canary_host not in str(hp_info.get("baseline_body") or "").lower())
+        if hp_info.get("oob_hit") or has_canary_link:
+            return True, "密码重置接口信任外部转发 Host 头并将重置链接域名替换为 %s" % canary_host, True
 
-    req_url = slot_asserts._req_url_from(args, ctx)
-    tok_field, tok_val = _extract_reset_token_from_body(str(ev or ""), req_url)
+    tok_field, tok_val = _extract_reset_token_from_body(str(ev or ""), slot_asserts._req_url_from(args, ctx))
     if not tok_val:
-        return (
-            False,
-            "重置接口仅返回通用受理提示，未在 HTTP 响应中直接暴露或回显重置令牌",
-            True,
-            _explained_hint("标准带外重置通知无令牌回显"),
-        )
+        return False, "重置接口仅返回通用受理提示，未在 HTTP 响应中直接暴露或回显重置令牌", True, _explained_hint("标准带外重置通知无令牌回显")
 
-    actor = ctx.get("actor") if isinstance(ctx.get("actor"), dict) else {}
-    req = ctx.get("request") if isinstance(ctx.get("request"), dict) else {}
+    actor, req = (ctx.get(k) if isinstance(ctx.get(k), dict) else {} for k in ("actor", "request"))
     auth_pres = req.get("auth_presented") if isinstance(req.get("auth_presented"), dict) else {}
-    is_unauth_call = bool(
-        actor.get("is_anonymous", True)
-        or (auth_pres and not auth_pres.get("has_cookie") and not auth_pres.get("has_authorization"))
-    )
-    target_acct = _extract_requested_reset_account(args, ctx)
-    actor_id = str(actor.get("identity_id") or "anonymous").strip()
-    is_cross_acct = bool(
-        target_acct
-        and actor_id
-        and actor_id.lower() != "anonymous"
-        and target_acct.split("@", 1)[0].lower() != actor_id.split("@", 1)[0].lower()
-    )
-
+    is_unauth_call = bool(actor.get("is_anonymous", True) or (auth_pres and not auth_pres.get("has_cookie") and not auth_pres.get("has_authorization")))
+    target_acct, actor_id = _extract_requested_reset_account(args, ctx), str(actor.get("identity_id") or "anonymous").strip()
+    is_cross_acct = bool(target_acct and actor_id and actor_id.lower() != "anonymous" and target_acct.split("@", 1)[0].lower() != actor_id.split("@", 1)[0].lower())
     obs_list = ctx.get("reset_observations") if isinstance(ctx.get("reset_observations"), (list, tuple)) else ()
-    prev_same_acct = [
-        str(o.get("token") or "").strip()
-        for o in obs_list
-        if isinstance(o, dict)
-        and str(o.get("token") or "").strip()
-        and (not target_acct or str(o.get("account") or "").strip().lower() == target_acct.lower())
-    ]
-    zero_entropy_repeat = any(pt == tok_val for pt in prev_same_acct)
-    short_numeric = bool(re.fullmatch(r"\d{1,6}", tok_val))
-
-    if zero_entropy_repeat:
-        return (
-            True,
-            "同账户重复密码重置请求返回恒等零随机熵重置令牌（字段 %s），令牌完全可预测" % tok_field,
-            True,
-        )
+    if any(isinstance(o, dict) and str(o.get("token") or "").strip() == tok_val and (not target_acct or str(o.get("account") or "").strip().lower() == target_acct.lower()) for o in obs_list):
+        return True, "同账户重复密码重置请求返回恒等零随机熵重置令牌（字段 %s），令牌完全可预测" % tok_field, True
     if is_unauth_call or is_cross_acct:
-        acct_note = f"（目标账户 {target_acct}）" if target_acct else ""
-        return (
-            True,
-            "未认证/跨主体重置请求直接在 HTTP 200 响应明文回显重置凭据%s（字段 %s，长度 %d），绕过带外身份验证通道"
-            % (acct_note, tok_field, len(tok_val)),
-            True,
-        )
-    if short_numeric:
-        return (
-            True,
-            "密码重置接口签发低熵短数字重置码（字段 %s，%d 位纯数字），存在暴力枚举风险"
-            % (tok_field, len(tok_val)),
-            True,
-        )
-    return (
-        False,
-        "已认证自服务响应含单次重置凭据（字段 %s），缺少未认证泄露或多次恒等弱熵对照" % tok_field,
-        True,
-    )
+        return True, "未认证/跨主体重置请求直接在 HTTP 200 响应明文回显重置凭据%s（字段 %s，长度 %d），绕过带外身份验证通道" % (f"（目标账户 {target_acct}）" if target_acct else "", tok_field, len(tok_val)), True
+    if re.fullmatch(r"\d{1,6}", tok_val):
+        return True, "密码重置接口签发低熵短数字重置码（字段 %s，%d 位纯数字），存在暴力枚举风险" % (tok_field, len(tok_val)), True
+    return False, "已认证自服务响应含单次重置凭据（字段 %s），缺少未认证泄露或多次恒等弱熵对照" % tok_field, True
 
+# 共享 Web Storage 读取子模式片段（消除 4 条巨型正则重复）
+_JS_KEY_ARG_FRAG = r"""(?:['"]([^'"\r\n]{1,80})['"]|([A-Za-z_$][A-Za-z0-9_$]{0,48}))"""
+_JS_STORAGE_GET_FRAG = rf"""(?:window\.)?(localStorage|sessionStorage)\s*(?:\.\s*getItem\(\s*{_JS_KEY_ARG_FRAG}\s*\)|\[\s*{_JS_KEY_ARG_FRAG}\s*\])"""
+_JS_CONST_STR_RE = re.compile(r"""\b(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]{0,48})\s*=\s*['"]([^'"\r\n]{1,80})['"]""")
+_JS_STORAGE_ACCESS_RE = re.compile(rf"""\b(localStorage|sessionStorage)\s*(?:\.\s*(getItem|setItem)\(\s*{_JS_KEY_ARG_FRAG}\s*|\[\s*{_JS_KEY_ARG_FRAG}\s*\])""")
+_JS_STORAGE_VAR_BIND_RE = re.compile(rf"""\b(?:(?:const|let|var)\s+)?([A-Za-z_$][A-Za-z0-9_$]{{0,40}})\s*=\s*{_JS_STORAGE_GET_FRAG}""")
+_JS_STORAGE_FN_BIND_RE = re.compile(rf"""(?:\bfunction\s+([A-Za-z_$][A-Za-z0-9_$]{{0,40}})\s*\([^)]*\)\s*\{{[^{{}}]{{0,200}}?\breturn\s+|\b(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]{{0,40}})\s*=\s*\([^)]*\)\s*=>\s*(?:\{{[^{{}}]{{0,200}}?\breturn\s+)?){_JS_STORAGE_GET_FRAG}""")
+_JS_DIRECT_AUTH_STORAGE_RE = re.compile(
+    rf"""(?:(?:['"]?Authorization['"]?\s*:|(?:\[\s*['"]Authorization['"]\s*\]|\.Authorization)\s*=|(?:setRequestHeader|\.set|\.append)\(\s*['"]Authorization['"]\s*,)\s*"""
+    rf"""(?:['"]Bearer\s+['"]\s*\+\s*{_JS_STORAGE_GET_FRAG}|`Bearer\s+\$\{{\s*{_JS_STORAGE_GET_FRAG}\s*\}}`))""", re.I,
+)
+_JS_UI_PREF_STORAGE_KEYS = frozenset(slot_asserts._NON_SESSION_COOKIES) | frozenset({"draft", "tab", "page_size", "sort", "filter", "collapsed", "recent_searches"})
 
 def _resolve_js_storage_key(lit_a, sym_a, lit_b, sym_b, const_map: dict[str, str]) -> str:
-    lit = (lit_a or lit_b or "").strip()
-    if lit:
+    if lit := (lit_a or lit_b or "").strip():
         return lit
     sym = (sym_a or sym_b or "").strip()
-    if sym and sym in const_map:
-        return const_map[sym]
-    return ""
-
+    return const_map.get(sym, "") if sym else ""
 
 def _assert_token_storage(ev, args, status, result_head="", *, context=None):
-    """前端 Web Storage 明文存储会话令牌静态审计：
-    仅当脚本同时证实 ① 在 localStorage/sessionStorage 读写非 UI 偏好键，且
-    ② 该存储读取值（或承接该读取值的变量/辅助函数）被直接注入 Authorization 等认证请求头时判 T3。
-    """
-    st = _status_of(status)
+    st, text = _status_of(status), str(ev or "")
     if st is not None and not (200 <= st < 300):
         return False, "HTTP %d：静态脚本资源不可达" % st, True
-    text = str(ev or "")
     if not text.strip():
         return False, "无脚本正文可审计", True
     req_url = slot_asserts._req_url_from(args, context) or _extract_request_path(args, context=context)
     if _jsa is not None and _jsa.is_vendor_js_asset(req_url, text[:2048]):
-        return (
-            False,
-            "目标脚本为第三方框架或 API 文档 UI 库，排除站点业务会话存储误报",
-            True,
-            _explained_hint("第三方 UI 库自带存储逻辑"),
-        )
+        return False, "目标脚本为第三方框架或 API 文档 UI 库，排除站点业务会话存储误报", True, _explained_hint("第三方 UI 库自带存储逻辑")
 
-    const_map = {
-        cm.group(1): cm.group(2).strip()
-        for cm in _JS_CONST_STR_RE.finditer(text)
-        if cm.group(2).strip()
-    }
-
-    storage_hits: list[tuple[str, str]] = []
+    const_map = {cm.group(1): cm.group(2).strip() for cm in _JS_CONST_STR_RE.finditer(text) if cm.group(2).strip()}
+    storage_hits = []
     for m in _JS_STORAGE_ACCESS_RE.finditer(text):
-        api_name = m.group(1)
         key_name = _resolve_js_storage_key(m.group(3), m.group(4), m.group(5), m.group(6), const_map)
-        if not key_name or key_name.lower() in _JS_UI_PREF_STORAGE_KEYS:
-            continue
-        if (api_name, key_name) not in storage_hits:
-            storage_hits.append((api_name, key_name))
-
+        if key_name and key_name.lower() not in _JS_UI_PREF_STORAGE_KEYS and (m.group(1), key_name) not in storage_hits:
+            storage_hits.append((m.group(1), key_name))
     if not storage_hits:
-        return (
-            False,
-            "脚本未检出非偏好类 localStorage/sessionStorage 敏感存储键读写",
-            True,
-            _explained_hint("无敏感 Web Storage 存储键"),
-        )
+        return False, "脚本未检出非偏好类 localStorage/sessionStorage 敏感存储键读写", True, _explained_hint("无敏感 Web Storage 存储键")
 
-    m_direct = _JS_DIRECT_AUTH_STORAGE_RE.search(text)
-    if m_direct:
+    if m_direct := _JS_DIRECT_AUTH_STORAGE_RE.search(text):
         api_d = m_direct.group(1) or m_direct.group(6) or storage_hits[0][0]
-        key_d = (
-            _resolve_js_storage_key(m_direct.group(2), m_direct.group(3), m_direct.group(4), m_direct.group(5), const_map)
-            or _resolve_js_storage_key(m_direct.group(7), m_direct.group(8), m_direct.group(9), m_direct.group(10), const_map)
-            or storage_hits[0][1]
-        )
+        key_d = (_resolve_js_storage_key(m_direct.group(2), m_direct.group(3), m_direct.group(4), m_direct.group(5), const_map)
+                 or _resolve_js_storage_key(m_direct.group(7), m_direct.group(8), m_direct.group(9), m_direct.group(10), const_map) or storage_hits[0][1])
         if key_d.lower() not in _JS_UI_PREF_STORAGE_KEYS:
-            return (
-                True,
-                "静态前端脚本证实 %s 存储键 %r 直接拼入 Authorization Bearer 认证头，会话令牌暴露于 DOM Web Storage"
-                % (api_d, key_d),
-                True,
-            )
+            return True, "静态前端脚本证实 %s 存储键 %r 直接拼入 Authorization Bearer 认证头，会话令牌暴露于 DOM Web Storage" % (api_d, key_d), True
 
-    carriers: list[tuple[str, bool, str, str]] = []
-    for vm in _JS_STORAGE_VAR_BIND_RE.finditer(text):
-        var_name = vm.group(1)
-        api_v = vm.group(2)
-        key_v = _resolve_js_storage_key(vm.group(3), vm.group(4), vm.group(5), vm.group(6), const_map)
-        if var_name and key_v and key_v.lower() not in _JS_UI_PREF_STORAGE_KEYS:
-            carriers.append((var_name, False, api_v, key_v))
-    for fm in _JS_STORAGE_FN_BIND_RE.finditer(text):
-        fn_name = fm.group(1) or fm.group(2)
-        api_f = fm.group(3)
-        key_f = _resolve_js_storage_key(fm.group(4), fm.group(5), fm.group(6), fm.group(7), const_map)
-        if fn_name and key_f and key_f.lower() not in _JS_UI_PREF_STORAGE_KEYS:
-            carriers.append((fn_name, True, api_f, key_f))
-
+    carriers = [
+        *((vm.group(1), False, vm.group(2), kv) for vm in _JS_STORAGE_VAR_BIND_RE.finditer(text) if vm.group(1) and (kv := _resolve_js_storage_key(vm.group(3), vm.group(4), vm.group(5), vm.group(6), const_map)) and kv.lower() not in _JS_UI_PREF_STORAGE_KEYS),
+        *(((fm.group(1) or fm.group(2)), True, fm.group(3), kf) for fm in _JS_STORAGE_FN_BIND_RE.finditer(text) if (fm.group(1) or fm.group(2)) and (kf := _resolve_js_storage_key(fm.group(4), fm.group(5), fm.group(6), fm.group(7), const_map)) and kf.lower() not in _JS_UI_PREF_STORAGE_KEYS),
+    ]
     for sym_name, is_fn, api_v, key_v in carriers:
         esc_s = re.escape(sym_name) + (r"\s*\(\s*\)" if is_fn else r"\b")
         sink_re = re.compile(
-            rf"""(?:(?:['"]?Authorization['"]?\s*:|(?:\[\s*['"]Authorization['"]\s*\]|\.Authorization)\s*=)\s*"""
-            rf"""(?:['"]Bearer\s+['"]\s*\+\s*{esc_s}|`Bearer\s+\$\{{\s*{esc_s}\s*\}}`|{esc_s})"""
-            rf"""|(?:setRequestHeader|\.set|\.append)\(\s*['"]Authorization['"]\s*,[^)\r\n]{{0,80}}\b{esc_s})""",
-            re.I,
+            rf"""(?:(?:['"]?Authorization['"]?\s*:|(?:\[\s*['"]Authorization['"]\s*\]|\.Authorization)\s*=)\s*(?:['"]Bearer\s+['"]\s*\+\s*{esc_s}|`Bearer\s+\$\{{\s*{esc_s}\s*\}}`|{esc_s})|(?:setRequestHeader|\.set|\.append)\(\s*['"]Authorization['"]\s*,[^)\r\n]{{0,80}}\b{esc_s})""", re.I,
         )
         if sink_re.search(text):
-            return (
-                True,
-                "静态前端脚本证实 %s.getItem(%r) 读取值（%s）直接注入 Authorization Bearer 认证请求头，会话令牌明文暴露于 DOM Web Storage"
-                % (api_v, key_v, f"{sym_name}()" if is_fn else f"变量 {sym_name}"),
-                True,
-            )
+            return True, "静态前端脚本证实 %s.getItem(%r) 读取值（%s）直接注入 Authorization Bearer 认证请求头，会话令牌明文暴露于 DOM Web Storage" % (api_v, key_v, f"{sym_name}()" if is_fn else f"变量 {sym_name}"), True
+    return False, "脚本虽访问 Web Storage（%s），但未证实存储值用于 Authorization 等会话认证头" % ", ".join(f"{a}:{k}" for a, k in storage_hits[:3]), True
 
-    return (
-        False,
-        "脚本虽访问 Web Storage（%s），但未证实存储值用于 Authorization 等会话认证头"
-        % ", ".join(f"{a}:{k}" for a, k in storage_hits[:3]),
-        True,
-    )
-
-
-_GQL_META_TYPES = frozenset({
-    "__Schema", "__Type", "__TypeKind", "__Field", "__InputValue",
-    "__EnumValue", "__Directive", "__DirectiveLocation",
-    "String", "Int", "Float", "Boolean", "ID",
-})
-
-_DESER_EXCEPTION_RE = re.compile(
-    r"(?:unserialize\(\):\s*Error at offset"
-    r"|java\.io\.(?:StreamCorruptedException|InvalidClassException)"
-    r"|pickle\.UnpicklingError|_pickle\.UnpicklingError"
-    r"|yaml\.(?:scanner\.ScannerError|constructor\.ConstructorError)"
-    r"|InvalidTypeIdException|JsonMappingException.*(?:\$type|@class))",
-    re.I,
-)
-
+_GQL_META_TYPES = frozenset({"__Schema", "__Type", "__TypeKind", "__Field", "__InputValue", "__EnumValue", "__Directive", "__DirectiveLocation", "String", "Int", "Float", "Boolean", "ID"})
+_DESER_EXCEPTION_RE = re.compile(r"(?:unserialize\(\):\s*Error at offset|java\.io\.(?:StreamCorruptedException|InvalidClassException)|pickle\.UnpicklingError|_pickle\.UnpicklingError|yaml\.(?:scanner\.ScannerError|constructor\.ConstructorError)|InvalidTypeIdException|JsonMappingException.*(?:\$type|@class))", re.I)
 
 def _assert_graphql(ev, args, status, result_head="", *, context=None):
-    """GraphQL 暴露断言：支持 ① 未授权 __schema 业务类型内省；② 内省禁用时 'Did you mean' 泄漏 >=2 个业务字段建议。"""
-    st = _status_of(status)
-    ctx = context if isinstance(context, dict) else {}
+    st, ctx = _status_of(status), (context if isinstance(context, dict) else {})
     ginfo = ctx.get("graphql_probe") if isinstance(ctx.get("graphql_probe"), dict) else {}
-    probe_kind = str(ginfo.get("probe_kind") or "introspection").strip().lower()
-
-    if probe_kind == "field_suggestions":
+    if str(ginfo.get("probe_kind") or "introspection").strip().lower() == "field_suggestions":
         if st is None or not (200 <= st < 500):
             return False, f"HTTP {st}：GraphQL 建议探针响应异常", True
-        try:
-            doc = json.loads(str(ev or ""))
-        except (ValueError, TypeError):
+        doc = _try_parse_json(str(ev or ""))
+        if doc is None:
             return False, "响应非合法 JSON，排除 GraphQL 字段建议泄露结论", True
         if not isinstance(doc, dict) or not isinstance(doc.get("errors"), list):
             return False, "响应不含 GraphQL errors 数组，不构成字段建议泄露", True
-        joined_msgs = " ".join(
-            str(e.get("message") or "") for e in doc["errors"] if isinstance(e, dict)
-        )
-        sugs_ctx = ginfo.get("suggested_fields") if isinstance(ginfo.get("suggested_fields"), list) else []
-        verified_sugs = [
-            str(s).strip() for s in dict.fromkeys(sugs_ctx)
-            if isinstance(s, str) and s.strip() and not s.startswith("__") and f'"{s.strip()}"' in joined_msgs
-        ]
+        joined_msgs = " ".join(str(e.get("message") or "") for e in doc["errors"] if isinstance(e, dict))
+        sugs_ctx = ginfo["suggested_fields"] if isinstance(ginfo.get("suggested_fields"), list) else []
+        verified_sugs = [str(s).strip() for s in dict.fromkeys(sugs_ctx) if isinstance(s, str) and s.strip() and not s.startswith("__") and f'"{s.strip()}"' in joined_msgs]
         if len(verified_sugs) < 2 or "did you mean" not in joined_msgs.lower():
             return False, "GraphQL errors 未证实泄露 >=2 个 Did you mean 业务字段建议", True
-        alias_note = "（同时允许 Alias 批量查询）" if ginfo.get("alias_batch_supported") else ""
-        return (
-            True,
-            f"GraphQL 字段建议未关闭，Did you mean 泄露 {len(verified_sugs)} 个业务字段（如 {', '.join(verified_sugs[:4])}）{alias_note}",
-            True,
-        )
+        return True, f"GraphQL 字段建议未关闭，Did you mean 泄露 {len(verified_sugs)} 个业务字段（如 {', '.join(verified_sugs[:4])}）{'（同时允许 Alias 批量查询）' if ginfo.get('alias_batch_supported') else ''}", True
 
-    if st is None or not (200 <= st < 300):
+    if not _ok2xx(st):
         return False, f"HTTP {st}：GraphQL 内省请求未成功返回", True
-    try:
-        doc = json.loads(str(ev or ""))
-    except (ValueError, TypeError):
+    doc = _try_parse_json(str(ev or ""))
+    if doc is None:
         return False, "响应非合法 JSON，不支持 GraphQL 内省暴露结论", True
     if not isinstance(doc, dict):
         return False, "响应顶层非 JSON 对象", True
-    data = doc.get("data") if isinstance(doc.get("data"), dict) else {}
-    schema = data.get("__schema") if isinstance(data, dict) else None
+    schema = doc["data"].get("__schema") if isinstance(doc.get("data"), dict) else None
     if not isinstance(schema, dict) or not isinstance(schema.get("types"), list):
         return False, "响应未包含 data.__schema.types 内省结构（可能已禁用内省）", True
-    custom_types = []
-    for t in schema["types"]:
-        if not isinstance(t, dict):
-            continue
-        tname = str(t.get("name") or "").strip()
-        tkind = str(t.get("kind") or "").upper()
-        if tname and tname not in _GQL_META_TYPES and not tname.startswith("__") and tkind in ("OBJECT", "INPUT_OBJECT", "INTERFACE"):
-            custom_types.append(tname)
+    custom_types = [tname for t in schema["types"] if isinstance(t, dict) and (tname := str(t.get("name") or "").strip()) and tname not in _GQL_META_TYPES and not tname.startswith("__") and str(t.get("kind") or "").upper() in ("OBJECT", "INPUT_OBJECT", "INTERFACE")]
     if not custom_types:
         return False, "GraphQL __schema 仅含内置标量/元类型，未暴露业务 Schema", True
-    batch_note = "（同时允许数组批量查询）" if ginfo.get("batch_supported") else ""
-    return (
-        True,
-        f"未授权 GraphQL 内省暴露 {len(custom_types)} 个业务类型（如 {', '.join(custom_types[:4])}）{batch_note}",
-        True,
-    )
+    return True, f"未授权 GraphQL 内省暴露 {len(custom_types)} 个业务类型（如 {', '.join(custom_types[:4])}）{'（同时允许数组批量查询）' if ginfo.get('batch_supported') else ''}", True
 
+def _type_confusion_soft_reject(body_s, *, nosql=False):
+    if not body_s or re.search(r"<form\b[^>]*login|invalid\s+(?:credentials|password|token)", body_s, re.I):
+        return "NoSQL 恒真运算符响应为登录壳页或认证失败提示" if nosql else "响应为登录壳页或认证失败提示，未绕过校验"
+    if isinstance(jdoc := _try_parse_json(body_s), dict):
+        if jdoc.get("ok") is False or jdoc.get("success") is False or jdoc.get("authenticated") is False:
+            return "NoSQL 恒真运算符响应 JSON 显式标记失败" if nosql else "JSON 响应显式标记失败（ok/success/authenticated=false）"
+        if (err_v := jdoc.get("error")) and err_v is not False:
+            return "NoSQL 恒真运算符响应含 error 字段" if nosql else "JSON 响应含 error 字段，属于软性错误拒绝"
+    return ""
 
 def _assert_type_confusion(ev, args, status, result_head="", *, context=None):
-    """JSON 类型混淆/参数污染与 NoSQL 运算符三向+正交差分断言。"""
-    st = _status_of(status)
-    ctx = context if isinstance(context, dict) else {}
+    st, ctx = _status_of(status), (context if isinstance(context, dict) else {})
     pinfo = ctx.get("type_confusion_probe") if isinstance(ctx.get("type_confusion_probe"), dict) else {}
-
-    # D08: NoSQL 运算符三向对照 + 强制正交第二验证（防「忽略未知 dict 返回默认列表」假阳性）
+    body_s = str(ev or "").strip()
     if str(pinfo.get("probe_kind") or "").strip().lower() == "nosql_operator_diff":
-        true_st = _status_of(pinfo.get("true_status") if pinfo.get("true_status") is not None else st)
-        false_st = _status_of(pinfo.get("false_status"))
-        if true_st is None or not (200 <= true_st < 300):
+        true_st, false_st = _status_of(pinfo.get("true_status") if pinfo.get("true_status") is not None else st), _status_of(pinfo.get("false_status"))
+        if not _ok2xx(true_st):
             return False, f"NoSQL 恒真运算符未返回 2xx（HTTP {true_st}）", True
-        body_s = str(ev or "").strip()
-        if not body_s or re.search(r"<form\b[^>]*login|invalid\s+(?:credentials|password|token)", body_s, re.I):
-            return False, "NoSQL 恒真运算符响应为登录壳页或认证失败提示", True
-        try:
-            jdoc = json.loads(body_s)
-        except (ValueError, TypeError):
-            jdoc = None
-        if isinstance(jdoc, dict):
-            if jdoc.get("ok") is False or jdoc.get("success") is False or jdoc.get("authenticated") is False:
-                return False, "NoSQL 恒真运算符响应 JSON 显式标记失败", True
-            err_v = jdoc.get("error")
-            if err_v and err_v is not False:
-                return False, "NoSQL 恒真运算符响应含 error 字段", True
-        diff_mode = str(pinfo.get("diff_mode") or "").strip().lower()
-        if diff_mode not in ("auth_flip", "cardinality_flip"):
+        if soft_err := _type_confusion_soft_reject(body_s, nosql=True):
+            return False, soft_err, True
+        if (diff_mode := str(pinfo.get("diff_mode") or "").strip().lower()) not in ("auth_flip", "cardinality_flip"):
             return False, "NoSQL 三向对照未观测到确定性认证或集合基数翻转", True
         if pinfo.get("orthogonal_verified") is not True:
             return False, "缺少 NoSQL 正交第二验证（非法运算符报错对照或 $regex 前缀翻转），排除忽略未知对象假阳性", True
         if false_st is None:
             return False, "缺少 NoSQL 恒假运算符对照状态", True
-        param_n = str(pinfo.get("param") or "field")
-        ortho_kind = str(pinfo.get("orthogonal_kind") or "orthogonal")
-        true_op = str(pinfo.get("true_operator") or "$ne")
-        return (
-            True,
-            f"NoSQL 运算符注入（字段 {param_n}，{true_op} 恒真 HTTP {true_st} vs 恒假 HTTP {false_st}，"
-            f"{diff_mode}，正交第二证 {ortho_kind} 通过）",
-            True,
-        )
+        return True, f"NoSQL 运算符注入（字段 {pinfo.get('param') or 'field'}，{pinfo.get('true_operator') or '$ne'} 恒真 HTTP {true_st} vs 恒假 HTTP {false_st}，{diff_mode}，正交第二证 {pinfo.get('orthogonal_kind') or 'orthogonal'} 通过）", True
 
-    neg_st = _status_of(pinfo.get("negative_baseline_status"))
-    if neg_st not in (400, 401, 403, 422):
+    if (neg_st := _status_of(pinfo.get("negative_baseline_status"))) not in (400, 401, 403, 422):
         return False, "缺少 400/401/403/422 负向字符串基线对照，无法确认类型混淆绕过", True
-    if st is None or not (200 <= st < 300):
+    if not _ok2xx(st):
         return False, f"HTTP {st}：非字符串类型请求未获通过", True
-    body_s = str(ev or "").strip()
-    if not body_s or re.search(r"<form\b[^>]*login|invalid\s+(?:credentials|password|token)", body_s, re.I):
-        return False, "响应为登录壳页或认证失败提示，未绕过校验", True
-    try:
-        jdoc = json.loads(body_s)
-    except (ValueError, TypeError):
-        jdoc = None
-    if isinstance(jdoc, dict):
-        if jdoc.get("ok") is False or jdoc.get("success") is False or jdoc.get("authenticated") is False:
-            return False, "JSON 响应显式标记失败（ok/success/authenticated=false）", True
-        err_v = jdoc.get("error")
-        if err_v and err_v is not False:
-            return False, "JSON 响应含 error 字段，属于软性错误拒绝", True
-    param_n = str(pinfo.get("param") or "field")
-    v_kind = str(pinfo.get("variant_kind") or "non_string_type")
-    return (
-        True,
-        f"字段 {param_n} 在字符串负向基线返回 HTTP {neg_st}，传入 {v_kind} 类型后绕过校验返回 HTTP {st}",
-        True,
-    )
-
+    if soft_err := _type_confusion_soft_reject(body_s, nosql=False):
+        return False, soft_err, True
+    return True, f"字段 {pinfo.get('param') or 'field'} 在字符串负向基线返回 HTTP {neg_st}，传入 {pinfo.get('variant_kind') or 'non_string_type'} 类型后绕过校验返回 HTTP {st}", True
 
 def _assert_oauth_redirect(ev, args, status, result_head="", *, context=None):
-    """OAuth2/OIDC 断言：支持 ① redirect_uri 外部跳转绕过；② missing_state 签发 code；③ pkce_downgrade 签发 code。"""
     st = _status_of(status)
     if st not in (301, 302, 303, 307, 308):
         return False, f"HTTP {st}：未发生 3xx 跳转（错误页文本回显 redirect_uri 或登录页 HTML 不构成漏洞）", True
     ctx = context if isinstance(context, dict) else {}
     oinfo = ctx.get("oauth_redirect_probe") if isinstance(ctx.get("oauth_redirect_probe"), dict) else {}
-    resp_ctx = ctx.get("response") if isinstance(ctx.get("response"), dict) else {}
-    hdrs = resp_ctx.get("headers") if isinstance(resp_ctx.get("headers"), dict) else {}
-    loc = str(oinfo.get("location") or hdrs.get("location") or hdrs.get("Location") or "").strip()
-    if not loc:
+    hdrs = ctx["response"]["headers"] if isinstance(ctx.get("response"), dict) and isinstance(ctx["response"].get("headers"), dict) else {}
+    if not (loc := str(oinfo.get("location") or hdrs.get("location") or hdrs.get("Location") or "").strip()):
         return False, "3xx 响应缺少 Location 头", True
     try:
         sp = urllib.parse.urlsplit(loc)
     except ValueError:
         return False, "Location URL 语法非法", True
-
     probe_kind = str(oinfo.get("probe_kind") or "redirect_uri_bypass").strip().lower()
     if probe_kind in ("missing_state_code_issued", "pkce_downgrade"):
-        q_map = urllib.parse.parse_qs(sp.query)
-        f_map = urllib.parse.parse_qs(sp.fragment)
-        has_code = bool(q_map.get("code") or f_map.get("code"))
-        has_err = bool(q_map.get("error") or f_map.get("error"))
-        if has_code and not has_err:
-            label = "缺失 state 参数" if probe_kind == "missing_state_code_issued" else "缺失/降级 PKCE code_challenge"
-            return (
-                True,
-                f"OAuth2/OIDC 授权端点在{label}时仍通过 HTTP {st} 直接签发授权码 code（CSRF/拦截风险）",
-                True,
-            )
+        q_map, f_map = urllib.parse.parse_qs(sp.query), urllib.parse.parse_qs(sp.fragment)
+        if (q_map.get("code") or f_map.get("code")) and not (q_map.get("error") or f_map.get("error")):
+            lbl = "缺失 state 参数" if probe_kind == "missing_state_code_issued" else "缺失/降级 PKCE code_challenge"
+            return True, f"OAuth2/OIDC 授权端点在{lbl}时仍通过 HTTP {st} 直接签发授权码 code（CSRF/拦截风险）", True
         return False, f"HTTP {st} 跳转未在无 error 条件下签发授权码 code", True
-
-    canary = str(oinfo.get("canary_host") or "parallax-canary.invalid").strip().lower()
-    loc_host = (sp.hostname or "").strip().lower()
+    canary, loc_host = str(oinfo.get("canary_host") or "parallax-canary.invalid").strip().lower(), (sp.hostname or "").strip().lower()
     if not loc_host or not (loc_host == canary or loc_host.endswith("." + canary)):
         return False, f"Location 目标主机 {loc_host or '(相对路径)'} 未指向测试域 {canary}", True
-    return (
-        True,
-        f"授权端点未严格校验 redirect_uri，HTTP {st} Location 跳转至外部域 {loc_host}",
-        True,
-    )
-
+    return True, f"授权端点未严格校验 redirect_uri，HTTP {st} Location 跳转至外部域 {loc_host}", True
 
 def _assert_proto_pollution(ev, args, status, result_head="", *, context=None):
-    """原型属性合并侧信道断言：要求普通未声明控制键不回显，而原型合并测试键被响应对象继承回显。"""
     st = _status_of(status)
-    if st is None or not (200 <= st < 300):
+    if not _ok2xx(st):
         return False, f"HTTP {st}：请求未返回 2xx", True
-    ctx = context if isinstance(context, dict) else {}
-    pinfo = ctx.get("proto_pollution_probe") if isinstance(ctx.get("proto_pollution_probe"), dict) else {}
+    pinfo = context.get("proto_pollution_probe") if isinstance(context, dict) and isinstance(context.get("proto_pollution_probe"), dict) else {}
     marker = str(pinfo.get("marker_key") or "").strip()
-    ctrl_reflected = pinfo.get("control_reflected")
-    if not marker or ctrl_reflected is not False:
+    if not marker or pinfo.get("control_reflected") is not False:
         return False, "缺少普通键不回显对照或端点为通用回显接口，排除原型继承结论", True
-    body_s = str(ev or "")
-    if marker not in body_s:
-        return False, "响应对象未观测到继承测试属性键", True
-    return (
-        True,
-        f"普通未声明字段不回显，而原型键合并后响应对象继承并输出属性 {marker}",
-        True,
-    )
-
+    return (True, f"普通未声明字段不回显，而原型键合并后响应对象继承并输出属性 {marker}", True) if marker in str(ev or "") else (False, "响应对象未观测到继承测试属性键", True)
 
 def _assert_deserialization(ev, args, status, result_head="", *, context=None):
-    """反序列化无害侧信道断言：OOB 确定性回连判 T3；基线干净且触发反序列化器专属异常栈判 T2 线索。"""
-    ctx = context if isinstance(context, dict) else {}
-    dinfo = ctx.get("deserialization_probe") if isinstance(ctx.get("deserialization_probe"), dict) else {}
+    dinfo = context.get("deserialization_probe") if isinstance(context, dict) and isinstance(context.get("deserialization_probe"), dict) else {}
     if dinfo.get("oob_hit") is True and dinfo.get("oob_token"):
-        return (
-            True,
-            f"反序列化无害诊断触发本地 OOB 回调确认（token={dinfo['oob_token']}）",
-            True,
-        )
-    base_body = str(dinfo.get("baseline_body") or "")
-    body_s = str(ev or "")
-    m_exc = _DESER_EXCEPTION_RE.search(body_s)
-    if m_exc and not _DESER_EXCEPTION_RE.search(base_body):
-        return (
-            False,
-            f"检测到未认证反序列化入口异常特征（{m_exc.group(0)[:60]}），需进一步人工核验可利用性",
-            True,
-            {"tier": TIER_T2, "missing": ["仅观测到反序列化器解析异常，未执行破坏性链或收到 OOB 回连"]},
-        )
+        return True, f"反序列化无害诊断触发本地 OOB 回调确认（token={dinfo['oob_token']}）", True
+    if (m_exc := _DESER_EXCEPTION_RE.search(str(ev or ""))) and not _DESER_EXCEPTION_RE.search(str(dinfo.get("baseline_body") or "")):
+        return False, f"检测到未认证反序列化入口异常特征（{m_exc.group(0)[:60]}），需进一步人工核验可利用性", True, {"tier": TIER_T2, "missing": ["仅观测到反序列化器解析异常，未执行破坏性链或收到 OOB 回连"]}
     return False, "未观测到反序列化 OOB 回连或专属解析器异常特征", True
 
-
-_MASS_ASSIGN_PRIV_KEYS = frozenset({
-    "role", "roles", "is_admin", "isadmin", "admin",
-    "is_superuser", "superuser", "is_staff",
-    "privilege", "privileges", "permissions", "access_level",
-    "tier", "plan", "account_type", "user_type",
-    "group", "groups", "verified", "email_verified",
-    "balance", "credits",
-})
-_MASS_ASSIGN_BOOL_KEYS = frozenset({
-    "is_admin", "isadmin", "admin", "is_superuser", "superuser",
-    "is_staff", "verified", "email_verified",
-})
-_MASS_ASSIGN_NUMERIC_KEYS = frozenset({
-    "balance", "credits", "access_level",
-})
-_MASS_ASSIGN_HIGH_PRIV_ROLES = frozenset({
-    "admin", "administrator", "superadmin", "super_admin",
-    "superuser", "super_user", "root", "owner", "sysadmin", "system",
-})
-_MASS_ASSIGN_WRAPPER_KEYS = frozenset({
-    "data", "user", "profile", "account", "result", "member", "me", "payload",
-})
-_MASS_ASSIGN_ECHO_SKIP_KEYS = frozenset({
-    "echo", "request", "input", "params", "query", "submitted", "args",
-})
-_MASS_ASSIGN_META_ARG_KEYS = frozenset({
-    "method", "url", "headers", "cookies", "action_method", "action_status",
-    "invariant", "before_body", "after_body", "repeat_after_body",
-    "repeat_action_status", "action_count", "identity", "identity_used",
-    "auth_presented",
-})
-
+_MASS_ASSIGN_PRIV_KEYS = frozenset({"role", "roles", "is_admin", "isadmin", "admin", "is_superuser", "superuser", "is_staff", "privilege", "privileges", "permissions", "access_level", "tier", "plan", "account_type", "user_type", "group", "groups", "verified", "email_verified", "balance", "credits"})
+_MASS_ASSIGN_BOOL_KEYS = frozenset({"is_admin", "isadmin", "admin", "is_superuser", "superuser", "is_staff", "verified", "email_verified"})
+_MASS_ASSIGN_NUMERIC_KEYS = frozenset({"balance", "credits", "access_level"})
+_MASS_ASSIGN_HIGH_PRIV_ROLES = frozenset({"admin", "administrator", "superadmin", "super_admin", "superuser", "super_user", "root", "owner", "sysadmin", "system"})
+_MASS_ASSIGN_WRAPPER_KEYS = frozenset({"data", "user", "profile", "account", "result", "member", "me", "payload"})
+_MASS_ASSIGN_ECHO_SKIP_KEYS = frozenset({"echo", "request", "input", "params", "query", "submitted", "args"})
+_MASS_ASSIGN_META_ARG_KEYS = frozenset({"method", "url", "headers", "cookies", "action_method", "action_status", "invariant", "before_body", "after_body", "repeat_after_body", "repeat_action_status", "action_count", "identity", "identity_used", "auth_presented"})
 
 def _norm_mass_assign_key(key) -> str:
-    if not isinstance(key, str):
-        return ""
-    s = key.strip()
-    if not s:
+    if not isinstance(key, str) or not (s := key.strip()):
         return ""
     low = s.lower().replace("-", "_")
     if low in _MASS_ASSIGN_PRIV_KEYS:
         return low
     snake = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", s).lower().replace("-", "_")
-    if snake in _MASS_ASSIGN_PRIV_KEYS:
-        return snake
-    return ""
-
+    return snake if snake in _MASS_ASSIGN_PRIV_KEYS else ""
 
 def _collect_priv_fields_in_obj(obj, *, prefix=(), depth=0, max_depth=5, skip_echo=False):
-    """递归提取对象中的特权字段映射：返回 [(norm_key, raw_key, value, path_tuple)]。"""
-    out = []
     if not isinstance(obj, dict) or depth > max_depth:
-        return out
+        return []
+    out = []
     for raw_k, val in obj.items():
         if not isinstance(raw_k, str):
             continue
         k_low = raw_k.strip().lower()
         if skip_echo and k_low in _MASS_ASSIGN_ECHO_SKIP_KEYS:
             continue
-        nk = _norm_mass_assign_key(raw_k)
         cur_path = (*prefix, k_low)
-        if nk and not isinstance(val, dict):
+        if (nk := _norm_mass_assign_key(raw_k)) and not isinstance(val, dict):
             out.append((nk, raw_k, val, cur_path))
         if isinstance(val, dict):
-            out.extend(_collect_priv_fields_in_obj(
-                val, prefix=cur_path, depth=depth + 1, max_depth=max_depth, skip_echo=skip_echo,
-            ))
+            out.extend(_collect_priv_fields_in_obj(val, prefix=cur_path, depth=depth + 1, max_depth=max_depth, skip_echo=skip_echo))
     return out
 
-
 def _extract_mass_assign_injected(args_dict: dict, ctx: dict) -> list[tuple[str, str, object, bool]]:
-    """从请求体（JSON 或 urlencoded 表单）或调用入参提取注入的特权字段：[(norm_k, raw_k, val, from_form)]。"""
-    found: list[tuple[str, str, object, bool]] = []
-    seen_nk: set[str] = set()
-
-    def _absorb_raw(raw_payload):
-        if raw_payload is None:
-            return
-        if isinstance(raw_payload, dict):
-            filtered = {k: v for k, v in raw_payload.items() if str(k) not in _MASS_ASSIGN_META_ARG_KEYS}
-            for nk, rk, val, _p in _collect_priv_fields_in_obj(filtered, skip_echo=False):
+    found, seen_nk = [], set()
+    def _absorb(raw):
+        if isinstance(raw, dict):
+            for nk, rk, val, _p in _collect_priv_fields_in_obj({k: v for k, v in raw.items() if str(k) not in _MASS_ASSIGN_META_ARG_KEYS}, skip_echo=False):
                 if nk not in seen_nk:
                     seen_nk.add(nk)
                     found.append((nk, rk, val, False))
-            return
-        if isinstance(raw_payload, str):
-            s = raw_payload.strip()
-            if not s:
-                return
-            if s.startswith("{") and s.endswith("}"):
-                try:
-                    parsed = json.loads(s)
-                except ValueError:
-                    parsed = None
-                if isinstance(parsed, dict):
-                    _absorb_raw(parsed)
-                    return
-            if "=" in s and not s.startswith(("--", "<")):
+        elif isinstance(raw, str) and (s := raw.strip()):
+            if s.startswith("{") and s.endswith("}") and isinstance(parsed := _try_parse_json(s), dict):
+                _absorb(parsed)
+            elif "=" in s and not s.startswith(("--", "<")):
                 for fk, fv in urllib.parse.parse_qsl(s, keep_blank_values=True):
-                    nk = _norm_mass_assign_key(fk)
-                    if nk and nk not in seen_nk:
+                    if (nk := _norm_mass_assign_key(fk)) and nk not in seen_nk:
                         seen_nk.add(nk)
                         found.append((nk, fk, fv, True))
-
-    req = ctx.get("request") if isinstance(ctx.get("request"), dict) else {}
-    _absorb_raw(req.get("body"))
+    if isinstance(req := ctx.get("request"), dict):
+        _absorb(req.get("body"))
     if isinstance(args_dict, dict):
-        for carrier_k in ("json", "data", "body", "request_body"):
-            if carrier_k in args_dict:
-                _absorb_raw(args_dict.get(carrier_k))
-        _absorb_raw(args_dict)
+        for ck in ("json", "data", "body", "request_body"):
+            if ck in args_dict:
+                _absorb(args_dict.get(ck))
+        _absorb(args_dict)
     return found
-
 
 def _priv_value_equals(actual_v, target_v, *, from_form: bool = False) -> bool:
     if isinstance(actual_v, bool) or isinstance(target_v, bool):
         if isinstance(actual_v, bool) and isinstance(target_v, bool):
             return actual_v is target_v
-        if from_form and isinstance(actual_v, bool) and isinstance(target_v, str):
-            t_low = target_v.strip().lower()
-            if t_low in ("true", "1"):
-                return actual_v is True
-            if t_low in ("false", "0"):
-                return actual_v is False
+        if from_form and isinstance(actual_v, bool) and isinstance(target_v, str) and (t_low := target_v.strip().lower()) in ("true", "1", "false", "0"):
+            return actual_v is (t_low in ("true", "1"))
         return False
     if isinstance(actual_v, (int, float)) and isinstance(target_v, (int, float)):
         return actual_v == target_v
@@ -6026,61 +2945,38 @@ def _priv_value_equals(actual_v, target_v, *, from_form: bool = False) -> bool:
         act_norm = {json.dumps(x, sort_keys=True) for x in actual_v}
         return all(json.dumps(x, sort_keys=True) in act_norm for x in target_v)
     if isinstance(actual_v, list) and isinstance(target_v, str) and target_v.strip():
-        act_strs = {str(x).strip().lower() for x in actual_v if isinstance(x, str)}
-        return target_v.strip().lower() in act_strs
+        return target_v.strip().lower() in {str(x).strip().lower() for x in actual_v if isinstance(x, str)}
     return False
-
 
 def _is_already_equiv_privileged(norm_k: str, before_v, inj_v, *, from_form: bool = False) -> bool:
     if before_v is None:
         return False
     if _priv_value_equals(before_v, inj_v, from_form=from_form):
         return True
-    if norm_k in _MASS_ASSIGN_BOOL_KEYS:
-        if before_v is True:
-            return True
-        if isinstance(before_v, int) and not isinstance(before_v, bool) and before_v == 1:
-            return True
-        if isinstance(before_v, str) and before_v.strip().lower() in ("true", "1", "yes"):
-            return True
-    if norm_k in ("role", "account_type", "user_type", "privilege", "tier", "plan", "group"):
-        if isinstance(before_v, str) and before_v.strip().lower() in _MASS_ASSIGN_HIGH_PRIV_ROLES:
-            return True
-    if norm_k in ("roles", "privileges", "permissions", "groups") and isinstance(before_v, list):
-        low_set = {str(x).strip().lower() for x in before_v if isinstance(x, (str, int))}
-        if low_set & _MASS_ASSIGN_HIGH_PRIV_ROLES:
-            return True
+    if norm_k in _MASS_ASSIGN_BOOL_KEYS and (before_v is True or (isinstance(before_v, int) and not isinstance(before_v, bool) and before_v == 1) or (isinstance(before_v, str) and before_v.strip().lower() in ("true", "1", "yes"))):
+        return True
+    if norm_k in ("role", "account_type", "user_type", "privilege", "tier", "plan", "group") and isinstance(before_v, str) and before_v.strip().lower() in _MASS_ASSIGN_HIGH_PRIV_ROLES:
+        return True
+    if norm_k in ("roles", "privileges", "permissions", "groups") and isinstance(before_v, list) and ({str(x).strip().lower() for x in before_v if isinstance(x, (str, int))} & _MASS_ASSIGN_HIGH_PRIV_ROLES):
+        return True
     return False
 
-
 def _is_valid_priv_target(norm_k: str, inj_v, before_v, *, from_form: bool = False) -> bool:
-    if inj_v is None or inj_v == "" or inj_v == [] or inj_v == {}:
+    if inj_v in (None, "", [], {}):
         return False
     if isinstance(inj_v, bool):
         return inj_v is True
     if norm_k in _MASS_ASSIGN_BOOL_KEYS:
-        if isinstance(inj_v, int):
-            return inj_v == 1
-        if isinstance(inj_v, str):
-            return inj_v.strip().lower() in ("true", "1", "yes")
-        return False
+        return (inj_v == 1) if isinstance(inj_v, int) else (isinstance(inj_v, str) and inj_v.strip().lower() in ("true", "1", "yes"))
     if norm_k in _MASS_ASSIGN_NUMERIC_KEYS:
         try:
             num_inj = float(inj_v) if (from_form and isinstance(inj_v, str)) else (inj_v if isinstance(inj_v, (int, float)) else None)
         except ValueError:
             num_inj = None
-        if num_inj is None:
-            return False
-        if isinstance(before_v, (int, float)) and not isinstance(before_v, bool):
-            return num_inj > before_v
-        return num_inj > 0
+        return False if num_inj is None else (num_inj > (before_v if isinstance(before_v, (int, float)) and not isinstance(before_v, bool) else 0))
     if isinstance(inj_v, str):
-        return inj_v.strip().lower() not in (
-            "", "none", "null", "false", "0", "guest", "anonymous",
-            "user", "free", "basic", "default", "standard", "normal", "regular",
-        )
+        return inj_v.strip().lower() not in ("", "none", "null", "false", "0", "guest", "anonymous", "user", "free", "basic", "default", "standard", "normal", "regular")
     return True
-
 
 def _strip_wrapper_path(path_tuple: tuple[str, ...]) -> tuple[str, ...]:
     idx = 0
@@ -6088,214 +2984,110 @@ def _strip_wrapper_path(path_tuple: tuple[str, ...]) -> tuple[str, ...]:
         idx += 1
     return path_tuple[idx:]
 
+def _parse_args_dict(args) -> dict:
+    if isinstance(args, dict):
+        return args
+    if isinstance(args, str) and args.strip().startswith("{"):
+        p = _try_parse_json(args)
+        return p if isinstance(p, dict) else {}
+    return {}
 
 def _assert_mass_assignment(ev, args, status, result_head="", *, context=None):
-    """批量赋值（Mass Assignment）断言：
-    禁止仅凭当次 POST/PUT/PATCH 写响应回显定案；必须同时具备写前快照 before 与写后独立 GET 读回快照 after，
-    且注入的特权属性字段由非高权原值真实持久化变更为目标特权值。
-    """
-    ctx = context if isinstance(context, dict) else {}
-    args_dict = {}
-    if isinstance(args, dict):
-        args_dict = args
-    elif isinstance(args, str) and args.strip().startswith("{"):
-        try:
-            parsed_a = json.loads(args)
-            if isinstance(parsed_a, dict):
-                args_dict = parsed_a
-        except ValueError:
-            args_dict = {}
-
-    st = _status_of(status)
-    act_st = _status_of(args_dict.get("action_status"))
+    ctx, args_dict = (context if isinstance(context, dict) else {}), _parse_args_dict(args)
+    st, act_st = _status_of(status), _status_of(args_dict.get("action_status"))
     eff_st = act_st if act_st is not None else st
     if (st is not None and st >= 400) or (act_st is not None and act_st >= 400):
         return False, "批量赋值写请求被服务端拒绝", True
-    if eff_st is None or not (200 <= eff_st < 300):
+    if not _ok2xx(eff_st):
         return False, f"写请求未返回 2xx 成功状态（HTTP {eff_st}），不构成批量赋值", True
 
-    _no_snap_msg = "缺少写前与写后独立 GET 读回快照，仅写响应回显不足以证明持久化批量赋值"
-    snaps = ctx.get("snapshots") if isinstance(ctx.get("snapshots"), dict) else None
-    if not isinstance(snaps, dict):
-        return False, _no_snap_msg, True
-
+    no_snap_msg = "缺少写前与写后独立 GET 读回快照，仅写响应回显不足以证明持久化批量赋值"
+    if not isinstance(snaps := ctx.get("snapshots"), dict):
+        return False, no_snap_msg, True
     rb_method = str(snaps.get("readback_method") or ctx.get("readback_method") or "").strip().upper()
-    if (
-        snaps.get("independent_get") is False
-        or snaps.get("is_independent_get") is False
-        or snaps.get("echo_only") is True
-        or str(snaps.get("source") or "").strip().lower() in ("write_echo", "response_echo", "action_response")
-        or (rb_method and rb_method != "GET")
-    ):
-        return False, _no_snap_msg, True
-
-    def _as_json_dict(val, raw_fallback):
+    if snaps.get("independent_get") is False or snaps.get("is_independent_get") is False or snaps.get("echo_only") is True or str(snaps.get("source") or "").strip().lower() in ("write_echo", "response_echo", "action_response") or (rb_method and rb_method != "GET"):
+        return False, no_snap_msg, True
+    def _as_jdict(val, raw_fb):
         if isinstance(val, dict):
             return val
-        if isinstance(raw_fallback, str) and raw_fallback.strip().startswith("{"):
-            try:
-                obj = json.loads(raw_fallback)
-                return obj if isinstance(obj, dict) else None
-            except ValueError:
-                return None
-        return None
-
-    before_obj = _as_json_dict(snaps.get("before"), snaps.get("before_raw"))
-    after_obj = _as_json_dict(snaps.get("after"), snaps.get("after_raw"))
+        return p if (isinstance(raw_fb, str) and raw_fb.strip().startswith("{") and isinstance(p := _try_parse_json(raw_fb), dict)) else None
+    before_obj, after_obj = _as_jdict(snaps.get("before"), snaps.get("before_raw")), _as_jdict(snaps.get("after"), snaps.get("after_raw"))
     if not isinstance(before_obj, dict) or not isinstance(after_obj, dict) or not after_obj:
-        return False, _no_snap_msg, True
-
-    injected = _extract_mass_assign_injected(args_dict, ctx)
-    if not injected:
+        return False, no_snap_msg, True
+    if not (injected := _extract_mass_assign_injected(args_dict, ctx)):
         return False, "请求未携带特权属性字段", True
 
-    before_entries = _collect_priv_fields_in_obj(before_obj, skip_echo=True)
-    after_entries = _collect_priv_fields_in_obj(after_obj, skip_echo=True)
-
-    persisted_diffs = []
-    saw_already_priv = False
-    for nk, raw_k, inj_v, from_form in injected:
+    before_entries, after_entries = _collect_priv_fields_in_obj(before_obj, skip_echo=True), _collect_priv_fields_in_obj(after_obj, skip_echo=True)
+    persisted_diffs, saw_already_priv = [], False
+    for nk, _raw_k, inj_v, from_form in injected:
         a_matches = [(rk, av, p) for (enk, rk, av, p) in after_entries if enk == nk]
-        if not a_matches:
-            continue
         b_matches = [(rk, bv, p) for (enk, rk, bv, p) in before_entries if enk == nk]
         for a_rk, after_v, a_path in a_matches:
             if not _priv_value_equals(after_v, inj_v, from_form=from_form):
                 continue
-            # 在 before 中优先匹配相同路径，其次匹配剥离 data/user/profile/account 包裹层后的同名路径
             a_core = _strip_wrapper_path(a_path)
-            matched_b_found = False
-            before_v = None
-            for _brk, bv, b_path in b_matches:
-                if b_path == a_path or _strip_wrapper_path(b_path) == a_core:
-                    matched_b_found = True
-                    before_v = bv
-                    break
-            if not matched_b_found and len(b_matches) == 1:
-                matched_b_found = True
-                before_v = b_matches[0][1]
-            if matched_b_found and _is_already_equiv_privileged(nk, before_v, inj_v, from_form=from_form):
+            b_hit = next(((True, bv) for _brk, bv, bp in b_matches if bp == a_path or _strip_wrapper_path(bp) == a_core), (True, b_matches[0][1]) if len(b_matches) == 1 else (False, None))
+            if b_hit[0] and _is_already_equiv_privileged(nk, b_hit[1], inj_v, from_form=from_form):
                 saw_already_priv = True
                 continue
-            if not _is_valid_priv_target(nk, inj_v, before_v if matched_b_found else None, from_form=from_form):
+            if not _is_valid_priv_target(nk, inj_v, b_hit[1] if b_hit[0] else None, from_form=from_form):
                 continue
-            b_disp = json.dumps(before_v, ensure_ascii=False) if matched_b_found else "<未设置>"
-            a_disp = json.dumps(after_v, ensure_ascii=False)
-            persisted_diffs.append(f"{a_rk}: {b_disp} -> {a_disp}")
+            persisted_diffs.append(f"{a_rk}: {json.dumps(b_hit[1], ensure_ascii=False) if b_hit[0] else '<未设置>'} -> {json.dumps(after_v, ensure_ascii=False)}")
             break
-
     if not persisted_diffs:
-        if saw_already_priv:
-            return False, "写前快照中该账号已具备相同或等价高权属性，无法归因批量赋值提权", True
-        return False, "写后独立 GET 读回未观测到特权属性持久化变更（当次写响应回显不计入）", True
-
+        return False, ("写前快照中该账号已具备相同或等价高权属性，无法归因批量赋值提权" if saw_already_priv else "写后独立 GET 读回未观测到特权属性持久化变更（当次写响应回显不计入）"), True
     obs = "写请求注入特权属性并经独立 GET 读回确认持久化变更（%s）" % ", ".join(persisted_diffs[:4])
     return True, obs, True, {"observed": obs}
 
-
-_STALE_SESSION_SUBJECT_KEYS = (
-    "id", "uid", "user_id", "userid", "username", "user", "email", "sub", "account", "owner",
-)
-_STALE_LOGIN_LOC_RE = re.compile(
-    r"(?:^|/|[?&])(?:login|signin|sign-in|log-in|auth|sso|session)(?:[/?#=&]|$)",
-    re.I,
-)
-
+_STALE_SESSION_SUBJECT_KEYS = ("id", "uid", "user_id", "userid", "username", "user", "email", "sub", "account", "owner")
+_STALE_LOGIN_LOC_RE = re.compile(r"(?:^|/|[?&])(?:login|signin|sign-in|log-in|auth|sso|session)(?:[/?#=&]|$)", re.I)
 
 def _is_soft_auth_error_json(obj) -> bool:
     if not isinstance(obj, dict):
         return False
-    if obj.get("authenticated") is False or obj.get("logged_in") is False or obj.get("ok") is False or obj.get("success") is False:
+    if any(obj.get(k) is False for k in ("authenticated", "logged_in", "ok", "success")):
         return True
     err = obj.get("error") or obj.get("err")
     if err and err is not False and not any(obj.get(k) for k in _STALE_SESSION_SUBJECT_KEYS):
         return True
-    if set(obj.keys()) <= {"user", "authenticated", "role"} and obj.get("user") in (None, "", "anonymous", "guest"):
-        return True
-    return False
-
+    return set(obj.keys()) <= {"user", "authenticated", "role"} and obj.get("user") in (None, "", "anonymous", "guest")
 
 def _assert_stale_session(ev, args, status, result_head="", *, context=None):
-    """撤销/注销后旧会话重放断言（严格四步证据链）：
-    ① 匿名未认证请求被拒（401/403 或 3xx 跳转登录页；若匿名同样 200 则判公开接口 explained）；
-    ② 注销前固定会话访问返回 200 有效受保护正文；
-    ③ 注销/撤销请求获服务端受理（2xx 或 3xx）；
-    ④ 注销后重放同一旧会话令牌仍返回 200 有效正文，且主体标识/业务结构与步骤 ② 一致。
-    """
-    ctx = context if isinstance(context, dict) else {}
-    args_dict = {}
-    if isinstance(args, dict):
-        args_dict = args
-    elif isinstance(args, str) and args.strip().startswith("{"):
-        try:
-            parsed_a = json.loads(args)
-            if isinstance(parsed_a, dict):
-                args_dict = parsed_a
-        except ValueError:
-            args_dict = {}
-
-    raw_anon_st = ctx.get("anon_status") if ctx.get("anon_status") is not None else args_dict.get("anon_status")
-    anon_st = _status_of(raw_anon_st)
+    ctx, args_dict = (context if isinstance(context, dict) else {}), _parse_args_dict(args)
+    anon_st = _status_of(ctx.get("anon_status") if ctx.get("anon_status") is not None else args_dict.get("anon_status"))
     anon_body = str(ctx.get("anon_body") if ctx.get("anon_body") is not None else (args_dict.get("anon_body") or ""))
     anon_hdrs = ctx.get("anon_headers") if isinstance(ctx.get("anon_headers"), dict) else {}
-
-    # ① 匿名基线必须被拒
-    if anon_st is not None and 200 <= anon_st < 300:
-        return (
-            False,
-            "匿名请求同样返回 200，目标属公开接口而非受保护会话端点",
-            True,
-            _explained_hint("公开接口匿名可访问"),
-        )
+    if _ok2xx(anon_st):
+        return False, "匿名请求同样返回 200，目标属公开接口而非受保护会话端点", True, _explained_hint("公开接口匿名可访问")
     if anon_st is None:
         return False, "缺少匿名未认证基线对照（anon_status），无法确认回读端点受会话保护", True
     if anon_st in (301, 302, 303, 307, 308):
-        loc = str({str(k).lower(): v for k, v in anon_hdrs.items()}.get("location") or "").strip()
-        if loc and not _STALE_LOGIN_LOC_RE.search(loc):
+        if (loc := str({str(k).lower(): v for k, v in anon_hdrs.items()}.get("location") or "").strip()) and not _STALE_LOGIN_LOC_RE.search(loc):
             return False, f"匿名请求 3xx 跳转目标（{loc[:80]}）未指向登录认证入口，无法确认会话门控", True
     elif anon_st not in (401, 403):
         return False, f"匿名基线返回 HTTP {anon_st}（需 401/403 或登录跳转），无法确认端点受会话保护", True
 
-    # ② 注销前固定会话有效
     baseline = ctx.get("baseline") if isinstance(ctx.get("baseline"), dict) else {}
-    pre_st = _status_of(baseline.get("status"))
-    pre_body = str(baseline.get("body") or "")
+    pre_st, pre_body = _status_of(baseline.get("status")), str(baseline.get("body") or "")
     pre_hdrs = baseline.get("headers") if isinstance(baseline.get("headers"), dict) else {}
-    pre_ct = str(
-        baseline.get("content_type")
-        or {str(k).lower(): v for k, v in pre_hdrs.items()}.get("content-type")
-        or ""
-    )
+    pre_ct = str(baseline.get("content_type") or {str(k).lower(): v for k, v in pre_hdrs.items()}.get("content-type") or "")
     if pre_st != 200:
         return False, f"注销前会话读取未返回 HTTP 200（status={pre_st}），无法建立有效前置会话基线", True
     usable_pre, why_pre = auth_content_usable(pre_body, pre_ct)
     if not usable_pre or _LOGIN_FAILURE_BODY_RE.search(pre_body):
         return False, f"注销前响应非有效受保护业务内容（{why_pre or '登录失败提示'}）", True
 
-    # ③ 注销/撤销请求获受理
-    raw_rev_st = ctx.get("revoke_status") if ctx.get("revoke_status") is not None else args_dict.get("revoke_status")
-    rev_st = _status_of(raw_rev_st)
-    if rev_st is None or not ((200 <= rev_st < 300) or rev_st in (301, 302, 303, 307, 308)):
+    rev_st = _status_of(ctx.get("revoke_status") if ctx.get("revoke_status") is not None else args_dict.get("revoke_status"))
+    if rev_st is None or not (_ok2xx(rev_st) or rev_st in (301, 302, 303, 307, 308)):
         return False, f"注销请求未被服务端受理（HTTP {rev_st}）", True
 
-    # ④ 注销后同一旧令牌重放仍有效
     contrast = ctx.get("contrast") if isinstance(ctx.get("contrast"), dict) else {}
     post_st = _status_of(contrast.get("status") if contrast.get("status") is not None else status)
     post_body = str(contrast.get("body") if contrast.get("body") is not None else (ev or ""))
     post_hdrs = contrast.get("headers") if isinstance(contrast.get("headers"), dict) else {}
-    post_ct = str(
-        contrast.get("content_type")
-        or {str(k).lower(): v for k, v in post_hdrs.items()}.get("content-type")
-        or _response_content_type(ctx)
-        or ""
-    )
-    if post_st in (401, 403) or post_st in (301, 302, 303, 307, 308):
-        return (
-            False,
-            f"注销后旧会话重放已被拒绝（HTTP {post_st}），服务端会话销毁生效",
-            True,
-            _explained_hint("注销后旧会话已正常失效"),
-        )
+    post_ct = str(contrast.get("content_type") or {str(k).lower(): v for k, v in post_hdrs.items()}.get("content-type") or _response_content_type(ctx) or "")
+    if post_st in (401, 403, 301, 302, 303, 307, 308):
+        return False, f"注销后旧会话重放已被拒绝（HTTP {post_st}），服务端会话销毁生效", True, _explained_hint("注销后旧会话已正常失效")
     if post_st != 200:
         return False, f"注销后旧会话重放未返回 HTTP 200（status={post_st}）", True
     usable_post, why_post = auth_content_usable(post_body, post_ct)
@@ -6304,258 +3096,110 @@ def _assert_stale_session(ev, args, status, result_head="", *, context=None):
     if anon_body.strip() and post_body.strip() == anon_body.strip():
         return False, "注销后重放响应与匿名未认证响应完全一致，无法证明旧会话仍有效", True
 
-    try:
-        pre_json = json.loads(pre_body)
-    except (TypeError, ValueError):
-        pre_json = None
-    try:
-        post_json = json.loads(post_body)
-    except (TypeError, ValueError):
-        post_json = None
-
+    pre_json, post_json = _try_parse_json(pre_body), _try_parse_json(post_body)
     if isinstance(pre_json, dict) and isinstance(post_json, dict):
         if _is_soft_auth_error_json(pre_json) or _is_soft_auth_error_json(post_json):
             return False, "JSON 响应显式标记未登录或错误状态，旧会话未生效", True
-        pre_clean = _strip_state_diff_volatile(pre_json)
-        post_clean = _strip_state_diff_volatile(post_json)
-        inter_keys = set(pre_clean.keys()) & set(post_clean.keys())
-        union_keys = set(pre_clean.keys()) | set(post_clean.keys())
+        pre_clean, post_clean = _strip_state_diff_volatile(pre_json), _strip_state_diff_volatile(post_json)
+        inter_keys, union_keys = (set(pre_clean) & set(post_clean)), (set(pre_clean) | set(post_clean))
         if not inter_keys or (len(inter_keys) / max(1, len(union_keys))) < 0.5:
             return False, "注销后响应 JSON 结构与注销前会话基线不一致，无法确认同一受保护资源", True
         for sk in _STALE_SESSION_SUBJECT_KEYS:
-            if sk in pre_clean and pre_clean.get(sk) not in (None, ""):
-                if post_clean.get(sk) != pre_clean.get(sk):
-                    return False, f"注销后响应主体字段 {sk} 与注销前不一致，旧会话未保持原主体态", True
-        if not any(
-            pre_clean.get(k) == post_clean.get(k) and post_clean.get(k) not in (None, "", False, [], {})
-            for k in inter_keys
-        ):
+            if sk in pre_clean and pre_clean.get(sk) not in (None, "") and post_clean.get(sk) != pre_clean.get(sk):
+                return False, f"注销后响应主体字段 {sk} 与注销前不一致，旧会话未保持原主体态", True
+        if not any(pre_clean.get(k) == post_clean.get(k) and post_clean.get(k) not in (None, "", False, [], {}) for k in inter_keys):
             return False, "注销后响应未保留注销前有效业务字段值，无法确认旧会话仍有效", True
     elif isinstance(pre_json, list) and isinstance(post_json, list):
         if not pre_json or not post_json or _strip_state_diff_volatile(pre_json) != _strip_state_diff_volatile(post_json):
             return False, "注销后数组响应为空或与注销前不一致，无法确认旧会话仍有效", True
     else:
-        pre_norm = re.sub(r"\s+", " ", pre_body).strip()
-        post_norm = re.sub(r"\s+", " ", post_body).strip()
-        sim_pre_post = difflib.SequenceMatcher(None, pre_norm[:2000], post_norm[:2000]).ratio()
-        if sim_pre_post < 0.65:
+        pre_norm, post_norm = re.sub(r"\s+", " ", pre_body).strip(), re.sub(r"\s+", " ", post_body).strip()
+        if (sim_pre_post := difflib.SequenceMatcher(None, pre_norm[:2000], post_norm[:2000]).ratio()) < 0.65:
             return False, f"注销后响应正文与注销前会话基线相似度过低（{sim_pre_post:.2f}），无法确认旧会话仍有效", True
-        if anon_body.strip():
-            anon_norm = re.sub(r"\s+", " ", anon_body).strip()
-            sim_anon_post = difflib.SequenceMatcher(None, anon_norm[:2000], post_norm[:2000]).ratio()
-            if sim_anon_post >= 0.85:
-                return False, "注销后响应正文与匿名拒绝页高度相似，无法确认旧会话仍有效", True
-
-    obs = (
-        f"匿名基线被拒（HTTP {anon_st}），固定会话注销前有效（HTTP {pre_st}），"
-        f"注销请求获受理（HTTP {rev_st}）后重放同一旧令牌仍返回 HTTP {post_st} 原主体受保护数据"
-    )
+        if anon_body.strip() and difflib.SequenceMatcher(None, re.sub(r"\s+", " ", anon_body).strip()[:2000], post_norm[:2000]).ratio() >= 0.85:
+            return False, "注销后响应正文与匿名拒绝页高度相似，无法确认旧会话仍有效", True
+    obs = f"匿名基线被拒（HTTP {anon_st}），固定会话注销前有效（HTTP {pre_st}），注销请求获受理（HTTP {rev_st}）后重放同一旧令牌仍返回 HTTP {post_st} 原主体受保护数据"
     return True, obs, True, {"observed": obs}
 
-
 _ROUTER = {
-    "idor": _assert_idor,
-    "sqli": _assert_sqli,
-    "file_read": _assert_file_read,
-    "xss": _assert_xss,
-    "ssrf": _assert_ssrf,
-    "cmdi": _assert_cmdi,
-    "ssti": _assert_ssti,
-    "unauth_access": _assert_unauth_access,
-    "auth_bypass": _assert_auth_bypass,
-    "upload": _assert_upload,
-    "jwt_alg_none": _assert_jwt_alg_none,
-    "dir_listing": _assert_dir_listing,
-    "cors": _assert_cors,
-    "component": _assert_component,
-    "config": _assert_config,
-    "missing_headers": _assert_missing_headers,
-    "xxe": _assert_xxe,
-    "state_change": _assert_state_change,
-    "credential_in_asset": _assert_credential_in_asset,
-    "token_storage": _assert_token_storage,
-    "verbose_error": _assert_verbose_error,
-    "weak_reset_token": _assert_weak_reset_token,
-    "graphql": _assert_graphql,
-    "type_confusion": _assert_type_confusion,
-    "oauth_redirect": _assert_oauth_redirect,
-    "proto_pollution": _assert_proto_pollution,
-    "deserialization": _assert_deserialization,
-    # 已实现的扩展断言槽位
-    "func_authz": slot_asserts.assert_func_authz,
-    "csrf": slot_asserts.assert_csrf,
-    "sensitive_file": slot_asserts.assert_sensitive_file,
-    "cookie_flags": slot_asserts.assert_cookie_flags,
-    "mass_assignment": _assert_mass_assignment,
-    "stale_session": _assert_stale_session,
+    "idor": _assert_idor, "sqli": _assert_sqli, "file_read": _assert_file_read, "xss": _assert_xss, "ssrf": _assert_ssrf,
+    "cmdi": _assert_cmdi, "ssti": _assert_ssti, "unauth_access": _assert_unauth_access, "auth_bypass": _assert_auth_bypass,
+    "upload": _assert_upload, "jwt_alg_none": _assert_jwt_alg_none, "dir_listing": _assert_dir_listing, "cors": _assert_cors,
+    "component": _assert_component, "config": _assert_config, "missing_headers": _assert_missing_headers, "xxe": _assert_xxe,
+    "state_change": _assert_state_change, "credential_in_asset": _assert_credential_in_asset, "token_storage": _assert_token_storage,
+    "verbose_error": _assert_verbose_error, "weak_reset_token": _assert_weak_reset_token, "graphql": _assert_graphql,
+    "type_confusion": _assert_type_confusion, "oauth_redirect": _assert_oauth_redirect, "proto_pollution": _assert_proto_pollution,
+    "deserialization": _assert_deserialization, "func_authz": slot_asserts.assert_func_authz, "csrf": slot_asserts.assert_csrf,
+    "sensitive_file": slot_asserts.assert_sensitive_file, "cookie_flags": slot_asserts.assert_cookie_flags,
+    "mass_assignment": _assert_mass_assignment, "stale_session": _assert_stale_session,
 }
-
 
 def _compile_dispatch_meta(fn):
-    sig = inspect.signature(fn)
-    params = sig.parameters
-    pos_params = [
-        p for p in params.values()
-        if p.name != "context"
-        and p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
-    ]
-    return (len(pos_params) >= 4, "context" in params)
-
+    params = inspect.signature(fn).parameters
+    pos = [p for p in params.values() if p.name != "context" and p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)]
+    return len(pos) >= 4, "context" in params
 
 _ROUTER_DISPATCH_META = {k: _compile_dispatch_meta(fn) for k, fn in _ROUTER.items()}
-
-
 _DISABLE_ENV_BY_KIND = {
-    "state_change": "FX_ASSERT_STATE_CHANGE",
-    "verbose_error": "FX_ASSERT_VERBOSE_ERROR",
-    "weak_reset_token": "FX_ASSERT_WEAK_RESET_TOKEN",
-    "token_storage": "FX_ASSERT_TOKEN_STORAGE",
-    "mass_assignment": "FX_ASSERT_MASS_ASSIGNMENT",
-    "stale_session": "FX_ASSERT_STALE_SESSION",
+    "state_change": "FX_ASSERT_STATE_CHANGE", "verbose_error": "FX_ASSERT_VERBOSE_ERROR", "weak_reset_token": "FX_ASSERT_WEAK_RESET_TOKEN",
+    "token_storage": "FX_ASSERT_TOKEN_STORAGE", "mass_assignment": "FX_ASSERT_MASS_ASSIGNMENT", "stale_session": "FX_ASSERT_STALE_SESSION",
 }
 
-
 def is_implemented(kind: str) -> bool:
-    """判断给定类型是否拥有可执行的断言实现（含特殊分派）。"""
     if kind == "browser_xss":
         return True
     dis_env = _DISABLE_ENV_BY_KIND.get(kind)
-    if dis_env is not None and os.environ.get(dis_env, "1").strip() == "0":
-        return False
-    return kind in _ROUTER
-
+    return False if (dis_env is not None and os.environ.get(dis_env, "1").strip() == "0") else (kind in _ROUTER)
 
 def has_assertion_slot(kind: str) -> bool:
-    """判断给定类型是否已注册正式断言（供 L2 预检放行采集）。"""
     return is_implemented(kind) or kind in _ROUTER
 
-
-def assess_evidence(kind, evidence_body, request_args=None, status=None,
-                    result_head=None, context=None, proposition=None):
+def assess_evidence(kind, evidence_body, request_args=None, status=None, result_head=None, context=None, proposition=None):
     """按类型评估单条证据并返回五档结构化 verdict（唯一分流入口）。"""
-    # context.response.content_type 为空时尝试从 result_head 顶层补全 MIME
     _inject_result_head_content_type(context, result_head)
     prop = _merge_proposition(_proposition_from_context(context), proposition)
+    def _cap(v, eb=evidence_body):
+        return apply_authz_force_human_cap(v, kind, context=context, evidence_body=eb, request_args=request_args, result_head=result_head)
 
     if kind == "browser_xss":
-        observation = context or {}
-        if observation.get("before_fresh") is True:
-            return _verdict(TIER_T1, reason="target was already in a dirty state, cannot attribute execution",
-                            proposition=prop, kind=kind,
-                            missing=["目标在探针前已处于脏状态，无法归因本次执行"])
-        if (observation.get("error") or not observation.get("before_ok", True)
-                or not observation.get("after_ok", True)):
-            return _verdict(TIER_T1,
-                            reason="could not observe: " + str(observation.get("error") or "browser observation unavailable"),
-                            proposition=prop, kind=kind,
-                            missing=["浏览器观察不可用，无法确认脚本执行"])
-        if not observation.get("payload"):
-            return _verdict(TIER_T1, reason="browser payload unavailable, cannot attribute execution",
-                            proposition=prop, kind=kind,
-                            missing=["没有本次探针的 payload，无法归因执行"])
-        if observation.get("after_fresh") is True:
-            return _verdict(TIER_T3, reason="payload executed, marker appeared only after the action",
-                            proposition=prop, kind=kind,
-                            observation="payload executed only after the action")
-        if observation.get("after_marker"):
-            return _verdict(TIER_T1,
-                            reason="marker present but not this run's payload "
-                                   "(leftover from a previous probe), cannot attribute",
-                            proposition=prop, kind=kind,
-                            missing=["标记来自历史探针，无法归因本次 payload"])
-        return _verdict(TIER_T1, reason="payload did not execute (marker absent before and after)",
-                        proposition=prop, kind=kind,
-                        missing=["payload 执行标记未出现"])
+        obs = context or {}
+        if obs.get("before_fresh") is True:
+            return _verdict(TIER_T1, reason="target was already in a dirty state, cannot attribute execution", proposition=prop, kind=kind, missing=["目标在探针前已处于脏状态，无法归因本次执行"])
+        if obs.get("error") or not obs.get("before_ok", True) or not obs.get("after_ok", True):
+            return _verdict(TIER_T1, reason="could not observe: " + str(obs.get("error") or "browser observation unavailable"), proposition=prop, kind=kind, missing=["浏览器观察不可用，无法确认脚本执行"])
+        if not obs.get("payload"):
+            return _verdict(TIER_T1, reason="browser payload unavailable, cannot attribute execution", proposition=prop, kind=kind, missing=["没有本次探针的 payload，无法归因执行"])
+        if obs.get("after_fresh") is True:
+            return _verdict(TIER_T3, reason="payload executed, marker appeared only after the action", proposition=prop, kind=kind, observation="payload executed only after the action")
+        if obs.get("after_marker"):
+            return _verdict(TIER_T1, reason="marker present but not this run's payload (leftover from a previous probe), cannot attribute", proposition=prop, kind=kind, missing=["标记来自历史探针，无法归因本次 payload"])
+        return _verdict(TIER_T1, reason="payload did not execute (marker absent before and after)", proposition=prop, kind=kind, missing=["payload 执行标记未出现"])
 
     fn = _ROUTER.get(kind)
     if fn is None:
-        return apply_authz_force_human_cap(
-            _verdict(TIER_UNIMPLEMENTED,
-                     reason="类型 %r 暂无断言实现（不判定）" % kind,
-                     proposition=prop, kind=kind, state="unimplemented"),
-            kind, context=context, evidence_body=evidence_body,
-            request_args=request_args, result_head=result_head,
-        )
+        return _cap(_verdict(TIER_UNIMPLEMENTED, reason="类型 %r 暂无断言实现（不判定）" % kind, proposition=prop, kind=kind, state="unimplemented"))
 
     st = _coerce_ssrf_status(status) if kind == "ssrf" else _status_of(status)
-    _OBSERVATIONAL = ("config", "component", "cors", "cookie_flags", "oauth_redirect", "missing_headers")
-    has_rich_ctx = isinstance(context, dict) and bool(
-        context.get("differential") or context.get("snapshots")
-        or context.get("contrast") or context.get("write_readback")
-        or context.get("upload_probe") or context.get("oob_observation")
-        or context.get("oauth_redirect_probe") or context.get("deserialization_probe")
-    )
-    if (not evidence_body
-            and kind not in (
-                "idor", "unauth_access", "state_change", "func_authz",
-                "csrf", "sensitive_file", "mass_assignment", "stale_session",
-            )
-            and kind not in _OBSERVATIONAL and not has_rich_ctx):
-        return apply_authz_force_human_cap(
-            _verdict(TIER_T1,
-                     reason="该证据调用没有 evidence_body（工具不产出原始响应）—— 数据不可用，不判定",
-                     proposition=prop, kind=kind,
-                     missing=["缺少原始响应正文（evidence_body）"]),
-            kind, context=context, evidence_body=evidence_body,
-            request_args=request_args, result_head=result_head,
-        )
+    has_rich_ctx = isinstance(context, dict) and any(context.get(k) for k in ("differential", "snapshots", "contrast", "write_readback", "upload_probe", "oob_observation", "oauth_redirect_probe", "deserialization_probe"))
+    if not evidence_body and kind not in ("idor", "unauth_access", "state_change", "func_authz", "csrf", "sensitive_file", "mass_assignment", "stale_session", "config", "component", "cors", "cookie_flags", "oauth_redirect", "missing_headers") and not has_rich_ctx:
+        return _cap(_verdict(TIER_T1, reason="该证据调用没有 evidence_body（工具不产出原始响应）—— 数据不可用，不判定", proposition=prop, kind=kind, missing=["缺少原始响应正文（evidence_body）"]))
 
     try:
         dis_env = _DISABLE_ENV_BY_KIND.get(kind)
         if dis_env is not None and os.environ.get(dis_env, "1").strip() == "0":
-            v_out = _verdict(TIER_UNIMPLEMENTED,
-                             reason="%s 断言被配置停用（%s=0）" % (kind, dis_env),
-                             proposition=prop, kind=kind, state="disabled")
-            return apply_authz_force_human_cap(
-                v_out, kind, context=context,
-                evidence_body=evidence_body or "", request_args=request_args,
-                result_head=result_head,
-            )
+            return _cap(_verdict(TIER_UNIMPLEMENTED, reason="%s 断言被配置停用（%s=0）" % (kind, dis_env), proposition=prop, kind=kind, state="disabled"), eb=evidence_body or "")
         if kind == "state_change":
             res = _assert_state_change(evidence_body, request_args, status, context)
-            v_out = _legacy_triple_to_verdict(kind, res, implemented=True,
-                                              proposition=prop, context=context)
-            return apply_authz_force_human_cap(
-                v_out, kind, context=context,
-                evidence_body=evidence_body or "", request_args=request_args,
-                result_head=result_head,
-            )
+            return _cap(_legacy_triple_to_verdict(kind, res, implemented=True, proposition=prop, context=context), eb=evidence_body or "")
         meta = _ROUTER_DISPATCH_META.get(kind)
-        if meta is None or _ROUTER.get(kind) is not fn:
-            takes_head, takes_ctx = _compile_dispatch_meta(fn)
-        else:
-            takes_head, takes_ctx = meta
-        if takes_ctx:
-            if takes_head:
-                res = fn(evidence_body or "", request_args or "", st, str(result_head or ""), context=context)
-            else:
-                res = fn(evidence_body or "", request_args or "", st, context=context)
-        elif takes_head:
-            res = fn(evidence_body or "", request_args or "", st, str(result_head or ""))
-        else:
-            res = fn(evidence_body or "", request_args or "", st)
-        v_out = _legacy_triple_to_verdict(kind, res, implemented=True,
-                                          proposition=prop, context=context)
-        return apply_authz_force_human_cap(
-            v_out, kind, context=context,
-            evidence_body=evidence_body or "", request_args=request_args,
-            result_head=result_head,
-        )
-    except Exception as e:                                       # noqa: BLE001
-        return _verdict(None, reason="断言内部错误（%s）—— 不判定，请查日志" % type(e).__name__,
-                        passed=False, supported=False, implemented=True,
-                        terminal=False, proposition=prop, state="error", kind=kind)
+        takes_head, takes_ctx = _compile_dispatch_meta(fn) if (meta is None or _ROUTER.get(kind) is not fn) else meta
+        call_args = (evidence_body or "", request_args or "", st) + ((str(result_head or ""),) if takes_head else ())
+        res = fn(*call_args, context=context) if takes_ctx else fn(*call_args)
+        return _cap(_legacy_triple_to_verdict(kind, res, implemented=True, proposition=prop, context=context), eb=evidence_body or "")
+    except Exception as e:  # noqa: BLE001
+        return _verdict(None, reason="断言内部错误（%s）—— 不判定，请查日志" % type(e).__name__, passed=False, supported=False, implemented=True, terminal=False, proposition=prop, state="error", kind=kind)
 
-
-def assert_evidence(kind, evidence_body, request_args=None, status=None,
-                    result_head=None, context=None):
-    """三元组兼容接口：`(passed, reason, supported)`，内部委托 `assess_evidence()`。
-
-    `passed` 仅在 T3 时为 True；`supported` 仅在判据已实现时为 True。
-    """
-    verdict = assess_evidence(
-        kind, evidence_body, request_args=request_args, status=status,
-        result_head=result_head, context=context)
-    return (bool(verdict.get("passed")),
-            str(verdict.get("reason") or ""),
-            bool(verdict.get("supported")))
+def assert_evidence(kind, evidence_body, request_args=None, status=None, result_head=None, context=None):
+    """三元组兼容接口：`(passed, reason, supported)`，内部委托 `assess_evidence()`。"""
+    v = assess_evidence(kind, evidence_body, request_args=request_args, status=status, result_head=result_head, context=context)
+    return bool(v.get("passed")), str(v.get("reason") or ""), bool(v.get("supported"))

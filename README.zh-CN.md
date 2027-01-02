@@ -18,7 +18,7 @@ Parallax 是一个面向**授权黑盒 Web 安全评估**与 **CTF 验证**的�
 | 能力维度 | 说明 |
 | --- | --- |
 | **混合侦查与 SPA 测绘** | 并发静态爬取、超大前端 JS Bundle 分析与路由提取、按需 Playwright 只读动态流量捕获、支持导入离线 Burp XML / W3C HAR / JSON 与 Burp MCP 历史。 |
-| **多角色认证与热补录** | 支持表单登录、JSON 登录、Cookie 与 Bearer Token 四类配方，支持无种子场景下基于 OpenAPI/Swagger 契约安全自注册最多 2 个隔离测试身份（受 `--strict-readonly` 约束）；支持中途 `parallax auth` 热补同源新账号并重开鉴权受阻任务。 |
+| **多角色认证与热补录** | 支持表单登录、JSON 登录、Cookie 与 Bearer Token 四类配方，支持无种子场景下基于 OpenAPI/Swagger 契约或 HTML 表单（`302` 重定向）安全自注册最多 2 个隔离测试身份（受 `--strict-readonly` 约束）；支持中途 `parallax auth` 热补同源新账号并重开鉴权受阻任务。 |
 | **确定性验证原语** | 内置结构保真参数变异、SQLi 布尔/报错/UNION 差分、XSS 浏览器执行证明、XXE 无害内部实体差分、算术与跨端点二阶存储型 SSTI/SQLi 验证、命令注入、文件上传与路径穿越等确定性探测。 |
 | **A/B 双轨证据分流** | 高置信技术漏洞（B 档）自动确认；缺乏公开业务规格的对象/功能级越权（A 档）强制沉淀为双身份对照复核卡，杜绝把正常业务共享误判为高危。 |
 | **断点续跑与方向接力** | 全状态以 `rundir` JSON 文件落盘并经 `fcntl.flock` 互斥；支持 `resume --add-time` 增量追加预算，以及 `parallax hint` 注入测试方向或同源原始 HTTP 抓包。 |
@@ -461,14 +461,13 @@ parallax/
 │   ├── copilot_ingest.py     本地回环 HTTP/CONNECT 伴随代理、Burp MCP 拉取与 HAR 监听
 │   ├── copilot_worker.py     多角色会话自动聚类、影子越权对账与写探针停放调度
 │   ├── resource_graph.py     有状态 Producer->Consumer 资源依赖图与安全自建台账
-│   ├── contracts.py          结构化请求/响应契约与保真变异骨架
+│   ├── contracts.py          结构化请求/响应契约、URL/路径归一化与保真变异骨架
 │   ├── d0_fingerprint.py     无害载体反射与解析上下文指纹
 │   ├── budget.py             统一任务排序键与墙钟预算守卫
 │   ├── checks.py             通用 HTTP 请求与逐字/状态比对原语
 │   ├── dedup.py              跨任务与跨端点发现去重
 │   ├── oob_listener.py       本地带外回调监听（可选对接外部 OAST）
 │   ├── outputs.py            产出规范化与证据指针校验
-│   ├── path_utils.py         URL / 路径归一化纯标准库工具
 │   └── tactical_skills.py    基于协议语义的战术状态提示卡
 ├── mvp/                      单作业执行引擎、工具注册与断言核心
 │   ├── agent.py              工具调用循环、上下文预算与审计落盘

@@ -18,7 +18,7 @@ Parallax is a local, intelligent security workbench designed for **authorized bl
 | Capability | Description |
 | --- | --- |
 | **Hybrid Recon & SPA Mapping** | Concurrent static crawling, large frontend JS bundle analysis & route extraction, on-demand read-only Playwright dynamic traffic capture, plus offline Burp XML / W3C HAR / JSON and Burp MCP history import. |
-| **Multi-Role Auth & Hot Injection** | Supports Form Login, JSON Login, Cookie, and Bearer Token recipes, plus unseeded OpenAPI/Swagger isolated self-bootstrap (`<=2` accounts, governed by `--strict-readonly`); supports mid-run `parallax auth` hot injection and automatically reopens auth-blocked tasks. |
+| **Multi-Role Auth & Hot Injection** | Supports Form Login, JSON Login, Cookie, and Bearer Token recipes, plus unseeded OpenAPI/Swagger or HTML form (`302` redirect) isolated self-bootstrap (`<=2` accounts, governed by `--strict-readonly`); supports mid-run `parallax auth` hot injection and automatically reopens auth-blocked tasks. |
 | **Deterministic Verification Primitives** | Built-in structure-preserving parameter mutation, boolean/error/UNION differential SQLi probing, browser-executed XSS proof, benign internal-entity XXE differential checks, arithmetic & second-order stored SSTI/SQLi verification, command injection, file upload, and path traversal checks. |
 | **Dual-Track (A/B) Evidence Triage** | High-confidence technical vulnerabilities (Track B) are auto-confirmed; object/function-level authorization issues lacking a public business specification (Track A) are routed into dual-identity human review cards, eliminating false highs on legitimate shared data. |
 | **Lossless Resume & Tactical Hints** | Full run state is persisted as JSON artifacts in `rundir` under `fcntl.flock` mutual exclusion; supports incremental budget extension via `resume --add-time` and mid-run direction or same-origin raw HTTP injection via `parallax hint`. |
@@ -461,14 +461,13 @@ parallax/
 │   ├── copilot_ingest.py     Loopback HTTP/CONNECT proxy, Burp MCP poller & HAR watcher
 │   ├── copilot_worker.py     Multi-actor session clustering, shadow AuthZ & write-probe parking
 │   ├── resource_graph.py     Stateful Producer->Consumer dependency graph & safe self-creation
-│   ├── contracts.py          Structured request/response contracts & fidelity-preserving mutation
+│   ├── contracts.py          Structured request/response contracts, URL/path normalization & fidelity-preserving mutation
 │   ├── d0_fingerprint.py     Benign reflection & parsing-context fingerprinting
 │   ├── budget.py             Unified task priority sorting & wall-clock budget guard
 │   ├── checks.py             Common HTTP request & verbatim/status comparison primitives
 │   ├── dedup.py              Cross-task and cross-endpoint finding deduplication
 │   ├── oob_listener.py       Local OOB callback listener (optional external OAST bridge)
 │   ├── outputs.py            Output normalization & evidence pointer verification
-│   ├── path_utils.py         Standard-library URL/path normalization utilities
 │   └── tactical_skills.py    Protocol-semantic tactical hint cards
 ├── mvp/                      Single-job execution engine, tool registry & assertion core
 │   ├── agent.py              Tool-calling loop, context budgeting, audit logging

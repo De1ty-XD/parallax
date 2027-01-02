@@ -1,77 +1,60 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""工具层与安全边界。
-
-规则：subprocess 一律传数组且 shell=False；参数按 sink 白名单校验；目标一律经作用域守卫检查。
-"""
-import copy
-import json
-import os
-import re
-import subprocess
-import sys
-import threading
-import urllib.parse
+"""工具层与安全边界：subprocess 数组传参且 shell=False；参数按 sink 白名单校验；目标一律经作用域守卫检查。"""
+import copy, json, os, re, subprocess, sys, threading, urllib.parse
 from contextlib import contextmanager
-
-import requests
-import rate_breaker as _rate_breaker
 
 import guard as _guard
 import parsers
+import rate_breaker as _rate_breaker
+import requests
 
-# 作用域守卫
-SCOPE_HOSTS: set[str] = set()          # 由 run.py 在作业开始时注入
-SCOPE_PORTS: set[int] = set()          # 空集表示不限制端口
-SCOPE_WILDCARD: bool = False           # 子域通配开关（默认关闭）
+SCOPE_HOSTS: set[str] = set()
+SCOPE_PORTS: set[int] = set()
+SCOPE_WILDCARD: bool = False
+SELF_SERVICE_PORTS: set[int] = {11434, 11435}
+
+_SESSIONS: dict[tuple[object, str, str], "requests.Session"] = {}
+_SESSION_LOCK, _PROXY_LOCK = threading.RLock(), threading.RLock()
+_IDENTITY_LOCAL, _VERIFY_SCRIPT_LOCAL, _TASK_POLICY_LOCAL, _EVIDENCE_LOCAL = (threading.local() for _ in range(4))
+_ACTIVE_PROXY_URL: str | None = None
+_STRICT_READONLY_GLOBAL: bool = False
+_canonical_origin = _guard._canonical_origin
+
+_CSRF_COOKIE_NAMES = frozenset({"xsrf-token", "x-csrf-token", "csrftoken", "csrf_token", "_csrf", "csrfmiddlewaretoken", "xsrftoken", "__csrf"})
+_CSRF_HEADER_NAMES = frozenset({"x-csrf-token", "x-xsrf-token", "x-csrftoken", "csrf-token", "xsrf-token"})
+_CSRF_FIELD_NAMES = frozenset({"csrfmiddlewaretoken", "_csrf", "csrf_token", "csrf", "xsrftoken", "xsrf_token", "authenticity_token", "__requestverificationtoken"})
+_AUTH_HDR_KEYS = frozenset({"authorization", "cookie", "x-api-key", "x-auth-token", "x-access-token"})
+_CROSS_ORIGIN_STRIP_HDRS = _AUTH_HDR_KEYS | frozenset({"proxy-authorization", "x-csrf-token"}) | _CSRF_HEADER_NAMES
+_CSRF_META_RE = re.compile(
+    r"""<meta\b[^>]*\bname\s*=\s*['"](?:csrf-token|csrf_token|_csrf|xsrf-token)['"][^>]*\bcontent\s*=\s*['"]([^'"]{8,512})['"]"""
+    r"""|<meta\b[^>]*\bcontent\s*=\s*['"]([^'"]{8,512})['"][^>]*\bname\s*=\s*['"](?:csrf-token|csrf_token|_csrf|xsrf-token)['"]""", re.I,
+)
+_CSRF_INPUT_RE = re.compile(
+    r"""<input\b[^>]*\bname\s*=\s*['"]((?:csrfmiddlewaretoken|_csrf|csrf_token|csrf|xsrftoken|authenticity_token|__RequestVerificationToken))['"][^>]*\bvalue\s*=\s*['"]([^'"]{8,512})['"]"""
+    r"""|<input\b[^>]*\bvalue\s*=\s*['"]([^'"]{8,512})['"][^>]*\bname\s*=\s*['"]((?:csrfmiddlewaretoken|_csrf|csrf_token|csrf|xsrftoken|authenticity_token|__RequestVerificationToken))['"]""", re.I,
+)
+_HEADER_NAME_RE = re.compile(r"^[A-Za-z0-9!#$%&'*+.^_`|~-]{1,60}$")
+_XML_BODY_TAG_RE = re.compile(r"^<[A-Za-z_][\w:.-]*(?:\s|>|/)")
+
+
+class OutOfScope(Exception):
+    pass
+
+
+class BadArg(Exception):
+    pass
 
 
 def get_scope_wildcard() -> bool:
-    """返回本次作业的作用域是否启用子域通配。"""
     return SCOPE_WILDCARD
 
 
 def _wildcard_match(host: str, patterns) -> bool:
-    """委托 _guard._wildcard_host_match 校验 *.suffix 域名边界。"""
     return bool(host) and _guard._wildcard_host_match(host.lower(), patterns or ())
-
-# 模型推理与向量服务端口：任何作用域下禁止访问
-SELF_SERVICE_PORTS: set[int] = {11434, 11435}
-
-# 按 (线程上下文, origin, 账号) 隔离复用 requests.Session，每跳仍过作用域守卫
-_SESSIONS: dict[tuple[object, str, str], "requests.Session"] = {}
-_SESSION_LOCK = threading.RLock()
-_IDENTITY_LOCAL = threading.local()
-_VERIFY_SCRIPT_LOCAL = threading.local()
-_TASK_POLICY_LOCAL = threading.local()
-_PROXY_LOCK = threading.RLock()
-_ACTIVE_PROXY_URL: str | None = None
-
-_CSRF_COOKIE_NAMES = frozenset({
-    "xsrf-token", "x-csrf-token", "csrftoken", "csrf_token", "_csrf",
-    "csrfmiddlewaretoken", "xsrftoken", "__csrf",
-})
-_CSRF_HEADER_NAMES = frozenset({
-    "x-csrf-token", "x-xsrf-token", "x-csrftoken", "csrf-token", "xsrf-token",
-})
-_CSRF_FIELD_NAMES = frozenset({
-    "csrfmiddlewaretoken", "_csrf", "csrf_token", "csrf", "xsrftoken",
-    "xsrf_token", "authenticity_token", "__requestverificationtoken",
-})
-_CSRF_META_RE = re.compile(
-    r"""<meta\b[^>]*\bname\s*=\s*['"](?:csrf-token|csrf_token|_csrf|xsrf-token)['"][^>]*\bcontent\s*=\s*['"]([^'"]{8,512})['"]"""
-    r"""|<meta\b[^>]*\bcontent\s*=\s*['"]([^'"]{8,512})['"][^>]*\bname\s*=\s*['"](?:csrf-token|csrf_token|_csrf|xsrf-token)['"]""",
-    re.I,
-)
-_CSRF_INPUT_RE = re.compile(
-    r"""<input\b[^>]*\bname\s*=\s*['"]((?:csrfmiddlewaretoken|_csrf|csrf_token|csrf|xsrftoken|authenticity_token|__RequestVerificationToken))['"][^>]*\bvalue\s*=\s*['"]([^'"]{8,512})['"]"""
-    r"""|<input\b[^>]*\bvalue\s*=\s*['"]([^'"]{8,512})['"][^>]*\bname\s*=\s*['"]((?:csrfmiddlewaretoken|_csrf|csrf_token|csrf|xsrftoken|authenticity_token|__RequestVerificationToken))['"]""",
-    re.I,
-)
 
 
 def set_task_attack(attack) -> str | None:
-    """设置当前线程任务的 attack 类型（用于排除 attack=csrf 的自动 CSRF 跟随），返回前值。"""
     prev = getattr(_TASK_POLICY_LOCAL, "attack", None)
     _TASK_POLICY_LOCAL.attack = str(attack or "").strip().lower()
     return prev
@@ -79,6 +62,17 @@ def set_task_attack(attack) -> str | None:
 
 def get_task_attack() -> str:
     return str(getattr(_TASK_POLICY_LOCAL, "attack", "") or "").strip().lower()
+
+
+def set_strict_readonly(enabled: bool) -> bool:
+    global _STRICT_READONLY_GLOBAL
+    prev = bool(_STRICT_READONLY_GLOBAL or getattr(_TASK_POLICY_LOCAL, "strict_readonly", False))
+    _STRICT_READONLY_GLOBAL = _TASK_POLICY_LOCAL.strict_readonly = bool(enabled)
+    return prev
+
+
+def is_strict_readonly() -> bool:
+    return bool(_STRICT_READONLY_GLOBAL or getattr(_TASK_POLICY_LOCAL, "strict_readonly", False))
 
 
 def auto_csrf_follow_enabled() -> bool:
@@ -89,212 +83,163 @@ def auto_auth_refresh_enabled() -> bool:
     return os.environ.get("FX_AUTH_AUTO_REFRESH", "1").strip() != "0"
 
 
+def http_auto_form_ct_enabled() -> bool:
+    return os.environ.get("FX_HTTP_AUTO_FORM_CT", "1").strip() != "0"
+
+
+def http_redirect_ephemeral_cookies_enabled() -> bool:
+    return os.environ.get("FX_HTTP_REDIRECT_EPHEMERAL_COOKIES", "1").strip() != "0"
+
+
 def _auth_module_obj():
     return sys.modules.get("auth") or sys.modules.get("pipeline.auth")
+
+
+def normalize_url(target: str) -> str:
+    return target if "://" in target else "http://" + target
+
+
+def _host_of(target: str) -> str:
+    return (urllib.parse.urlparse(normalize_url(target)).hostname or "").lower()
+
+
+def _port_of(target: str):
+    u = urllib.parse.urlparse(normalize_url(target))
+    return u.port or {"http": 80, "https": 443}.get((u.scheme or "").lower())
+
+
+def check_scope(target: str) -> str:
+    h = _host_of(target)
+    if not h:
+        raise OutOfScope(f"无法解析主机: {target}")
+    p = _port_of(target)
+    ok, reason = _guard.check_scope_host_port(
+        h, p, scope_hosts=SCOPE_HOSTS, scope_ports=(SCOPE_PORTS if (SCOPE_PORTS and p is not None) else None),
+        wildcard=SCOPE_WILDCARD, self_service_ports=SELF_SERVICE_PORTS,
+    )
+    if ok:
+        return h
+    if reason == "self_service_port_blocked":
+        raise OutOfScope(f"目标 {h}:{p} 是模型自身服务端口，禁止作为作业目标（保留端口: {sorted(SELF_SERVICE_PORTS)}）")
+    if SCOPE_PORTS and p is not None and p not in SCOPE_PORTS and (h in SCOPE_HOSTS or (SCOPE_WILDCARD and _wildcard_match(h, SCOPE_HOSTS))):
+        raise OutOfScope(f"目标端口 {p} 不在授权范围内（SCOPE_PORTS: {sorted(SCOPE_PORTS)}）")
+    raise OutOfScope(f"目标 {h} 不在授权范围内（SCOPE: {sorted(SCOPE_HOSTS)}" + ("，通配已开启" if SCOPE_WILDCARD else "") + "）")
+
+
+def _iter_matching_cookies(jar, url: str):
+    if not jar or not url:
+        return
+    try:
+        parts = urllib.parse.urlsplit(normalize_url(url))
+        host, path, is_secure = (parts.hostname or "").lower(), (parts.path or "/"), (parts.scheme.lower() == "https")
+    except ValueError:
+        return
+    for cookie in jar:
+        try:
+            dom = (cookie.domain or "").lstrip(".").lower()
+            if (not dom or not host or host == dom or host.endswith("." + dom)) and path.startswith(cookie.path or "/") and (not getattr(cookie, "secure", False) or is_secure):
+                yield cookie
+        except Exception:                                         # noqa: BLE001
+            continue
 
 
 def _csrf_value_clean(val) -> str:
     if not isinstance(val, str):
         return ""
     v = val.strip().strip("\"'")
-    if not v or v == "<redacted>" or len(v) > 1024:
-        return ""
-    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in v):
-        return ""
-    return v
+    return "" if (not v or v == "<redacted>" or len(v) > 1024 or any(ord(c) < 0x20 or ord(c) == 0x7F for c in v)) else v
 
 
 def _csrf_from_cookie_jar(jar, url: str):
-    if jar is None:
-        return None
-    try:
-        parts = urllib.parse.urlsplit(url or "")
-        host = (parts.hostname or "").lower()
-        path = parts.path or "/"
-        is_secure = (parts.scheme or "").lower() == "https"
-    except ValueError:
-        return None
-    for cookie in jar:
-        try:
-            cname = str(cookie.name or "").strip()
-            if cname.lower() not in _CSRF_COOKIE_NAMES:
-                continue
-            dom = (cookie.domain or "").lstrip(".").lower()
-            if dom and host and not (host == dom or host.endswith("." + dom)):
-                continue
-            cpath = cookie.path or "/"
-            if not path.startswith(cpath):
-                continue
-            if cookie.secure and not is_secure:
-                continue
-            val = _csrf_value_clean(cookie.value)
-            if val:
-                return {"value": val, "source": "cookie", "name": cname, "field": ""}
-        except Exception:                                         # noqa: BLE001
-            continue
+    for cookie in _iter_matching_cookies(jar, url):
+        cname = str(cookie.name or "").strip()
+        if cname.lower() in _CSRF_COOKIE_NAMES and (val := _csrf_value_clean(cookie.value)):
+            return {"value": val, "source": "cookie", "name": cname, "field": ""}
     return None
 
 
-def _extract_csrf_from_response(resp, url: str):
+def _extract_csrf_from_response(resp, _url: str):
     if resp is None:
         return None
     headers = getattr(resp, "headers", None)
     if headers is not None and hasattr(headers, "items"):
         for hk, hv in headers.items():
-            hl = str(hk or "").strip().lower()
-            if hl in _CSRF_HEADER_NAMES:
-                val = _csrf_value_clean(hv)
-                if val:
-                    return {"value": val, "source": "header", "name": str(hk), "field": ""}
+            if str(hk or "").strip().lower() in _CSRF_HEADER_NAMES and (val := _csrf_value_clean(hv)):
+                return {"value": val, "source": "header", "name": str(hk), "field": ""}
     try:
         ctype = str((headers or {}).get("content-type") or "").lower()
-    except Exception:                                             # noqa: BLE001
-        ctype = ""
-    if "html" not in ctype and "text" not in ctype:
-        return None
-    raw_cl = None
-    try:
         raw_cl = headers.get("content-length") if headers is not None else None
+        if ("html" not in ctype and "text" not in ctype) or (raw_cl is not None and int(raw_cl) > 262144):
+            return None
     except Exception:                                             # noqa: BLE001
-        raw_cl = None
-    if raw_cl is not None:
-        try:
-            if int(raw_cl) > 262144:
-                return None
-        except (TypeError, ValueError):
-            pass
+        pass
     try:
         text = (getattr(resp, "text", "") or "")[:262144]
     except Exception:                                             # noqa: BLE001
         return None
     if not text:
         return None
-    m = _CSRF_META_RE.search(text)
-    if m:
-        val = _csrf_value_clean(next((g for g in m.groups() if g), ""))
-        if val:
-            return {"value": val, "source": "meta", "name": "csrf-token", "field": ""}
-    m = _CSRF_INPUT_RE.search(text)
-    if m:
-        if m.group(1) and m.group(2):
-            fld, val = m.group(1), m.group(2)
-        else:
-            fld, val = m.group(4), m.group(3)
-        val = _csrf_value_clean(val)
-        if val:
+    if (m := _CSRF_META_RE.search(text)) and (val := _csrf_value_clean(next((g for g in m.groups() if g), ""))):
+        return {"value": val, "source": "meta", "name": "csrf-token", "field": ""}
+    if (m := _CSRF_INPUT_RE.search(text)):
+        fld, raw_v = (m.group(1), m.group(2)) if (m.group(1) and m.group(2)) else (m.group(4), m.group(3))
+        if (val := _csrf_value_clean(raw_v)):
             return {"value": val, "source": "form", "name": fld, "field": fld}
     return None
 
 
 def _csrf_for_write(material, client, url: str):
     req_origin = _canonical_origin(normalize_url(url))
-    mat_origin = (
-        _canonical_origin(material.get("origin") or "")
-        if isinstance(material, dict) and material.get("origin")
-        else ""
-    )
+    mat_origin = _canonical_origin(material.get("origin") or "") if isinstance(material, dict) and material.get("origin") else ""
     if mat_origin and req_origin and mat_origin != req_origin:
         return None
-    cookie_tok = _csrf_from_cookie_jar(getattr(client, "cookies", None), url)
-    if cookie_tok:
+    if (cookie_tok := _csrf_from_cookie_jar(getattr(client, "cookies", None), url)):
         return cookie_tok
     cached = material.get("csrf_token") if isinstance(material, dict) else None
     if isinstance(cached, dict) and cached.get("value"):
-        cached_origin = _canonical_origin(str(cached.get("origin") or "")) if cached.get("origin") else ""
-        if req_origin and ((cached_origin and cached_origin == req_origin) or (not cached_origin and mat_origin == req_origin)):
-            val = _csrf_value_clean(cached.get("value"))
-            if val:
-                return {
-                    "value": val,
-                    "source": str(cached.get("source") or "material"),
-                    "name": str(cached.get("name") or "csrf"),
-                    "field": str(cached.get("field") or ""),
-                }
+        c_orig = _canonical_origin(str(cached.get("origin") or "")) if cached.get("origin") else ""
+        if req_origin and ((c_orig and c_orig == req_origin) or (not c_orig and mat_origin == req_origin)) and (val := _csrf_value_clean(cached.get("value"))):
+            return {"value": val, "source": str(cached.get("source") or "material"), "name": str(cached.get("name") or "csrf"), "field": str(cached.get("field") or "")}
     return None
 
 
 def _apply_auto_csrf(material, client, url: str, method: str, headers: dict, kwargs: dict):
-    """非 csrf 写任务自动跟随同源标准反 CSRF 令牌（请求头优先，表单附带默认字段）。"""
-    if not auto_csrf_follow_enabled():
+    if not auto_csrf_follow_enabled() or str(method or "").upper() not in ("POST", "PUT", "PATCH", "DELETE"):
         return headers, kwargs
-    if str(method or "").upper() not in ("POST", "PUT", "PATCH", "DELETE"):
+    if get_task_attack() == "csrf" or not isinstance(material, dict) or material.get("auto_csrf_follow") is False:
         return headers, kwargs
-    if get_task_attack() == "csrf":
+    req_origin, mat_origin = _canonical_origin(normalize_url(url)), (_canonical_origin(material.get("origin") or "") if material.get("origin") else "")
+    if (mat_origin and req_origin and mat_origin != req_origin) or not (tok := _csrf_for_write(material, client, url)):
         return headers, kwargs
-    if not isinstance(material, dict) or material.get("auto_csrf_follow") is False:
-        return headers, kwargs
-    req_origin = _canonical_origin(normalize_url(url))
-    mat_origin = _canonical_origin(material.get("origin") or "") if material.get("origin") else ""
-    if mat_origin and req_origin and mat_origin != req_origin:
-        return headers, kwargs
-    tok = _csrf_for_write(material, client, url)
-    if not tok:
-        return headers, kwargs
-    token_val = tok["value"]
-    all_hdr_low = {str(k).lower() for k in (headers or {})}
-    client_hdr_low = {str(k).lower() for k in (getattr(client, "headers", None) or {})}
-    if not (all_hdr_low & (_CSRF_HEADER_NAMES | {"x-csrftoken"})) and not (
-        client_hdr_low & (_CSRF_HEADER_NAMES | {"x-csrftoken"})
-    ):
-        headers = dict(headers or {})
-        headers["X-CSRF-Token"] = token_val
+    token_val, hdr_keys = tok["value"], (_CSRF_HEADER_NAMES | {"x-csrftoken"})
+    if not ({str(k).lower() for k in (headers or {})} & hdr_keys) and not ({str(k).lower() for k in (getattr(client, "headers", None) or {})} & hdr_keys):
+        headers = {**(headers or {}), "X-CSRF-Token": token_val}
         if "xsrf" in str(tok.get("name") or "").lower() or "xsrf" in str(tok.get("field") or "").lower():
             headers.setdefault("X-XSRF-TOKEN", token_val)
     if kwargs.get("json") is not None:
         return headers, kwargs
-    ct = ""
-    for k, v in {**(getattr(client, "headers", None) or {}), **(headers or {})}.items():
-        if str(k).lower() == "content-type":
-            ct = str(v).lower()
+    ct = next((str(v).lower() for k, v in {**(getattr(client, "headers", None) or {}), **(headers or {})}.items() if str(k).lower() == "content-type"), "")
     data = kwargs.get("data")
-    is_urlencoded_str = (
-        isinstance(data, str)
-        and "=" in data
-        and "multipart/form-data" not in ct
-        and "json" not in ct
-        and "xml" not in ct
-        and not data.lstrip().startswith(("--", "{", "[", "<"))
-    )
-    is_form = bool(
-        "x-www-form-urlencoded" in ct
-        or ("multipart/form-data" in ct and not isinstance(data, (str, bytes, bytearray)))
-        or isinstance(data, dict)
-        or isinstance(data, (list, tuple))
-        or is_urlencoded_str
-    )
-    if not is_form:
+    is_urlenc = isinstance(data, str) and "=" in data and all(x not in ct for x in ("multipart/form-data", "json", "xml")) and not data.lstrip().startswith(("--", "{", "[", "<"))
+    if not ("x-www-form-urlencoded" in ct or ("multipart/form-data" in ct and not isinstance(data, (str, bytes, bytearray))) or isinstance(data, (dict, list, tuple)) or is_urlenc):
         return headers, kwargs
     raw_field = str(tok.get("field") or "").strip()
     field = raw_field if raw_field.lower() in _CSRF_FIELD_NAMES else "csrfmiddlewaretoken"
     kwargs = dict(kwargs)
-    if isinstance(data, dict):
-        if not any(str(k).lower() in _CSRF_FIELD_NAMES for k in data):
-            data2 = dict(data)
-            data2.setdefault(field, token_val)
-            kwargs["data"] = data2
-    elif isinstance(data, (list, tuple)):
-        if not any(
-            isinstance(it, (list, tuple)) and len(it) == 2 and str(it[0]).lower() in _CSRF_FIELD_NAMES
-            for it in data
-        ):
-            items = list(data)
-            items.append((field, token_val))
-            kwargs["data"] = items
-    elif is_urlencoded_str and data.strip():
+    if isinstance(data, dict) and not any(str(k).lower() in _CSRF_FIELD_NAMES for k in data):
+        kwargs["data"] = {**data, field: token_val}
+    elif isinstance(data, (list, tuple)) and not any(isinstance(it, (list, tuple)) and len(it) == 2 and str(it[0]).lower() in _CSRF_FIELD_NAMES for it in data):
+        kwargs["data"] = [*data, (field, token_val)]
+    elif is_urlenc and data.strip():
         pairs = urllib.parse.parse_qsl(data, keep_blank_values=True)
         if not any(str(k).lower() in _CSRF_FIELD_NAMES for k, _ in pairs):
-            pairs.append((field, token_val))
-            kwargs["data"] = urllib.parse.urlencode(pairs, doseq=True)
-    elif data is None and (
-        "x-www-form-urlencoded" in ct
-        or ("multipart/form-data" in ct and "boundary=" not in ct)
-    ):
+            kwargs["data"] = urllib.parse.urlencode([*pairs, (field, token_val)], doseq=True)
+    elif data is None and ("x-www-form-urlencoded" in ct or ("multipart/form-data" in ct and "boundary=" not in ct)):
         kwargs["data"] = {field: token_val}
     return headers, kwargs
 
 
 def _refresh_material_from_session(material: dict, fresh_session: dict, origin: str) -> bool:
-    """将 auth.login 返回的新会话刷新到当前进程内身份材料。"""
     auth_mod = _auth_module_obj()
     if not isinstance(material, dict) or not isinstance(fresh_session, dict) or not auth_mod:
         return False
@@ -302,78 +247,48 @@ def _refresh_material_from_session(material: dict, fresh_session: dict, origin: 
         new_headers, new_cookies = auth_mod.materialise(fresh_session)
     except Exception:                                             # noqa: BLE001
         return False
-    material["headers"] = dict(new_headers or {})
-    material["cookies"] = list(new_cookies or [])
+    material.update(headers=dict(new_headers or {}), cookies=list(new_cookies or []), origin=origin or material.get("origin"), verified=True)
     if isinstance(fresh_session.get("bearer"), str):
-        material["bearer"] = fresh_session.get("bearer")
+        material["bearer"] = fresh_session["bearer"]
     if isinstance(fresh_session.get("login"), dict):
         material["login"] = copy.deepcopy(fresh_session["login"])
-    material["origin"] = origin or material.get("origin")
-    material["verified"] = True
     return True
 
 
 def _caller_overrides_identity_auth(caller_hdrs, caller_kwargs, material) -> bool:
-    """判断调用方是否显式传入了覆盖当前身份的凭据头、Cookie 或 auth。"""
     if isinstance(caller_kwargs, dict) and (caller_kwargs.get("cookies") or caller_kwargs.get("auth")):
         return True
     if not isinstance(caller_hdrs, dict) or not caller_hdrs:
         return False
-    mat_auth = None
-    if isinstance(material, dict) and isinstance(material.get("headers"), dict):
-        for hk, hv in material["headers"].items():
-            if isinstance(hk, str) and hk.strip().lower() == "authorization" and hv is not None:
-                mat_auth = str(hv).strip()
-                break
+    mat_auth = next(
+        (str(hv).strip() for hk, hv in (material.get("headers") or {}).items() if isinstance(hk, str) and hk.strip().lower() == "authorization" and hv is not None),
+        None,
+    ) if isinstance(material, dict) and isinstance(material.get("headers"), dict) else None
     for k, v in caller_hdrs.items():
-        if not isinstance(k, str):
-            continue
-        kl = k.strip().lower()
-        if kl in ("cookie", "proxy-authorization") and v is not None and str(v).strip():
-            return True
-        if kl == "authorization" and v is not None:
-            vs = str(v).strip()
-            if not vs:
-                continue
-            if not mat_auth or vs != mat_auth:
+        if isinstance(k, str) and v is not None and (vs := str(v).strip()):
+            kl = k.strip().lower()
+            if kl in ("cookie", "proxy-authorization") or (kl == "authorization" and (not mat_auth or vs != mat_auth)):
                 return True
     return False
 
 
-def _maybe_observe_auth_response(
-    context, identity, material, url: str, response, *, anonymous, pinned, isolated,
-    request_payload=None, is_credential_probe: bool = False,
-):
-    """调用 auth.observe_identity_response 并在续期成功时刷新当前线程会话材料。"""
-    if not auto_auth_refresh_enabled() or is_credential_probe:
-        return None
-    if anonymous or pinned or isolated or identity in (None, "", "anonymous"):
-        return None
-    if not isinstance(material, dict):
+def _maybe_observe_auth_response(_context, identity, material, url: str, response, *, anonymous, pinned, isolated, request_payload=None, is_credential_probe: bool = False):
+    if not auto_auth_refresh_enabled() or is_credential_probe or anonymous or pinned or isolated or identity in (None, "", "anonymous") or not isinstance(material, dict):
         return None
     login_cfg = material.get("login") if isinstance(material.get("login"), dict) else {}
-    has_login = bool(login_cfg.get("url"))
-    if not has_login and not (
-        material.get("rundir") and material.get("verified") is not False
-    ):
-        return None
-    if material.get("verified") is False or material.get("auto_refresh") is False:
+    if (not login_cfg.get("url") and not (material.get("rundir") and material.get("verified") is not False)) or material.get("verified") is False or material.get("auto_refresh") is False:
         return None
     auth_mod = _auth_module_obj()
     if not auth_mod or not hasattr(auth_mod, "observe_identity_response"):
         return None
     norm_req_url = normalize_url(url)
-    origin = _canonical_origin(norm_req_url)
-    if not origin:
-        return None
-    mat_origin = _canonical_origin(material.get("origin") or "") if material.get("origin") else ""
-    if mat_origin and mat_origin != origin:
+    origin, mat_origin = _canonical_origin(norm_req_url), (_canonical_origin(material.get("origin") or "") if material.get("origin") else "")
+    if not origin or (mat_origin and mat_origin != origin):
         return None
     try:
         res = auth_mod.observe_identity_response(
-            origin, identity, getattr(response, "status_code", None),
-            material=material, rundir=material.get("rundir"),
-            request_url=norm_req_url, request_payload=request_payload,
+            origin, identity, getattr(response, "status_code", None), material=material,
+            rundir=material.get("rundir"), request_url=norm_req_url, request_payload=request_payload,
         )
     except Exception:                                             # noqa: BLE001
         return None
@@ -381,28 +296,23 @@ def _maybe_observe_auth_response(
         return None
     if not _refresh_material_from_session(material, res["session"], origin):
         return None
-    if "csrf_token" in material:
-        material.pop("csrf_token", None)
+    material.pop("csrf_token", None)
     return res
 
 
 def set_active_proxy(proxy_url: str | None) -> None:
-    """设置或清除运行时全局上游代理 URL（默认 None）。"""
     global _ACTIVE_PROXY_URL
-    val = str(proxy_url).strip() if isinstance(proxy_url, str) and proxy_url.strip() else None
     with _PROXY_LOCK:
-        _ACTIVE_PROXY_URL = val
+        _ACTIVE_PROXY_URL = str(proxy_url).strip() if isinstance(proxy_url, str) and proxy_url.strip() else None
 
 
 def get_active_proxy() -> str | None:
-    """读取当前激活的运行时上游代理 URL（默认 None）。"""
     with _PROXY_LOCK:
         return _ACTIVE_PROXY_URL
 
 
 def _apply_active_proxy(client: "requests.Session") -> None:
-    px = get_active_proxy()
-    if px:
+    if (px := get_active_proxy()):
         client.proxies = {"http": px, "https": px}
         setattr(client, "_parallax_proxy_injected", True)
     elif getattr(client, "_parallax_proxy_injected", False):
@@ -411,43 +321,25 @@ def _apply_active_proxy(client: "requests.Session") -> None:
 
 
 def set_verify_script_context(
-    *,
-    authorized: bool,
-    oob_endpoint=None,
-    target_origin: str = "",
-    rundir=None,
-    profile: str = "blackbox",
-    flag_regex=None,
-    audit_log_path=None,
-    task_method: str | None = None,
-    write_gate_error: str | None = None,
-    allow_state_probe: bool | None = None,
-    focus_extraction: bool = False,
-    max_requests: int | None = None,
+    *, authorized: bool, oob_endpoint=None, target_origin: str = "", rundir=None, profile: str = "blackbox",
+    flag_regex=None, audit_log_path=None, task_method: str | None = None, write_gate_error: str | None = None,
+    allow_state_probe: bool | None = None, focus_extraction: bool = False, max_requests: int | None = None,
 ):
-    """设置当前线程的受控验证脚本执行上下文。"""
     _VERIFY_SCRIPT_LOCAL.ctx = {
         "authorized": bool(authorized),
         "oob_endpoint": tuple(oob_endpoint) if isinstance(oob_endpoint, (tuple, list)) and len(oob_endpoint) == 2 else None,
-        "target_origin": str(target_origin or ""),
-        "rundir": str(rundir) if rundir else None,
-        "profile": parsers.normalize_profile(profile),
-        "flag_regex": str(flag_regex) if flag_regex else None,
+        "target_origin": str(target_origin or ""), "rundir": str(rundir) if rundir else None,
+        "profile": parsers.normalize_profile(profile), "flag_regex": str(flag_regex) if flag_regex else None,
         "audit_log_path": str(audit_log_path) if audit_log_path else None,
         "task_method": str(task_method).strip().upper() if task_method else None,
         "write_gate_error": str(write_gate_error).strip() if write_gate_error else None,
         "allow_state_probe": None if allow_state_probe is None else bool(allow_state_probe),
         "focus_extraction": bool(focus_extraction),
-        "max_requests": (
-            int(max_requests)
-            if isinstance(max_requests, int) and not isinstance(max_requests, bool)
-            else None
-        ),
+        "max_requests": int(max_requests) if isinstance(max_requests, int) and not isinstance(max_requests, bool) else None,
     }
 
 
 def clear_verify_script_context():
-    """清空当前线程的验证脚本执行上下文并递增撤销代数，阻止外层 with 退出时回填。"""
     _VERIFY_SCRIPT_LOCAL.revoked_gen = int(getattr(_VERIFY_SCRIPT_LOCAL, "revoked_gen", 0)) + 1
     if hasattr(_VERIFY_SCRIPT_LOCAL, "ctx"):
         delattr(_VERIFY_SCRIPT_LOCAL, "ctx")
@@ -455,15 +347,13 @@ def clear_verify_script_context():
 
 @contextmanager
 def verify_script_context(**kwargs):
-    """线程局部验证脚本上下文管理器，退出时按撤销代数恢复或清空。"""
     prev = getattr(_VERIFY_SCRIPT_LOCAL, "ctx", None)
     set_verify_script_context(**kwargs)
-    entry_revoked_gen = int(getattr(_VERIFY_SCRIPT_LOCAL, "revoked_gen", 0))
+    entry_gen = int(getattr(_VERIFY_SCRIPT_LOCAL, "revoked_gen", 0))
     try:
         yield
     finally:
-        cur_revoked_gen = int(getattr(_VERIFY_SCRIPT_LOCAL, "revoked_gen", 0))
-        if cur_revoked_gen != entry_revoked_gen or prev is None:
+        if int(getattr(_VERIFY_SCRIPT_LOCAL, "revoked_gen", 0)) != entry_gen or prev is None:
             if hasattr(_VERIFY_SCRIPT_LOCAL, "ctx"):
                 delattr(_VERIFY_SCRIPT_LOCAL, "ctx")
         else:
@@ -473,8 +363,7 @@ def verify_script_context(**kwargs):
 class _IdentityState:
     def __init__(self):
         self.owner = object()
-        self.active_identity = "anonymous"
-        self.last_used = "anonymous"
+        self.active_identity = self.last_used = "anonymous"
         self.material = {}
         self.omit_attachment_body = False
 
@@ -486,7 +375,6 @@ def _identity_state():
 
 
 def set_omit_attachment_body(enabled: bool) -> bool:
-    """设置当前线程的附件明文省略开关并返回旧值。"""
     context = _identity_state()
     prev = bool(getattr(context, "omit_attachment_body", False))
     context.omit_attachment_body = bool(enabled)
@@ -494,25 +382,18 @@ def set_omit_attachment_body(enabled: bool) -> bool:
 
 
 def __getattr__(name):
-    # 模块内部须显式读取线程上下文，避免走全局名称查找。
-    fields = {"_ACTIVE_IDENTITY": "active_identity",
-              "_LAST_IDENTITY_USED": "last_used", "_IDENTITY_MATERIAL": "material"}
+    fields = {"_ACTIVE_IDENTITY": "active_identity", "_LAST_IDENTITY_USED": "last_used", "_IDENTITY_MATERIAL": "material"}
     if name in fields:
         return getattr(_identity_state(), fields[name])
     raise AttributeError("module %r has no attribute %r" % (__name__, name))
 
 
 def identity_snapshot():
-    """返回调用线程的当前账号与最后一次实际使用的账号。"""
     context = _identity_state()
     return context.active_identity, context.last_used
 
 
-_canonical_origin = _guard._canonical_origin
-
-
 def _session_for(url: str, identity_id="anonymous"):
-    """按规范化 origin 与账号隔离 cookie jar，避免同站多账号串用。"""
     norm_u = normalize_url(url)
     origin = _canonical_origin(norm_u)
     if not origin:
@@ -524,25 +405,20 @@ def _session_for(url: str, identity_id="anonymous"):
         s = _SESSIONS.get(key)
         if s is None:
             s = requests.Session()
-            # 不做浏览器指纹伪装。
             s.headers.update({"User-Agent": "PARALLAX/1.1 (+authorized-security-test)"})
             material = context.material.get(identity_id) or {}
             if material and "origin" not in material:
                 material["origin"] = origin
-            mat_origin = _canonical_origin(material.get("origin") or "") if material.get("origin") else origin
-            if mat_origin == origin:
+            if (_canonical_origin(material.get("origin") or "") if material.get("origin") else origin) == origin:
                 s.headers.update(material.get("headers") or {})
                 for cookie in material.get("cookies") or []:
                     s.cookies.set_cookie(requests.cookies.create_cookie(**cookie))
-            _apply_active_proxy(s)
             _SESSIONS[key] = s
-        else:
-            _apply_active_proxy(s)
+        _apply_active_proxy(s)
         return s
 
 
 def set_identity(identity_id, *, sessions=None):
-    """仅为调用线程选择账号，并导入其认证材料。"""
     if not isinstance(identity_id, str) or not identity_id:
         raise ValueError("identity_id must be a non-empty string")
     context = _identity_state()
@@ -553,18 +429,15 @@ def set_identity(identity_id, *, sessions=None):
                     session.close()
                     del _SESSIONS[key]
         context.material.update(copy.deepcopy(sessions))
-    context.active_identity = identity_id
-    context.last_used = identity_id
+    context.active_identity = context.last_used = identity_id
 
 
 def clear_identity():
-    """仅清空调用线程的身份、认证材料与会话。"""
     reset_sessions()
     clear_verify_script_context()
 
 
 def reset_sessions():
-    """清空调用线程的会话，避免跨目标或跨作用域串用 Cookie。"""
     context = _identity_state()
     with _SESSION_LOCK:
         for key, session in list(_SESSIONS.items()):
@@ -578,409 +451,225 @@ def reset_sessions():
     context.active_identity = context.last_used = "anonymous"
 
 
-def session_snapshot():
-    """汇总各线程会话 Cookie 并保留账号归属。"""
-    out = {}
-    with _SESSION_LOCK:
-        for (_, origin, identity_id), sess in _SESSIONS.items():
-            try:
-                items = [{"name": c.name, "value": "<redacted>", "domain": c.domain,
-                          "path": c.path, "secure": bool(c.secure),
-                          "identity_id": identity_id}
-                         for c in sess.cookies]
-            except Exception:                                     # noqa: BLE001
-                items = []
-            if items:
-                out.setdefault("%s 身份=%s" % (origin, identity_id), []).extend(items)
-    return out
-
-
 def _auth_fingerprint(headers, client, url):
-    """记录本次请求实际携带的凭据形状（仅 bool、计数与 scheme，不记令牌值或长度）。"""
-    out = {"has_authorization": False, "scheme": None,
-           "has_cookie": False, "cookie_count": 0}
+    out = {"has_authorization": False, "scheme": None, "has_cookie": False, "cookie_count": 0}
     try:
         look = {str(k).lower(): str(v) for k, v in (headers or {}).items()}
-        for key, value in (getattr(client, "headers", None) or {}).items():
-            look.setdefault(str(key).lower(), str(value))
-        raw = look.get("authorization")
-        if raw:
+        for k, v in (getattr(client, "headers", None) or {}).items():
+            look.setdefault(str(k).lower(), str(v))
+        if (raw := look.get("authorization")):
             out["has_authorization"] = True
-            head = raw.split(None, 1)
-            scheme = head[0] if head else ""
-            if scheme.lower() == "bearer":
-                out["scheme"] = "Bearer"
-            elif scheme.lower() == "basic":
-                out["scheme"] = "Basic"
-            elif scheme:
-                out["scheme"] = "other"
-        # 分别统计显式 Cookie 头与 jar 中域/路径/Secure 匹配的 Cookie。
-        sent = 0
-        explicit_cookie = look.get("cookie")
-        if explicit_cookie:
-            # 仅统计分号分隔的键值对数量，不记录内容
-            sent += len([x for x in explicit_cookie.split(";") if "=" in x])
-        jar = getattr(client, "cookies", None)
-        if jar is not None:
-            parts = urllib.parse.urlsplit(url or "")
-            host = (parts.hostname or "").lower()
-            path = parts.path or "/"
-            is_secure = parts.scheme == "https"
-            for cookie in jar:
-                try:
-                    domain = (cookie.domain or "").lstrip(".").lower()
-                    if domain and host and not (host == domain or host.endswith("." + domain)):
-                        continue
-                    cpath = cookie.path or "/"
-                    if not path.startswith(cpath):
-                        continue
-                    if cookie.secure and not is_secure:
-                        continue
-                    sent += 1
-                except Exception:                                 # noqa: BLE001
-                    continue
-        out["cookie_count"] = int(sent)
-        out["has_cookie"] = sent > 0
+            head = (raw.split(None, 1) or [""])[0].lower()
+            out["scheme"] = "Bearer" if head == "bearer" else ("Basic" if head == "basic" else ("other" if head else None))
+        explicit = look.get("cookie")
+        sent = (len([x for x in explicit.split(";") if "=" in x]) if explicit else 0) + sum(1 for _ in _iter_matching_cookies(getattr(client, "cookies", None), url))
+        out.update(cookie_count=int(sent), has_cookie=sent > 0)
     except Exception:                                             # noqa: BLE001
-        pass        # 度量失败不得影响请求本身
+        pass
     return out
 
 
-def _request_for(method, url, *, identity=None, anonymous=False, isolated=False,
-                 headers_override=None, **kwargs):
-    """统一 HTTP 传输入口，每一跳重定向均检查作用域。"""
+def _resolve_anonymous_flag(context, material, req_anon, hdrs) -> tuple[bool, bool]:
+    has_auth_hdr = any(str(k).lower() in ("authorization", "cookie") for k in (hdrs or {}))
+    stateless = bool(material.get("stateless_task_session") and not material.get("pin_session") and (not req_anon or has_auth_hdr))
+    anon = False if stateless else bool(req_anon or material.get("anonymous") or (context.material.get(context.active_identity) or {}).get("anonymous"))
+    return anon, stateless
+
+
+def _send_with_guard(client, method, norm_u, headers, kwargs, surv_guard, *, record_clean=False):
+    if surv_guard is None:
+        return client.request(method, norm_u, headers=headers, allow_redirects=False, **kwargs), None
+    with surv_guard.acquire_slot(norm_u):
+        resp = client.request(method, norm_u, headers=headers, allow_redirects=False, **kwargs)
+    sample = (getattr(resp, "text", "") or "")[:8192]
+    act = surv_guard.record_response(norm_u, resp.status_code, resp.headers, sample)
+    if record_clean and method.upper() == "GET" and resp.status_code == 200 and act is None:
+        surv_guard.register_clean_baseline(norm_u, resp.status_code, resp.headers, sample)
+    return resp, act
+
+
+def _follow_redirect_chain(method, url, headers, data, *, send_hop, use_ephemeral=False, auto_ct=False, max_hops=5):
+    cur, hist, cur_method, cur_data, cur_headers = url, [], method, data, dict(headers or {})
+    ephemeral_jar, r = requests.cookies.RequestsCookieJar(), None
+    for _ in range(max_hops):
+        hop_override = None
+        if use_ephemeral and len(ephemeral_jar) > 0:
+            if (pairs := [f"{c.name}={c.value or ''}" for c in _iter_matching_cookies(ephemeral_jar, cur) if c.name][:12]):
+                hop_override = {"Cookie": "; ".join(pairs)}
+        r = send_hop(cur_method, cur, cur_headers, cur_data, hop_override)
+        loc = r.headers.get("Location") or r.headers.get("location")
+        if r.status_code not in (301, 302, 303, 307, 308) or not loc:
+            return r, hist, False
+        nxt = urllib.parse.urljoin(cur, loc)
+        check_scope(nxt)
+        hist.append((r.status_code, cur, cur_method))
+        same_orig = _canonical_origin(nxt) == _canonical_origin(cur)
+        if use_ephemeral:
+            if same_orig and getattr(r, "cookies", None):
+                ephemeral_jar.update(r.cookies)
+            elif not same_orig:
+                ephemeral_jar.clear()
+        if r.status_code == 303 or (r.status_code in (301, 302) and cur_method == "POST"):
+            cur_method, cur_data = "GET", None
+        elif r.status_code in (301, 302):
+            cur_data = None
+        if auto_ct and cur_data is None:
+            cur_headers = {k: v for k, v in cur_headers.items() if k.lower() != "content-type"}
+            auto_ct = False
+        if not same_orig:
+            cur_headers = {k: v for k, v in cur_headers.items() if k.lower() not in _CROSS_ORIGIN_STRIP_HDRS}
+        cur = nxt
+    return r, hist, True
+
+
+def _request_for(method, url, *, identity=None, anonymous=False, isolated=False, headers_override=None, **kwargs):
     context = _identity_state()
     identity = identity or context.active_identity
-    if ((context.material.get(context.active_identity) or {}).get("pin_session")
-            and identity != context.active_identity):
+    if (context.material.get(context.active_identity) or {}).get("pin_session") and identity != context.active_identity:
         raise BadArg("pin_session 禁止切换账号")
     material = context.material.get(identity) or {}
     pinned = material.get("pin_session", False)
-    _caller_hdrs = kwargs.get("headers") if isinstance(kwargs.get("headers"), dict) else {}
-    _explicit_auth_override = _caller_overrides_identity_auth(_caller_hdrs, kwargs, material)
-    _has_explicit_auth_hdr = any(
-        str(k).lower() in ("authorization", "cookie") for k in _caller_hdrs
-    )
-    _stateless_sess = bool(
-        material.get("stateless_task_session")
-        and not pinned
-        and (not anonymous or _has_explicit_auth_hdr)
-    )
-    anonymous = (
-        False if _stateless_sess else bool(
-            anonymous or material.get("anonymous")
-            or (context.material.get(context.active_identity) or {}).get("anonymous")
-        )
-    )
-    context.last_used = "anonymous" if (anonymous or _stateless_sess) else identity
-    headers = dict(kwargs.pop("headers", None) or {})
-    follow = kwargs.pop("allow_redirects", False)
+    caller_hdrs = kwargs.get("headers") if isinstance(kwargs.get("headers"), dict) else {}
+    explicit_auth_override = _caller_overrides_identity_auth(caller_hdrs, kwargs, material)
+    anonymous, stateless_sess = _resolve_anonymous_flag(context, material, anonymous, caller_hdrs)
+    context.last_used = "anonymous" if (anonymous or stateless_sess) else identity
+    headers, follow = dict(kwargs.pop("headers", None) or {}), kwargs.pop("allow_redirects", False)
     kwargs.setdefault("timeout", 20)
     kwargs.setdefault("verify", False)
     if anonymous or pinned:
-        headers = {k: v for k, v in headers.items()
-                   if k.lower() not in ("authorization", "cookie", "proxy-authorization")}
+        headers = {k: v for k, v in headers.items() if k.lower() not in ("authorization", "cookie", "proxy-authorization")}
         kwargs.pop("cookies", None)
         kwargs.pop("auth", None)
-    if anonymous or pinned:
-        # 显式覆盖的认证头在剥离会话凭据后重新贴回，支持单跳指定令牌探测。
         if headers_override:
             headers.update(headers_override)
         parts = urllib.parse.urlsplit(normalize_url(url))
         url = urllib.parse.urlunsplit(parts._replace(netloc=parts.netloc.rsplit("@", 1)[-1]))
-    response = None
     isolated_client = requests.Session() if isolated else None
-    for _ in range(5):
-        check_scope(url)
+
+    def _single_hop(h_method, h_url, h_headers, h_data, _ov):
+        check_scope(h_url)
+        norm_u = normalize_url(h_url)
         login = material.get("login") or {}
-        if (pinned and urllib.parse.urlsplit(normalize_url(url))[:3] ==
-                urllib.parse.urlsplit(login.get("url") or "")[:3]
-                and method.upper() == login.get("method", "POST").upper()):
+        if pinned and urllib.parse.urlsplit(norm_u)[:3] == urllib.parse.urlsplit(login.get("url") or "")[:3] and h_method.upper() == login.get("method", "POST").upper():
             raise BadArg("pin_session 禁止重新登录")
-        fresh = requests.Session() if anonymous or pinned else isolated_client
-        client = fresh or _session_for(url, identity)
+        fresh = requests.Session() if (anonymous or pinned) else isolated_client
+        client = fresh or _session_for(h_url, identity)
         if anonymous or pinned:
             fresh.trust_env = False
         _apply_active_proxy(client)
-        req_origin = _canonical_origin(normalize_url(url))
-        mat_origin = _canonical_origin(material.get("origin") or "") if material.get("origin") else ""
+        req_origin, mat_origin = _canonical_origin(norm_u), (_canonical_origin(material.get("origin") or "") if material.get("origin") else "")
         if pinned and req_origin and mat_origin == req_origin:
             client.headers.update(material.get("headers") or {})
             for cookie in material.get("cookies") or []:
                 client.cookies.set_cookie(requests.cookies.create_cookie(**cookie))
-        norm_u = normalize_url(url)
-        _AUTH_HDR_KEYS = ("authorization", "cookie", "x-api-key", "x-auth-token", "x-access-token")
-        is_clean_anon_req = bool(
-            (anonymous or identity in (None, "", "anonymous"))
-            and not pinned
-            and not any(str(hk).lower() in _AUTH_HDR_KEYS for hk in (headers or {}))
+        hop_kw = dict(kwargs)
+        if h_data is not None or "data" in hop_kw:
+            hop_kw["data"] = h_data
+        is_clean_anon = bool(
+            (anonymous or identity in (None, "", "anonymous")) and not pinned
+            and not any(str(hk).lower() in _AUTH_HDR_KEYS for hk in (h_headers or {}))
             and not any(str(hk).lower() in _AUTH_HDR_KEYS for hk in (client.headers or {}))
-            and len(client.cookies) == 0
-            and not kwargs.get("cookies")
-            and not kwargs.get("auth")
+            and len(client.cookies) == 0 and not hop_kw.get("cookies") and not hop_kw.get("auth")
         )
-        pre_csrf_headers = dict(headers or {})
-        pre_csrf_kwargs = dict(kwargs)
-        old_mat_auth = None
-        if isinstance(material, dict) and isinstance(material.get("headers"), dict):
-            for _hk, _hv in material["headers"].items():
-                if str(_hk).lower() == "authorization":
-                    old_mat_auth = _hv
-                    break
-        if (
-            not anonymous and not pinned and not isolated
-            and identity not in (None, "", "anonymous")
-        ):
-            headers, kwargs = _apply_auto_csrf(
-                material, client, norm_u, method, headers, kwargs,
-            )
+        pre_hdrs, pre_kw = dict(h_headers or {}), dict(hop_kw)
+        old_mat_auth = next((hv for hk, hv in (material.get("headers") or {}).items() if str(hk).lower() == "authorization"), None) if isinstance(material, dict) and isinstance(material.get("headers"), dict) else None
+        eff_hdrs = dict(h_headers or {})
+        if not anonymous and not pinned and not isolated and identity not in (None, "", "anonymous"):
+            eff_hdrs, hop_kw = _apply_auto_csrf(material, client, norm_u, h_method, eff_hdrs, hop_kw)
         surv_guard = _rate_breaker.current_run_guard()
         try:
-            if surv_guard is not None:
-                with surv_guard.acquire_slot(norm_u):
-                    response = client.request(method, norm_u, headers=headers,
-                                              allow_redirects=False, **kwargs)
-                body_sample = (getattr(response, "text", "") or "")[:8192]
-                act = surv_guard.record_response(
-                    norm_u, response.status_code, response.headers, body_sample,
-                )
-                if is_clean_anon_req and method.upper() == "GET" and response.status_code == 200 and act is None:
-                    surv_guard.register_clean_baseline(
-                        norm_u, response.status_code, response.headers, body_sample,
-                    )
-                if (
-                    act == "rate_limit"
-                    and method.upper() in ("GET", "HEAD", "OPTIONS")
-                    and not surv_guard.is_exhausted(norm_u)
-                ):
-                    _apply_active_proxy(client)
-                    with surv_guard.acquire_slot(norm_u):
-                        response = client.request(method, norm_u, headers=headers,
-                                                  allow_redirects=False, **kwargs)
-                    retry_sample = (getattr(response, "text", "") or "")[:8192]
-                    act2 = surv_guard.record_response(
-                        norm_u, response.status_code, response.headers, retry_sample,
-                    )
-                    if is_clean_anon_req and method.upper() == "GET" and response.status_code == 200 and act2 is None:
-                        surv_guard.register_clean_baseline(
-                            norm_u, response.status_code, response.headers, retry_sample,
-                        )
-            else:
-                response = client.request(method, norm_u, headers=headers,
-                                          allow_redirects=False, **kwargs)
+            response, act = _send_with_guard(client, h_method, norm_u, eff_hdrs, hop_kw, surv_guard, record_clean=is_clean_anon)
+            if act == "rate_limit" and h_method.upper() in ("GET", "HEAD", "OPTIONS") and surv_guard and not surv_guard.is_exhausted(norm_u):
+                _apply_active_proxy(client)
+                response, _ = _send_with_guard(client, h_method, norm_u, eff_hdrs, hop_kw, surv_guard, record_clean=is_clean_anon)
         except Exception as exc:
             if surv_guard is not None:
                 surv_guard.record_error(norm_u, exc)
             raise
         finally:
-            if fresh:
+            if fresh and fresh is not isolated_client:
                 fresh.close()
-        origin = _canonical_origin(normalize_url(url))
-        _req_payload = (
-            pre_csrf_kwargs.get("json")
-            if pre_csrf_kwargs.get("json") is not None
-            else pre_csrf_kwargs.get("data")
-        )
+
+        req_payload = pre_kw.get("json") if pre_kw.get("json") is not None else pre_kw.get("data")
         refresh_res = _maybe_observe_auth_response(
-            context, identity, material, url, response,
-            anonymous=anonymous, pinned=pinned, isolated=isolated,
-            request_payload=_req_payload,
-            is_credential_probe=_explicit_auth_override,
+            context, identity, material, h_url, response, anonymous=anonymous, pinned=pinned,
+            isolated=isolated, request_payload=req_payload, is_credential_probe=explicit_auth_override,
         )
         if refresh_res and refresh_res.get("refreshed"):
             with _SESSION_LOCK:
-                old_sess = _SESSIONS.pop((context.owner, origin, identity), None)
-                if old_sess is not None:
+                if (old_sess := _SESSIONS.pop((context.owner, req_origin, identity), None)) is not None:
                     try:
                         old_sess.close()
                     except Exception:                             # noqa: BLE001
                         pass
-            client = _session_for(url, identity)
+            client = _session_for(h_url, identity)
             _apply_active_proxy(client)
-            retry_headers = {
-                k: v for k, v in pre_csrf_headers.items()
-                if not (str(k).lower() == "authorization" and old_mat_auth and v == old_mat_auth)
-            }
-            retry_kwargs = dict(pre_csrf_kwargs)
-            retry_headers, retry_kwargs = _apply_auto_csrf(
-                material, client, norm_u, method, retry_headers, retry_kwargs,
-            )
+            retry_hdrs = {k: v for k, v in pre_hdrs.items() if not (str(k).lower() == "authorization" and old_mat_auth and v == old_mat_auth)}
+            retry_hdrs, retry_kw = _apply_auto_csrf(material, client, norm_u, h_method, retry_hdrs, dict(pre_kw))
             try:
-                if surv_guard is not None:
-                    with surv_guard.acquire_slot(norm_u):
-                        response = client.request(method, norm_u, headers=retry_headers,
-                                                  allow_redirects=False, **retry_kwargs)
-                    surv_guard.record_response(
-                        norm_u, response.status_code, response.headers,
-                        (getattr(response, "text", "") or "")[:8192],
-                    )
-                else:
-                    response = client.request(method, norm_u, headers=retry_headers,
-                                              allow_redirects=False, **retry_kwargs)
+                response, _ = _send_with_guard(client, h_method, norm_u, retry_hdrs, retry_kw, surv_guard)
                 response.auto_refresh_applied = True
                 response.auth_refresh_single_flight = bool(refresh_res.get("single_flight"))
                 response.refreshed_identity = identity
-                headers = retry_headers
+                eff_hdrs = retry_hdrs
             except Exception as retry_exc:                        # noqa: BLE001
                 if surv_guard is not None:
                     surv_guard.record_error(norm_u, retry_exc)
-        # 非匿名响应同步采集反 CSRF 令牌（仅内存，不落盘）。
-        if (
-            not anonymous and not pinned and not isolated
-            and identity not in (None, "", "anonymous")
-            and isinstance(material, dict)
-            and 200 <= int(getattr(response, "status_code", 0) or 0) < 300
-        ):
-            mat_origin = _canonical_origin(material.get("origin") or "") if material.get("origin") else origin
-            if not mat_origin or mat_origin == origin:
-                csrf_tok = _extract_csrf_from_response(response, url)
-                if csrf_tok:
-                    material["csrf_token"] = {
-                        "origin": origin,
-                        "value": csrf_tok.get("value"),
-                        "source": csrf_tok.get("source"),
-                        "name": csrf_tok.get("name"),
-                        "field": csrf_tok.get("field") or "",
-                    }
-        eff_mat_origin = _canonical_origin(material.get("origin") or "") if material.get("origin") else origin
-        context.last_used = ("anonymous" if anonymous or not origin or
-                               eff_mat_origin != origin else identity)
+
+        if not anonymous and not pinned and not isolated and identity not in (None, "", "anonymous") and isinstance(material, dict) and 200 <= int(getattr(response, "status_code", 0) or 0) < 300:
+            if not (mat_origin or req_origin) or (mat_origin or req_origin) == req_origin:
+                if (csrf_tok := _extract_csrf_from_response(response, h_url)):
+                    material["csrf_token"] = {"origin": req_origin, "value": csrf_tok.get("value"), "source": csrf_tok.get("source"), "name": csrf_tok.get("name"), "field": csrf_tok.get("field") or ""}
+        eff_mat_origin = mat_origin or req_origin
+        context.last_used = "anonymous" if (anonymous or not req_origin or eff_mat_origin != req_origin) else identity
         response.identity_used = context.last_used
-        # 记录实际发送的凭据形状（仅 bool/计数/scheme）
         try:
-            response.auth_presented = _auth_fingerprint(headers, client, url)
-        except Exception:                                     # noqa: BLE001
+            response.auth_presented = _auth_fingerprint(eff_hdrs, client, h_url)
+        except Exception:                                         # noqa: BLE001
             response.auth_presented = None
-        auth_module = sys.modules.get("auth") or sys.modules.get("pipeline.auth")
-        if auth_module:
-            auth_module._remember({"cookies": [{"name": c.name, "value": c.value, "domain": c.domain}
-                                               for c in client.cookies]})
-        if not follow or response.status_code not in (301, 302, 303, 307, 308):
-            return response
-        location = response.headers.get("Location")
-        if not location:
-            return response
-        nxt = urllib.parse.urljoin(url, location)
-        if _canonical_origin(nxt) != _canonical_origin(url):
-            _strip_cross_origin = (
-                frozenset({"authorization", "cookie", "x-api-key", "x-auth-token", "x-access-token"})
-                | _CSRF_HEADER_NAMES
-            )
-            headers = {k: v for k, v in headers.items()
-                       if k.lower() not in _strip_cross_origin}
-        if response.status_code == 303 or (response.status_code in (301, 302) and method == "POST"):
-            method = "GET"
-            kwargs.pop("data", None)
-            kwargs.pop("json", None)
-        url = nxt
-    raise requests.TooManyRedirects("redirect limit exceeded")
+        if (auth_mod := _auth_module_obj()):
+            auth_mod._remember({"cookies": [{"name": c.name, "value": c.value, "domain": c.domain} for c in client.cookies]})
+        return response
+
+    init_data = kwargs.pop("data", None)
+    if not follow:
+        return _single_hop(method, url, headers, init_data, None)
+    resp, _hist, exceeded = _follow_redirect_chain(method, url, headers, init_data, send_hop=_single_hop, max_hops=5)
+    if exceeded:
+        raise requests.TooManyRedirects("redirect limit exceeded")
+    return resp
 
 
 def set_scope(hosts, ports=None, *, wildcard=False):
-    """设置允许的主机与端口作用域；条目中的 :port 会剥离，端口限制须显式传 ports=。"""
     global SCOPE_HOSTS, SCOPE_PORTS
-    _clean = set()
+    clean = set()
     for h in hosts:
         if not h or not str(h).strip():
             continue
         t = str(h).strip().lower()
-        # 剥掉 scheme 与 path
-        if "://" in t:
-            t = urllib.parse.urlparse(t).hostname or ""
-        t = t.split("/")[0]
-        # 剥掉端口（兼容 IPv6 方括号写法）
-        if t.startswith("["):
-            t = t.split("]")[0].lstrip("[")
-        elif t.count(":") == 1:
-            t = t.split(":")[0]
+        t = ((urllib.parse.urlparse(t).hostname or "") if "://" in t else t).split("/")[0]
+        t = t.split("]")[0].lstrip("[") if t.startswith("[") else (t.split(":")[0] if t.count(":") == 1 else t)
         if t:
-            _clean.add(t)
-    SCOPE_HOSTS = _clean
-    SCOPE_PORTS = {int(p) for p in (ports or [])}
-    # 通配开关仅在显式传 True 时开启
+            clean.add(t)
+    SCOPE_HOSTS, SCOPE_PORTS = clean, {int(p) for p in (ports or [])}
     globals()["SCOPE_WILDCARD"] = bool(wildcard)
-    reset_sessions()          # 切换作用域时清空会话避免串用 Cookie
-
-
-class OutOfScope(Exception):
-    pass
-
-
-def _host_of(target: str) -> str:
-    if "://" not in target:
-        target = "http://" + target
-    return (urllib.parse.urlparse(target).hostname or "").lower()
-
-
-def normalize_url(target: str) -> str:
-    """补全 URL scheme；作用域检查与实际请求共用同一归一化结果。"""
-    return target if "://" in target else "http://" + target
-
-
-def _port_of(target: str):
-    """获取显式端口，未写时按 scheme 推断（http→80 / https→443，其他→None）。"""
-    if "://" not in target:
-        target = "http://" + target
-    u = urllib.parse.urlparse(target)
-    if u.port:
-        return u.port
-    return {"http": 80, "https": 443}.get((u.scheme or "").lower())
-
-
-def check_scope(target: str) -> str:
-    """校验目标是否在授权作用域内（委托 guard.check_scope_host_port）。"""
-    h = _host_of(target)
-    if not h:
-        raise OutOfScope(f"无法解析主机: {target}")
-    p = _port_of(target)
-    ok, reason = _guard.check_scope_host_port(
-        h, p,
-        scope_hosts=SCOPE_HOSTS,
-        scope_ports=(SCOPE_PORTS if (SCOPE_PORTS and p is not None) else None),
-        wildcard=SCOPE_WILDCARD,
-        self_service_ports=SELF_SERVICE_PORTS,
-    )
-    if ok:
-        return h
-    if reason == "self_service_port_blocked":
-        raise OutOfScope(
-            f"目标 {h}:{p} 是模型自身服务端口，禁止作为作业目标（保留端口: {sorted(SELF_SERVICE_PORTS)}）")
-    if SCOPE_PORTS and p is not None and p not in SCOPE_PORTS and (
-        h in SCOPE_HOSTS or (SCOPE_WILDCARD and _wildcard_match(h, SCOPE_HOSTS))
-    ):
-        raise OutOfScope(f"目标端口 {p} 不在授权范围内（SCOPE_PORTS: {sorted(SCOPE_PORTS)}）")
-    raise OutOfScope(
-        f"目标 {h} 不在授权范围内（SCOPE: {sorted(SCOPE_HOSTS)}"
-        + ("，通配已开启" if SCOPE_WILDCARD else "") + "）"
-    )
-
-
-# 参数校验（按 sink 区分防选项注入 / CRLF / 空字节 / RFC 7230 头名）
-class BadArg(Exception):
-    pass
+    reset_sessions()
 
 
 def _common(v, name, maxlen):
-    """所有参数的通用类型与长度检查。"""
-    if not isinstance(v, str):
-        raise BadArg(f"{name} 必须是字符串")
-    if len(v) > maxlen:
-        raise BadArg(f"{name} 超长（>{maxlen}）")
+    if not isinstance(v, str) or len(v) > maxlen:
+        raise BadArg(f"{name} 必须是字符串" if not isinstance(v, str) else f"{name} 超长（>{maxlen}）")
     return v
 
 
 def _argv(v, name, maxlen=300):
-    """subprocess argv 校验：数组传参配合 shell=False，额外禁止以 - 开头防选项注入。"""
     v = _common(v, name, maxlen)
-    if v.startswith("-"):
-        raise BadArg(f"{name} 不得以 - 开头（防 flag 注入）")
-    if "\x00" in v:
-        raise BadArg(f"{name} 含空字节")
+    if v.startswith("-") or "\x00" in v:
+        raise BadArg(f"{name} 不得以 - 开头（防 flag 注入）" if v.startswith("-") else f"{name} 含空字节")
     return v
 
 
 def _http_target(v, name, maxlen=500):
-    """HTTP 目标 URL 校验：拦截控制字符。"""
     v = _common(v, name, maxlen)
     if any(c in v for c in "\x00\r\n"):
         raise BadArg(f"{name} 含控制字符")
@@ -988,7 +677,6 @@ def _http_target(v, name, maxlen=500):
 
 
 def _http_body(v, name, maxlen=8000):
-    """HTTP 请求体校验：仅禁止空字节，保留合法表单/JSON 字符。"""
     v = _common(v, name, maxlen)
     if "\x00" in v:
         raise BadArg(f"{name} 含空字节")
@@ -996,122 +684,21 @@ def _http_body(v, name, maxlen=8000):
 
 
 def _http_header_value(v, name, maxlen=1000):
-    """HTTP 头值校验：禁止 CRLF 防响应拆分与头注入。"""
     v = _common(v, name, maxlen)
-    if "\r" in v or "\n" in v:
-        raise BadArg(f"{name} 不得含换行（防 CRLF 头注入）")
-    if "\x00" in v:
-        raise BadArg(f"{name} 含空字节")
+    if "\r" in v or "\n" in v or "\x00" in v:
+        raise BadArg(f"{name} 含空字节" if "\x00" in v else f"{name} 不得含换行（防 CRLF 头注入）")
     return v
 
 
-# RFC 7230 token 字符集
-_HEADER_NAME_RE = re.compile(r"^[A-Za-z0-9!#$%&'*+.^_`|~-]{1,60}$")
-
-
 def _http_header_name(v, name="header名"):
-    """HTTP 头名校验：按 RFC 7230 token 字符集白名单。"""
     v = _common(str(v), name, 60)
     if not _HEADER_NAME_RE.match(v):
         raise BadArg(f"{name} 含非法字符")
     return v
 
 
-# 工具定义（OpenAI function-calling 格式）
-TOOL_SPECS = [
-    {"type": "function", "function": {
-        "name": "http_request",
-        "description": "向授权目标发送一次 HTTP 请求，返回状态码、头部摘要和正文前 700 字符。"
-                       "这是最常用的工具：探测、验证、取页面、试参数都用它。",
-        "parameters": {"type": "object", "properties": {
-            "method": {"type": "string", "enum": ["GET", "POST", "HEAD", "PUT", "OPTIONS", "PATCH", "DELETE"]},
-            "url": {"type": "string", "description": "完整 URL"},
-            "headers": {"type": "object", "description": "可选请求头"},
-            "data": {"type": "string", "description": "可选请求体（表单或 JSON 字符串）"},
-            "files": {"type": "object", "description": "可选 multipart 文件上传字段（POST/PUT/PATCH），格式 {\"字段名\": {\"filename\": \"a.xml\", \"content\": \"...\", \"content_type\": \"application/xml\"}}（自动生成规范 boundary，勿手拼 multipart）"},
-            "identity": {"type": "string", "description": "可选账号 identity_id"},
-            "anonymous": {"type": "boolean", "description": "使用全新匿名会话"},
-        }, "required": ["method", "url"]}}},
-    {"type": "function", "function": {
-        "name": "run_httpx",
-        "description": "批量探测存活 HTTP 服务与技术栈。输入一组主机/URL，返回状态码、标题、技术栈。",
-        "parameters": {"type": "object", "properties": {
-            "targets": {"type": "array", "items": {"type": "string"},
-                        "description": "主机或 URL 列表（最多 50 个）"},
-        }, "required": ["targets"]}}},
-    {"type": "function", "function": {
-        "name": "run_subfinder",
-        "description": "被动子域枚举。输入根域名，返回发现的子域名列表。",
-        "parameters": {"type": "object", "properties": {
-            "domain": {"type": "string", "description": "根域名，如 example.com"},
-        }, "required": ["domain"]}}},
-]
-
-def _tool_names():
-    return [t["function"]["name"] for t in TOOL_SPECS]
-
-
-# 插件工具注册后会在文件末尾刷新 TOOL_NAMES。
-TOOL_NAMES = _tool_names()
-
-
-# 工具执行
-def _run_cli(argv, timeout):
-    """唯一的命令行执行入口，数组传参且永不 shell=True。"""
-    try:
-        p = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
-        return p.stdout, p.stderr, p.returncode
-    except subprocess.TimeoutExpired:
-        return "", f"TIMEOUT after {timeout}s", -1
-    except FileNotFoundError:
-        return "", f"命令不存在: {argv[0]}", -2
-
-
-_XML_BODY_TAG_RE = re.compile(r"^<[A-Za-z_][\w:.-]*(?:\s|>|/)")
-
-
-def http_auto_form_ct_enabled() -> bool:
-    """是否为无 Content-Type 的字符串请求体自动推断协议头（FX_HTTP_AUTO_FORM_CT=0 关闭）。"""
-    return os.environ.get("FX_HTTP_AUTO_FORM_CT", "1").strip() != "0"
-
-
-def http_redirect_ephemeral_cookies_enabled() -> bool:
-    """同源重定向链内是否瞬态携带 Set-Cookie（FX_HTTP_REDIRECT_EPHEMERAL_COOKIES=0 关闭）。"""
-    return os.environ.get("FX_HTTP_REDIRECT_EPHEMERAL_COOKIES", "1").strip() != "0"
-
-
-def _matching_ephemeral_cookie_header(jar, target_url: str) -> str:
-    """从瞬态 CookieJar 提取匹配当前同源 URL（Domain/Path/Secure）的 Cookie 头。"""
-    if not jar or not target_url:
-        return ""
-    parts = urllib.parse.urlsplit(normalize_url(target_url))
-    host = (parts.hostname or "").lower()
-    path = parts.path or "/"
-    is_secure = parts.scheme.lower() == "https"
-    pairs = []
-    for cookie in jar:
-        try:
-            domain = (cookie.domain or "").lstrip(".").lower()
-            if domain and host and not (host == domain or host.endswith("." + domain)):
-                continue
-            cpath = cookie.path or "/"
-            if not path.startswith(cpath):
-                continue
-            if getattr(cookie, "secure", False) and not is_secure:
-                continue
-            if cookie.name:
-                pairs.append(f"{cookie.name}={cookie.value or ''}")
-        except Exception:                                             # noqa: BLE001
-            continue
-    return "; ".join(pairs[:12])
-
-
 def _infer_body_content_type(body_str) -> str:
-    """按请求体文本格式推断标准 Content-Type（纯函数）。"""
-    if not isinstance(body_str, str):
-        return ""
-    s = body_str.strip()
-    if not s:
+    if not isinstance(body_str, str) or not (s := body_str.strip()):
         return ""
     if (s.startswith("{") and s.endswith("}")) or (s.startswith("[") and s.endswith("]")):
         try:
@@ -1119,78 +706,44 @@ def _infer_body_content_type(body_str) -> str:
             return "application/json"
         except (TypeError, ValueError):
             pass
-    if (
-        s.startswith("<?xml")
-        or s.startswith("<!DOCTYPE")
-        or (s.startswith("<") and s.endswith(">") and bool(_XML_BODY_TAG_RE.match(s)))
-    ):
+    if s.startswith(("<?xml", "<!DOCTYPE")) or (s.startswith("<") and s.endswith(">") and _XML_BODY_TAG_RE.match(s)):
         return "application/xml"
     return "application/x-www-form-urlencoded"
 
 
 def _encode_http_multipart(files_arg, data_arg=None):
-    """纯标准库 multipart/form-data 编码器（防 CRLF/边界错位并限制体积）。"""
-    if not isinstance(files_arg, dict) or not files_arg:
-        raise BadArg("files 必须是非空字典，格式 {字段名: {filename, content, content_type}}")
-    if len(files_arg) > 4:
-        raise BadArg("files 最多包含 4 个文件字段")
-
-    def _clean_disp(val):
-        return str(val if val is not None else "").replace("\r", "").replace("\n", "").replace('"', '\\"')
-
-    def _clean_hdr(val):
-        s = str(val if val is not None else "")
-        return re.split(r"[\r\n]", s, maxsplit=1)[0].strip()
-
-    boundary = "parallax-" + os.urandom(12).hex()
-    chunks = []
-    total_bytes = 0
-
-    data_pairs = []
-    if isinstance(data_arg, dict):
-        data_pairs = list(data_arg.items())[:12]
-    elif isinstance(data_arg, (list, tuple)):
-        data_pairs = [
-            (item[0], item[1])
-            for item in data_arg
-            if isinstance(item, (list, tuple)) and len(item) == 2
-        ][:12]
+    if not isinstance(files_arg, dict) or not files_arg or len(files_arg) > 4:
+        raise BadArg("files 最多包含 4 个文件字段" if isinstance(files_arg, dict) and files_arg else "files 必须是非空字典，格式 {字段名: {filename, content, content_type}}")
+    clean_disp = lambda val: str("" if val is None else val).replace("\r", "").replace("\n", "").replace('"', '\\"')
+    clean_hdr = lambda val: re.split(r"[\r\n]", str("" if val is None else val), maxsplit=1)[0].strip()
+    boundary, chunks, total_bytes = "parallax-" + os.urandom(12).hex(), [], 0
+    data_pairs = list(data_arg.items())[:12] if isinstance(data_arg, dict) else ([(it[0], it[1]) for it in data_arg if isinstance(it, (list, tuple)) and len(it) == 2][:12] if isinstance(data_arg, (list, tuple)) else [])
     for dk, dv in data_pairs:
-        dname = _clean_disp(dk)
-        if not dname:
-            continue
-        dval = ("" if dv is None else str(dv)).encode("utf-8")
-        total_bytes += len(dval)
-        if total_bytes > 16000:
-            raise BadArg("multipart 总内容超过 16000 字节上限")
-        chunks.append(
-            f'--{boundary}\r\nContent-Disposition: form-data; name="{dname}"\r\n\r\n'.encode("utf-8")
-            + dval + b"\r\n"
-        )
-
+        if (dname := clean_disp(dk)):
+            dval = ("" if dv is None else str(dv)).encode("utf-8")
+            total_bytes += len(dval)
+            if total_bytes > 16000:
+                raise BadArg("multipart 总内容超过 16000 字节上限")
+            chunks.append(f'--{boundary}\r\nContent-Disposition: form-data; name="{dname}"\r\n\r\n'.encode("utf-8") + dval + b"\r\n")
     for raw_k, spec in files_arg.items():
-        fname_field = _clean_disp(raw_k)
+        fname_field = clean_disp(raw_k)
         if not fname_field or len(fname_field) > 64:
             raise BadArg(f"非法 files 字段名: {raw_k!r}")
-        filename = f"{fname_field}.txt"
-        ctype = ""
+        filename, ctype = f"{fname_field}.txt", ""
         if isinstance(spec, dict):
-            if "content" not in spec:
-                raise BadArg(f"files[{fname_field!r}] 缺少 content 字段")
-            raw_content = spec.get("content")
-            if not isinstance(raw_content, (str, bytes, bytearray)):
-                raise BadArg(f"files[{fname_field!r}].content 必须是字符串或字节")
+            if "content" not in spec or not isinstance(spec.get("content"), (str, bytes, bytearray)):
+                raise BadArg(f"files[{fname_field!r}] 缺少 content 字段" if "content" not in spec else f"files[{fname_field!r}].content 必须是字符串或字节")
+            raw_content = spec["content"]
             if spec.get("filename") is not None:
-                filename = str(spec.get("filename"))
+                filename = str(spec["filename"])
             if spec.get("content_type") is not None:
-                ctype = _clean_hdr(spec.get("content_type"))
+                ctype = clean_hdr(spec["content_type"])
         elif isinstance(spec, (list, tuple)) and len(spec) in (2, 3):
-            filename = str(spec[0])
-            raw_content = spec[1]
+            filename, raw_content = str(spec[0]), spec[1]
             if not isinstance(raw_content, (str, bytes, bytearray)):
                 raise BadArg(f"files[{fname_field!r}] 内容必须是字符串或字节")
             if len(spec) == 3 and spec[2] is not None:
-                ctype = _clean_hdr(spec[2])
+                ctype = clean_hdr(spec[2])
         elif isinstance(spec, (str, bytes, bytearray)):
             raw_content = spec
         else:
@@ -1199,14 +752,8 @@ def _encode_http_multipart(files_arg, data_arg=None):
         total_bytes += len(cbytes)
         if total_bytes > 16000:
             raise BadArg("multipart 文件总内容超过 16000 字节上限")
-        hdr_lines = [
-            f"--{boundary}",
-            f'Content-Disposition: form-data; name="{fname_field}"; filename="{_clean_disp(filename)}"',
-        ]
-        if ctype:
-            hdr_lines.append(f"Content-Type: {ctype}")
+        hdr_lines = [f"--{boundary}", f'Content-Disposition: form-data; name="{fname_field}"; filename="{clean_disp(filename)}"', *([f"Content-Type: {ctype}"] if ctype else [])]
         chunks.append(("\r\n".join(hdr_lines) + "\r\n\r\n").encode("utf-8") + cbytes + b"\r\n")
-
     chunks.append(f"--{boundary}--\r\n".encode("utf-8"))
     return b"".join(chunks), f"multipart/form-data; boundary={boundary}"
 
@@ -1218,174 +765,104 @@ def _http_request(args):
         raise BadArg(f"不支持的 method: {method}")
     url = _http_target(args.get("url", ""), "url", 500)
     check_scope(url)
-    url = normalize_url(url)          # 先归一化避免 MissingSchema
-    identity = args.get("identity") or context.active_identity
-    headers = args.get("headers") or {}
+    url = normalize_url(url)
+    if is_strict_readonly() and method not in ("GET", "HEAD", "OPTIONS"):
+        raise OutOfScope(f"strict_readonly_blocked: {method} {url}")
+    if os.environ.get("FX_GUARD_DESTRUCTIVE_URL", "1").strip() != "0":
+        cur_atk = get_task_attack()
+        if _guard.is_logout_url(url) and cur_atk != "stale_session":
+            raise OutOfScope(f"logout_url_blocked: {url}")
+        if os.environ.get("FX_L1_ALLOW_DESTRUCTIVE_GET", "0").strip() != "1" and cur_atk != "state_change" and _guard.is_destructive_action_url(url, method=method):
+            raise OutOfScope(f"destructive_action_blocked: {method} {url}")
+    identity, headers = (args.get("identity") or context.active_identity), (args.get("headers") or {})
     if not isinstance(headers, dict) or len(headers) > 12:
         raise BadArg("headers 必须是最多 12 项的字典")
-    safe_headers = {_http_header_name(k): _http_header_value(str(v), "header值", 1000)
-                    for k, v in headers.items()}
-    _mat_cur = context.material.get(identity) or context.material.get(context.active_identity) or {}
-    _has_explicit_auth_hdr = any(
-        k.lower() in ("authorization", "cookie") for k in safe_headers
-    )
-    _stateless_sess = bool(
-        _mat_cur.get("stateless_task_session")
-        and not _mat_cur.get("pin_session")
-        and (not args.get("anonymous") or _has_explicit_auth_hdr)
-    )
-    anonymous = (
-        False if _stateless_sess else bool(
-            args.get("anonymous")
-            or (context.material.get(context.active_identity) or {}).get("anonymous")
-        )
-    )
-    identity_used = "anonymous" if (anonymous or _stateless_sess) else identity
-    data = args.get("data")
-    files_arg = args.get("files")
+    safe_headers = {_http_header_name(k): _http_header_value(str(v), "header值", 1000) for k, v in headers.items()}
+    mat_cur = context.material.get(identity) or context.material.get(context.active_identity) or {}
+    anonymous, stateless_sess = _resolve_anonymous_flag(context, mat_cur, args.get("anonymous"), safe_headers)
+    identity_used = "anonymous" if (anonymous or stateless_sess) else identity
+
+    data, files_arg = args.get("data"), args.get("files")
     if files_arg is not None:
         if method not in ("POST", "PUT", "PATCH"):
             raise BadArg(f"files 仅支持 POST/PUT/PATCH 写请求，当前 method={method}")
-        mp_data_arg = None
-        if isinstance(data, dict):
-            mp_data_arg = data
-        elif data is not None:
-            data = _http_body(data, "data", 8000)
-            s_data = data.strip()
-            if s_data:
-                if s_data.startswith("{") and s_data.endswith("}"):
-                    try:
-                        parsed_d = json.loads(s_data)
-                    except (TypeError, ValueError):
-                        parsed_d = None
-                    if isinstance(parsed_d, dict):
-                        mp_data_arg = parsed_d
-                    else:
-                        raise BadArg("与 files 同传的 data 必须是表单键值对(k=v&...)或 JSON 对象")
-                elif "=" in s_data:
-                    mp_data_arg = urllib.parse.parse_qsl(s_data, keep_blank_values=True)
-                else:
+        mp_data_arg = data if isinstance(data, dict) else None
+        if data is not None and not isinstance(data, dict) and (s_data := _http_body(data, "data", 8000).strip()):
+            if s_data.startswith("{") and s_data.endswith("}"):
+                try:
+                    parsed_d = json.loads(s_data)
+                except (TypeError, ValueError):
+                    parsed_d = None
+                if not isinstance(parsed_d, dict):
                     raise BadArg("与 files 同传的 data 必须是表单键值对(k=v&...)或 JSON 对象")
+                mp_data_arg = parsed_d
+            elif "=" in s_data:
+                mp_data_arg = urllib.parse.parse_qsl(s_data, keep_blank_values=True)
+            else:
+                raise BadArg("与 files 同传的 data 必须是表单键值对(k=v&...)或 JSON 对象")
         mp_bytes, mp_ct = _encode_http_multipart(files_arg, data_arg=mp_data_arg)
     else:
         mp_bytes, mp_ct = None, ""
         if data is not None:
             data = _http_body(data, "data", 8000)
-    # 手动跟随重定向：每跳复查作用域，按 301/302/303/307/308 语义维护方法与正文，跨 origin 剥离敏感头。
-    MAX_HOPS = 5
-    _SENSITIVE = {"authorization", "cookie", "x-csrf-token", "x-api-key",
-                  "proxy-authorization"}
 
-    def _origin(u):
-        return _canonical_origin(u)
+    cur_data, cur_headers, auto_ct = (mp_bytes if mp_bytes is not None else data), dict(safe_headers), False
+    if mp_bytes is not None:
+        cur_headers = {**{k: v for k, v in cur_headers.items() if k.lower() != "content-type"}, "Content-Type": mp_ct}
+        auto_ct = True
+    elif http_auto_form_ct_enabled() and isinstance(cur_data, str) and cur_data.strip() and not any(k.lower() == "content-type" for k in cur_headers):
+        if (inferred_ct := _infer_body_content_type(cur_data)):
+            cur_headers["Content-Type"], auto_ct = inferred_ct, True
+    use_ephem = bool(anonymous and not (context.material.get(identity) or {}).get("pin_session") and http_redirect_ephemeral_cookies_enabled())
+
+    def _hop(m, u, h, d, ov):
+        nonlocal identity_used
+        resp = _request_for(m, u, headers=h, data=d, identity=identity, anonymous=anonymous, headers_override=ov, timeout=20, allow_redirects=False, verify=False)
+        identity_used = resp.identity_used
+        return resp
 
     try:
-        cur, hist = url, []
-        r = None
-        cur_method, cur_data, cur_headers = method, (mp_bytes if mp_bytes is not None else data), dict(safe_headers)
-        _auto_ct_added = False
-        if mp_bytes is not None:
-            cur_headers = {k: v for k, v in cur_headers.items() if k.lower() != "content-type"}
-            cur_headers["Content-Type"] = mp_ct
-            _auto_ct_added = True
-        elif (
-            http_auto_form_ct_enabled()
-            and isinstance(cur_data, str)
-            and cur_data.strip()
-            and not any(k.lower() == "content-type" for k in cur_headers)
-        ):
-            _inferred_ct = _infer_body_content_type(cur_data)
-            if _inferred_ct:
-                cur_headers["Content-Type"] = _inferred_ct
-                _auto_ct_added = True
-        _is_pinned = bool((context.material.get(identity) or {}).get("pin_session"))
-        _use_ephemeral = bool(anonymous and not _is_pinned and http_redirect_ephemeral_cookies_enabled())
-        ephemeral_jar = requests.cookies.RequestsCookieJar()
-        for _ in range(MAX_HOPS):
-            hop_override = None
-            if _use_ephemeral and len(ephemeral_jar) > 0:
-                _ep_ck = _matching_ephemeral_cookie_header(ephemeral_jar, cur)
-                if _ep_ck:
-                    hop_override = {"Cookie": _ep_ck}
-            # 使用该 origin 的持久会话（自动携带匹配 Cookie）
-            r = _request_for(
-                cur_method, cur, headers=cur_headers, data=cur_data,
-                identity=identity, anonymous=anonymous,
-                headers_override=hop_override,
-                timeout=20, allow_redirects=False, verify=False)
-            identity_used = r.identity_used
-            loc = r.headers.get("location")
-            if r.status_code not in (301, 302, 303, 307, 308) or not loc:
-                break
-            nxt = urllib.parse.urljoin(cur, loc)
-            check_scope(nxt)                     # 每跳复查，越界即抛 OutOfScope
-            hist.append((r.status_code, cur, cur_method))
-            if _use_ephemeral:
-                if _origin(nxt) == _origin(cur):
-                    rc_jar = getattr(r, "cookies", None)
-                    if rc_jar:
-                        ephemeral_jar.update(rc_jar)
-                else:
-                    ephemeral_jar.clear()
-            if r.status_code in (307, 308):
-                pass                                        # 保持 method + body
-            elif r.status_code == 303:
-                cur_method, cur_data = "GET", None          # 303 转 GET
-            else:                                           # 301/302
-                if cur_method == "POST":
-                    cur_method, cur_data = "GET", None
-                else:
-                    cur_data = None
-            if _auto_ct_added and cur_data is None:
-                cur_headers = {k: v for k, v in cur_headers.items()
-                               if k.lower() != "content-type"}
-                _auto_ct_added = False
-            # 跨 origin 剥离敏感凭据头
-            if _origin(nxt) != _origin(cur):
-                cur_headers = {k: v for k, v in cur_headers.items()
-                               if k.lower() not in _SENSITIVE}
-            cur = nxt
-        else:
-            return {"error": f"重定向超过 {MAX_HOPS} 跳，已停止",
-                    "identity_used": identity_used,
-                    "redirect_chain": hist[-MAX_HOPS:]}
+        r, hist, exceeded = _follow_redirect_chain(method, url, cur_headers, cur_data, send_hop=_hop, use_ephemeral=use_ephem, auto_ct=auto_ct, max_hops=5)
+        if exceeded:
+            return {"error": "重定向超过 5 跳，已停止", "identity_used": identity_used, "redirect_chain": hist[-5:]}
     except requests.RequestException as e:
         return {"error": f"{type(e).__name__}: {str(e)[:120]}", "identity_used": identity_used}
-    out = parsers.parse_http_response(
-        r, omit_attachment_body=bool(getattr(_identity_state(), "omit_attachment_body", False)))
+
+    out = parsers.parse_http_response(r, omit_attachment_body=bool(getattr(_identity_state(), "omit_attachment_body", False)))
     if r is not None and r.headers:
-        out["__evidence_headers__"] = {
-            str(k).lower(): str(v)[:256] for k, v in list(r.headers.items())[:24]
-        }
+        out["__evidence_headers__"] = {str(k).lower(): str(v)[:256] for k, v in list(r.headers.items())[:24]}
     out["identity_used"] = identity_used
     if hist:
-        # 记录每跳实际使用的 HTTP 方法，保证审计证据与真实请求一致。
-        out["redirect_chain"] = [f"{c} {u}" + ("" if m == method else f" [改用 {m}]")
-                                 for c, u, m in hist]
-        out["hop_count"] = len(hist)
-    auth_module = sys.modules.get("auth") or sys.modules.get("pipeline.auth")
-    if auth_module:
-        out = auth_module.redact(out)
+        out.update(redirect_chain=[f"{c} {u}" + ("" if m == method else f" [改用 {m}]") for c, u, m in hist], hop_count=len(hist))
+    if (auth_mod := _auth_module_obj()):
+        try:
+            out = auth_mod.redact(out, remember=False)
+        except TypeError:
+            out = auth_mod.redact(out)
     return out
+
+
+def _run_cli(argv, timeout):
+    try:
+        p = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+        return p.stdout, p.stderr, p.returncode
+    except subprocess.TimeoutExpired:
+        return "", f"TIMEOUT after {timeout}s", -1
+    except FileNotFoundError:
+        return "", f"命令不存在: {argv[0]}", -2
 
 
 def _run_httpx(args):
     targets = args.get("targets") or []
-    if not isinstance(targets, list) or not targets:
-        raise BadArg("targets 必须是非空列表")
-    if len(targets) > 50:
-        raise BadArg("targets 最多 50 个")
+    if not isinstance(targets, list) or not targets or len(targets) > 50:
+        raise BadArg("targets 最多 50 个" if isinstance(targets, list) and len(targets) > 50 else "targets 必须是非空列表")
     clean = []
     for t in targets:
-        t = _argv(str(t), "target", 300)
-        check_scope(t)
-        clean.append(t)
-    argv = ["httpx", "-json", "-silent", "-no-color", "-timeout", "8",
-            "-title", "-tech-detect", "-status-code"]
-    for t in clean:                      # httpx 须使用 -u 逐个指定目标，位置参数不生效
-        argv += ["-u", t]
-    p = subprocess.run(argv, capture_output=True, text=True, timeout=180)
-    return parsers.parse_httpx(p.stdout)
+        ts = _argv(str(t), "target", 300)
+        check_scope(ts)
+        clean.append(ts)
+    argv = ["httpx", "-json", "-silent", "-no-color", "-timeout", "8", "-title", "-tech-detect", "-status-code", *(x for t in clean for x in ("-u", t))]
+    return parsers.parse_httpx(subprocess.run(argv, capture_output=True, text=True, timeout=180).stdout)
 
 
 def _run_subfinder(args):
@@ -1394,20 +871,26 @@ def _run_subfinder(args):
         raise BadArg("domain 格式不合法")
     check_scope(domain)
     out, err, rc = _run_cli(["subfinder", "-d", domain, "-silent", "-timeout", "30"], 180)
-    if rc != 0 and not out:
-        return {"error": (err or "")[:200]}
-    return parsers.parse_subfinder(out)
+    return {"error": (err or "")[:200]} if (rc != 0 and not out) else parsers.parse_subfinder(out)
 
 
-HANDLERS = {
-    "http_request": _http_request,
-    "run_httpx": _run_httpx,
-    "run_subfinder": _run_subfinder,
-}
-
-
-# 证据旁路通道（thread-local 隔离）：摘走 __evidence__ 供审计断言，不随返回体进模型上下文。
-_EVIDENCE_LOCAL = threading.local()
+TOOL_SPECS = [
+    {"type": "function", "function": {
+        "name": "http_request",
+        "description": "向授权目标发送一次 HTTP 请求，返回状态码、头部摘要和正文前 700 字符。这是最常用的工具：探测、验证、取页面、试参数都用它。",
+        "parameters": {"type": "object", "properties": {
+            "method": {"type": "string", "enum": ["GET", "POST", "HEAD", "PUT", "OPTIONS", "PATCH", "DELETE"]},
+            "url": {"type": "string", "description": "完整 URL"},
+            "headers": {"type": "object", "description": "可选请求头"},
+            "data": {"type": "string", "description": "可选请求体（表单或 JSON 字符串）"},
+            "files": {"type": "object", "description": "可选 multipart 文件上传字段（POST/PUT/PATCH），格式 {\"字段名\": {\"filename\": \"a.xml\", \"content\": \"...\", \"content_type\": \"application/xml\"}}（自动生成规范 boundary，勿手拼 multipart）"},
+            "identity": {"type": "string", "description": "可选账号 identity_id"},
+            "anonymous": {"type": "boolean", "description": "使用全新匿名会话"},
+        }, "required": ["method", "url"]}}},
+    {"type": "function", "function": {"name": "run_httpx", "description": "批量探测存活 HTTP 服务与技术栈。输入一组主机/URL，返回状态码、标题、技术栈。", "parameters": {"type": "object", "properties": {"targets": {"type": "array", "items": {"type": "string"}, "description": "主机或 URL 列表（最多 50 个）"}}, "required": ["targets"]}}},
+    {"type": "function", "function": {"name": "run_subfinder", "description": "被动子域枚举。输入根域名，返回发现的子域名列表。", "parameters": {"type": "object", "properties": {"domain": {"type": "string", "description": "根域名，如 example.com"}}, "required": ["domain"]}}},
+]
+HANDLERS = {"http_request": _http_request, "run_httpx": _run_httpx, "run_subfinder": _run_subfinder}
 
 
 def _evidence_slot() -> dict:
@@ -1419,7 +902,6 @@ def _evidence_slot() -> dict:
 
 
 def take_last_evidence() -> dict:
-    """取走当前线程上一次工具调用产生的审计证据。"""
     slot = _evidence_slot()
     d = dict(slot)
     slot.clear()
@@ -1428,78 +910,38 @@ def take_last_evidence() -> dict:
 
 def _execute_verify_script(args):
     import codeexec as _codeexec
-
     ctx = getattr(_VERIFY_SCRIPT_LOCAL, "ctx", None)
-    if not isinstance(ctx, dict):
-        ctx = {}
+    ctx = ctx if isinstance(ctx, dict) else {}
     id_ctx = _identity_state()
     active_id = str(getattr(id_ctx, "active_identity", "anonymous") or "anonymous")
     mat = (id_ctx.material.get(active_id) or {}) if isinstance(id_ctx.material, dict) else {}
     is_anon = bool(active_id == "anonymous" or mat.get("anonymous"))
-    target_origin = _canonical_origin(ctx.get("target_origin") or "")
-    auth_headers = {}
-    auth_cookies = []
-    eff_identity = "anonymous" if is_anon else active_id
-    if not is_anon:
-        mat_origin = _canonical_origin(mat.get("origin") or "") if mat.get("origin") else target_origin
-        if target_origin and mat_origin == target_origin:
-            auth_headers = dict(mat.get("headers") or {})
-            cookie_map = {}
-            for ck in (mat.get("cookies") or ()):
-                if isinstance(ck, dict) and ck.get("name") and ck.get("value") is not None:
-                    cname = str(ck["name"])
-                    cdomain = str(ck.get("domain") or "").strip().lower()
-                    cpath = str(ck.get("path") or "/") or "/"
-                    c_origin = _canonical_origin(ck.get("origin") or "") or target_origin
-                    cookie_map[(c_origin, cdomain, cpath, cname)] = {
-                        "name": cname,
-                        "value": str(ck["value"]),
-                        "origin": c_origin,
-                        "domain": cdomain,
-                        "path": cpath,
-                        "secure": bool(ck.get("secure")),
-                    }
-            with _SESSION_LOCK:
-                sess = _SESSIONS.get((id_ctx.owner, target_origin, active_id))
-                if sess is not None:
-                    for c in sess.cookies:
-                        if c.name and c.value is not None:
-                            cdomain = str(getattr(c, "domain", "") or "").strip().lower()
-                            cpath = str(getattr(c, "path", "/") or "/")
-                            cookie_map[(target_origin, cdomain, cpath, str(c.name))] = {
-                                "name": str(c.name),
-                                "value": str(c.value),
-                                "origin": target_origin,
-                                "domain": cdomain,
-                                "path": cpath,
-                                "secure": bool(getattr(c, "secure", False)),
-                            }
-            auth_cookies = list(cookie_map.values())
+    target_origin, auth_headers, auth_cookies = _canonical_origin(ctx.get("target_origin") or ""), {}, []
+    if not is_anon and target_origin and ((_canonical_origin(mat.get("origin") or "") if mat.get("origin") else target_origin) == target_origin):
+        auth_headers, cookie_map = dict(mat.get("headers") or {}), {}
+        for ck in (mat.get("cookies") or ()):
+            if isinstance(ck, dict) and ck.get("name") and ck.get("value") is not None:
+                cname, cdom, cpath = str(ck["name"]), str(ck.get("domain") or "").strip().lower(), (str(ck.get("path") or "/") or "/")
+                c_orig = _canonical_origin(ck.get("origin") or "") or target_origin
+                cookie_map[(c_orig, cdom, cpath, cname)] = {"name": cname, "value": str(ck["value"]), "origin": c_orig, "domain": cdom, "path": cpath, "secure": bool(ck.get("secure"))}
+        with _SESSION_LOCK:
+            if (sess := _SESSIONS.get((id_ctx.owner, target_origin, active_id))) is not None:
+                for c in sess.cookies:
+                    if c.name and c.value is not None:
+                        cdom, cpath = str(getattr(c, "domain", "") or "").strip().lower(), str(getattr(c, "path", "/") or "/")
+                        cookie_map[(target_origin, cdom, cpath, str(c.name))] = {"name": str(c.name), "value": str(c.value), "origin": target_origin, "domain": cdom, "path": cpath, "secure": bool(getattr(c, "secure", False))}
+        auth_cookies = list(cookie_map.values())
     return _codeexec.run_verify_script(
-        args,
-        scope_hosts=SCOPE_HOSTS,
-        scope_ports=SCOPE_PORTS,
-        scope_wildcard=SCOPE_WILDCARD,
-        oob_endpoint=ctx.get("oob_endpoint"),
-        target_origin=target_origin,
-        auth_headers=auth_headers,
-        auth_cookies=auth_cookies,
-        identity_id=eff_identity,
-        audit_log_path=ctx.get("audit_log_path"),
-        rundir=ctx.get("rundir"),
-        explicit_allow=bool(ctx.get("authorized")),
-        profile=ctx.get("profile") or "blackbox",
-        flag_regex=ctx.get("flag_regex"),
-        task_method=ctx.get("task_method"),
-        write_gate_error=ctx.get("write_gate_error"),
-        allow_state_probe=ctx.get("allow_state_probe"),
-        focus_extraction=bool(ctx.get("focus_extraction")),
-        max_requests=ctx.get("max_requests"),
+        args, scope_hosts=SCOPE_HOSTS, scope_ports=SCOPE_PORTS, scope_wildcard=SCOPE_WILDCARD, oob_endpoint=ctx.get("oob_endpoint"),
+        target_origin=target_origin, auth_headers=auth_headers, auth_cookies=auth_cookies, identity_id="anonymous" if is_anon else active_id,
+        audit_log_path=ctx.get("audit_log_path"), rundir=ctx.get("rundir"), explicit_allow=bool(ctx.get("authorized")),
+        profile=ctx.get("profile") or "blackbox", flag_regex=ctx.get("flag_regex"), task_method=ctx.get("task_method"),
+        task_attack=get_task_attack(), strict_readonly=is_strict_readonly(), write_gate_error=ctx.get("write_gate_error"),
+        allow_state_probe=ctx.get("allow_state_probe"), focus_extraction=bool(ctx.get("focus_extraction")), max_requests=ctx.get("max_requests"),
     )
 
 
 def execute(name, args_json: str):
-    """统一工具调用入口：解析、校验、作用域检查与执行；异常转为错误 dict。"""
     if name != "run_verify_script" and name not in HANDLERS:
         return {"error": f"未知工具: {name}"}
     try:
@@ -1508,24 +950,24 @@ def execute(name, args_json: str):
         return {"error": f"参数不是合法 JSON: {e}"}
     try:
         if name == "run_verify_script":
-            _r = _execute_verify_script(args)
+            res = _execute_verify_script(args)
             slot = _evidence_slot()
             slot.clear()
-            if isinstance(_r, dict) and _r.get("stdout"):
-                slot[name] = str(_r["stdout"])
-            return _r
-        _r = HANDLERS[name](args)
-        # 摘走证据旁路字段，避免进入模型上下文
-        if isinstance(_r, dict) and ("__evidence__" in _r or "__evidence_headers__" in _r):
-            _ev = _r.pop("__evidence__", None)
-            _ev_hdrs = _r.pop("__evidence_headers__", None)
+            if isinstance(res, dict) and res.get("stdout"):
+                slot[name] = str(res["stdout"])
+            return res
+        res = HANDLERS[name](args)
+        if isinstance(res, dict) and any(k in res for k in ("__evidence__", "__evidence_headers__", "__pre_redaction_protected__")):
+            ev, ev_hdrs, pre_prot = res.pop("__evidence__", None), res.pop("__evidence_headers__", None), res.pop("__pre_redaction_protected__", None)
             slot = _evidence_slot()
             slot.clear()
-            if _ev:
-                slot[name] = _ev
-            if isinstance(_ev_hdrs, dict) and _ev_hdrs:
-                slot["_headers"] = _ev_hdrs
-        return _r
+            if ev:
+                slot[name] = ev
+            if isinstance(ev_hdrs, dict) and ev_hdrs:
+                slot["_headers"] = ev_hdrs
+            if isinstance(pre_prot, dict) and pre_prot.get("has_protected"):
+                slot["_pre_redaction_protected"] = pre_prot
+        return res
     except OutOfScope as e:
         return {"error": f"作用域拒绝: {e}", "blocked": True}
     except BadArg as e:
@@ -1534,88 +976,56 @@ def execute(name, args_json: str):
         return {"error": f"{type(e).__name__}: {str(e)[:150]}"}
 
 
-try:
-    import pathscan
-
-    if not any(t["function"]["name"] == "run_pathscan" for t in TOOL_SPECS):
-        TOOL_SPECS.append(pathscan.PATHSCAN_SPEC)
-    HANDLERS["run_pathscan"] = pathscan.run_pathscan
-    PATHSCAN_LOADED = True
-except ImportError:
-    PATHSCAN_LOADED = False
-
-
-def _register_tool_plugin(mod_name: str) -> bool:
-    """按 SPECS / HANDLERS 契约惰性注册插件子模块，缺失或异常时降级跳过。"""
+def _register_tool_plugin(mod_name: str, *, spec_attr: str = "SPECS", handler_map=None) -> bool:
     try:
         mod = __import__(mod_name)
         existing = {t["function"]["name"] for t in TOOL_SPECS}
-        for spec in mod.SPECS:
-            fname = spec["function"]["name"]
-            if fname not in existing:
+        raw_specs = getattr(mod, spec_attr)
+        for spec in (raw_specs if isinstance(raw_specs, list) else [raw_specs]):
+            if (fname := spec["function"]["name"]) not in existing:
                 TOOL_SPECS.append(spec)
                 existing.add(fname)
-        HANDLERS.update(mod.HANDLERS)
+        HANDLERS.update(handler_map(mod) if handler_map else mod.HANDLERS)
         return True
     except Exception:
         return False
 
 
+PATHSCAN_LOADED = _register_tool_plugin("pathscan")
 JS_ANALYSIS_LOADED = _register_tool_plugin("js_analysis")
 CLIENT_SEC_LOADED = _register_tool_plugin("client_sec")
 SERVER_SEC_LOADED = _register_tool_plugin("server_sec")
+COMPUTE_LOADED = _register_tool_plugin("compute", spec_attr="SPEC", handler_map=lambda m: {"compute": m.compute})
+SEC_TOOLS_LOADED = _register_tool_plugin("sec_tools")
+TOOL_NAMES = [t["function"]["name"] for t in TOOL_SPECS]
 
 
 def set_known_dead_roots(origins) -> None:
-    """透传登记已知 404/非 HTML 根路径源站至 js_analysis（未加载时安全空操作）。"""
-    if not JS_ANALYSIS_LOADED:
-        return
-    try:
-        import js_analysis as _ja
-        _ja.set_known_dead_roots(origins)
-    except Exception:                                             # noqa: BLE001
-        pass
+    if JS_ANALYSIS_LOADED:
+        try:
+            __import__("js_analysis").set_known_dead_roots(origins)
+        except Exception:                                         # noqa: BLE001
+            pass
 
 
 def clear_known_dead_roots() -> None:
-    """透传清空 js_analysis 死根缓存（未加载时安全空操作）。"""
-    if not JS_ANALYSIS_LOADED:
-        return
-    try:
-        import js_analysis as _ja
-        _ja.clear_known_dead_roots()
-    except Exception:                                             # noqa: BLE001
-        pass
-
-try:
-    import compute as _compute
-
-    if not any(t["function"]["name"] == "compute" for t in TOOL_SPECS):
-        TOOL_SPECS.append(_compute.SPEC)
-    HANDLERS["compute"] = _compute.compute
-    COMPUTE_LOADED = True
-except Exception:
-    COMPUTE_LOADED = False
-
-SEC_TOOLS_LOADED = _register_tool_plugin("sec_tools")
-
-
-# 刷新 TOOL_NAMES 以包含末尾注册的插件工具
-TOOL_NAMES = _tool_names()
+    if JS_ANALYSIS_LOADED:
+        try:
+            __import__("js_analysis").clear_known_dead_roots()
+        except Exception:                                         # noqa: BLE001
+            pass
 
 
 def specs(allowlist=None):
-    """返回工具定义列表；传入 allowlist 时仅保留指定工具。"""
     if allowlist is None:
         return list(TOOL_SPECS)
     allowed = set(allowlist)
     out = [t for t in TOOL_SPECS if t["function"]["name"] in allowed]
     if "run_verify_script" in allowed and not any(t["function"]["name"] == "run_verify_script" for t in out):
         try:
-            import codeexec as _codeexec
             ctx = getattr(_VERIFY_SCRIPT_LOCAL, "ctx", None)
             ctx_prof = (ctx.get("profile") if isinstance(ctx, dict) else None) or parsers.get_runtime_profile()
-            out.append(_codeexec.get_verify_script_spec(ctx_prof))
+            out.append(__import__("codeexec").get_verify_script_spec(ctx_prof))
         except Exception:                                         # noqa: BLE001
             pass
     return out
